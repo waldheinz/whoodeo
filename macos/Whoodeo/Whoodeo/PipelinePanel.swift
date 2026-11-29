@@ -19,12 +19,16 @@ struct PipelinePanel: View {
             .padding(.vertical, 12)
         }
         .scrollIndicators(.automatic)
-        .disabled(session.facts == nil && session.modelLabel.isEmpty)
+        .disabled(session.facts == nil)
     }
 
     private var source: some View {
         VStack(alignment: .leading, spacing: 8) {
             header("Quelle")
+            Button("Automatisch einstellen") { session.detectTiming() }
+                .controlSize(.small)
+                .disabled(session.facts == nil || session.exporting || session.decimateProgress != nil)
+                .help("Misst den Film einmal und belegt die Zeitstruktur so gut wir es können: Mischbilder (Muster A, 25 → 30 fps) und doppelte Bilder (6er- oder 5er-Takt). Nur klare Abschnitte werden geändert, der Rest bleibt Original. Modell und Farbe bleiben unangetastet.")
             Picker("Zeitstruktur", selection: Binding(
                 get: { session.preprocess.timing },
                 set: { session.setTiming($0) }
@@ -33,24 +37,12 @@ struct PipelinePanel: View {
                     Text(mode.title).tag(mode)
                 }
             }
-            .pickerStyle(.menu)
+            .pickerStyle(.segmented)
             .disabled(session.facts == nil || session.exporting)
-            .help("Liest, wie ein Transcode die Bilder des Films umgerechnet hat, und macht das rückgängig. Automatisch misst den Film und rekonstruiert Mischbilder (Muster A, 25 → 30 fps), wenn das Muster klar ist; sonst bleibt der Film, wie er ist. Manuell nimmt den Plan auch bei geringer Zuversicht und folgt den Korrekturen im Detailfenster. Nur doppelte Bilder lässt das wiederholte Bild jedes 6er- oder 5er-Takts weg. Der Film läuft danach gleichmäßig, der Ton bleibt synchron.")
-            if session.preprocess.timing == .duplicates {
-                Picker("Takt", selection: Binding(
-                    get: { session.preprocess.decimateInForce },
-                    set: { session.setDecimate($0) }
-                )) {
-                    ForEach(DecimateMode.allCases.filter { $0 != .off }) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.menu)
-                .disabled(session.facts == nil || session.exporting)
-            }
+            .help("An folgt dem erkannten Zeitplan. Aus zeigt die Originaldatei, der Plan bleibt erhalten.")
             if let progress = session.decimateProgress {
                 ProgressView(value: progress) {
-                    Text(session.scanningTime ? "Misst Zeitstruktur …" : "Sucht doppelte Bilder …")
+                    Text("Misst Zeitstruktur …")
                 }
                 .controlSize(.small)
                 .font(.caption)
@@ -59,6 +51,7 @@ struct PipelinePanel: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let warning = TimePlanSheet.warning(session.timePlan) {
                     Label(warning, systemImage: "exclamationmark.triangle")
                         .font(.caption)
@@ -79,6 +72,18 @@ struct PipelinePanel: View {
     private var upscaler: some View {
         VStack(alignment: .leading, spacing: 8) {
             header("Upscaler")
+            Picker("Modell", selection: Binding(
+                get: { session.upscalerPath },
+                set: { session.chooseUpscaler(path: $0) }
+            )) {
+                Text("Kein Upscaler").tag("")
+                ForEach(session.library) { model in
+                    Text(upscalerTitle(model)).tag(WhoodeoDB.relativeModelPath(of: model.url))
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(session.facts == nil || session.exporting)
+            .help("Das Modell, mit dem dieser Film hochskaliert wird. Kein Upscaler zeigt und exportiert den Film in Originalgröße, zum Beispiel nur mit reparierter Zeitstruktur.")
             Picker("Quell-Codec", selection: Binding(
                 get: { session.codecChoice },
                 set: { session.changeCodec($0) }
@@ -132,7 +137,7 @@ struct PipelinePanel: View {
                 .disabled(session.grade.isNeutral)
             }
             .controlSize(.small)
-            Text("Wirkt nach dem Upscale auf Vorschau und Export. Der Cache bleibt, wie er ist.")
+            Text("Wirkt auf Vorschau und Export. Der Bildercache bleibt, wie er ist.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -157,6 +162,11 @@ struct PipelinePanel: View {
         return text
     }
 
+    private func upscalerTitle(_ model: LibraryModel) -> String {
+        let step = model.detail.components(separatedBy: " · ").first ?? model.detail
+        return "\(model.title) · \(step)"
+    }
+
     /// "Automatisch (h264)" names what automatic picks for the open film.
     private func codecTitle(_ choice: CodecChoice) -> String {
         guard choice == .auto else { return choice.title }
@@ -164,6 +174,9 @@ struct PipelinePanel: View {
     }
 
     private var codecHelp: String {
+        guard session.selectedModel != nil else {
+            return "Ohne Upscaler gibt es keine Codec-Bedingung."
+        }
         guard session.selectedModel?.hasCodecs == true else {
             return "Dieses Modell hat keine Codec-Bedingung."
         }

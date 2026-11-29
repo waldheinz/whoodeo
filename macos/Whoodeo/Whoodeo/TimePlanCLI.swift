@@ -10,7 +10,7 @@ nonisolated extension CLI {
 
     --timeplan measures the time structure of a film (or reuses the app's measurement), solves the
     plan with the overrides stored for the film, writes timeplan.json into the film's cache and
-    measures the solver's κ and σ² on the film once (--refit repeats it) and prints what the pipeline panel would show. --force takes the plan even when automatic would not.
+    measures the solver's κ and σ² on the film once (--refit repeats it) and prints what the pipeline panel would show. --force takes weak evidence too. `--decimate` is an alias of `--timeplan`.
     --compare decodes frames of the planned film and of a reference video (its frame 0 is planned
     frame `offset`) in `blocks` stretches of 60 frames and prints the PSNR.
     """
@@ -67,14 +67,14 @@ nonisolated extension CLI {
         let overrides = entry?.preprocess?.overrides ?? []
         let solveStart = CFAbsoluteTimeGetCurrent()
         var solver = refit ? nil : SolverParams.cached(filmID: id)
-        var plan = TimePlanner.solve(features, fps: film.source.fps, overrides: overrides, force: force || entry?.preprocess?.timing == .manual, solver: solver ?? .standard)
+        var plan = TimePlanner.solve(features, fps: film.source.fps, overrides: overrides, force: force, solver: solver ?? .standard)
         if solver == nil, plan.accepted {
             let fitStart = CFAbsoluteTimeGetCurrent()
             let fit = try SolverFit.estimate(url: url, plan: plan)
             try SolverParams.store(fit.params, filmID: id, samples: fit.groups)
             solver = fit.params
             fputs(String(format: "Solver-Parameter aus %d Gruppen in %.1f s: κ %.3f, σ² %.3f%@\n", fit.groups, CFAbsoluteTimeGetCurrent() - fitStart, fit.params.kappa, fit.params.sigma2, fit.groups == 0 ? " (Standard)" : ""), stdout)
-            plan = TimePlanner.solve(features, fps: film.source.fps, overrides: overrides, force: force || entry?.preprocess?.timing == .manual, solver: fit.params)
+            plan = TimePlanner.solve(features, fps: film.source.fps, overrides: overrides, force: force, solver: fit.params)
         } else if let solver {
             fputs(String(format: "Solver-Parameter aus dem Cache: κ %.3f, σ² %.3f\n", solver.kappa, solver.sigma2), stdout)
         }
@@ -82,16 +82,17 @@ nonisolated extension CLI {
         try TimePlanner.store(plan, filmID: id)
         let map = TimePlanner.map(plan, sharp: features.sharp)
         let blends = plan.segments.filter { $0.kind == .blend }
+        let repeats = plan.segments.filter { $0.kind == .repeat6 || $0.kind == .repeat5 }
         let originals = plan.segments.filter { $0.kind == .original }
         let originalFrames = originals.reduce(0) { $0 + $1.to - $1.from }
         fputs("Datei: \(features.count) Bilder lesbar \(plan.usable), laut Kopf \(features.declared)\(features.clipped ? ", abgeschnitten" : "")\(features.failedAt.map { ", Bild \($0) dekodiert nicht" } ?? "")\n", stdout)
         fputs(String(format: "Plan %@ in %.0f ms: %@\n", plan.hash, solveMs, plan.note), stdout)
-        fputs("  Gruppen \(plan.groups.count), Abdeckung \(String(format: "%.1f", plan.coverage * 100)) %, Zuversicht \(String(format: "%.2f", plan.confidence))\n", stdout)
-        fputs("  Abschnitte: \(blends.count) Mischung, \(originals.count) Original (\(originalFrames) Bilder), Phasensprünge \(plan.jumps)\n", stdout)
+        fputs("  Mischgruppen \(plan.groups.count), Taktgruppen \(plan.repeats.count), Abdeckung \(String(format: "%.1f", plan.coverage * 100)) %, Zuversicht \(String(format: "%.2f", plan.confidence))\n", stdout)
+        fputs("  Abschnitte: \(blends.count) Mischung, \(repeats.count) Takt, \(originals.count) Original (\(originalFrames) Bilder), Phasensprünge \(plan.jumps)\n", stdout)
         if plan.accepted {
             fputs("  übernommen: \(film.source.count) → \(map.count) Bilder, \(film.source.fps) → \(map.fps(source: film.source.fps)) fps, \(map.ops.filter { $0 != 0 }.count) rekonstruiert, Cache-Tag \(map.cacheTag)\n", stdout)
         } else {
-            fputs("  nicht übernommen (Automatisch bleibt aus): \(film.source.count) Bilder, \(film.source.fps) fps\n", stdout)
+            fputs("  nicht übernommen: \(film.source.count) Bilder, \(film.source.fps) fps\n", stdout)
         }
         for segment in plan.segments.prefix(json ? Int.max : 12) {
             fputs("  \(clock(segment.from, film.source.fps))–\(clock(segment.to, film.source.fps))  \(segment.kind.rawValue)\(segment.phase.map { " Phase \($0)" } ?? "")  Zuversicht \(String(format: "%.2f", segment.confidence))\(segment.forced ? "  (manuell)" : "")\n", stdout)
@@ -315,17 +316,49 @@ nonisolated extension CLI {
         for _ in 0..<5 { _ = TimeSolver.reconstructPair(big, width: fw, height: fh) }
         fputs(String(format: "  Info: S3 + S4 aus 5 Bildern bei 640×480: %.1f ms\n", (CFAbsoluteTimeGetCurrent() - timer) * 200), stdout)
 
-        // 7. Film list: old entries, new entries, round trip.
+        // 7. Duplicate cadences at 30 fps are accepted; 25 fps stays unchanged.
+        func cadence(count: Int, cycle: Int) -> TimeFeatures {
+            let d = (0..<count).map { $0 == 0 ? Float.infinity : ($0 % cycle == cycle - 1 ? Float(0.2) : Float(4.0)) }
+            let r = (0..<count).map { _ in Float(4) }
+            let sharp = (0..<count).map { _ in Float(10) }
+            return TimeFeatures(count: count, declared: count, fps: 30, clipped: false, failedAt: nil, d: d, r: r, sharp: sharp)
+        }
+        let dup6 = cadence(count: count, cycle: 6)
+        let dup6Plan = TimePlanner.solve(dup6, fps: 30)
+        check(dup6Plan.accepted && dup6Plan.cycle == 6, "6er-Takt erkannt (Abdeckung \(String(format: "%.3f", dup6Plan.coverage)))")
+        check(dup6Plan.groups.isEmpty, "6er-Takt ohne Mischgruppen (\(dup6Plan.groups.count))")
+        check(!dup6Plan.repeats.isEmpty && dup6Plan.segments.contains { $0.kind == .repeat6 }, "6er-Abschnitte gesetzt")
+        let dup6Map = TimePlanner.map(dup6Plan, sharp: dup6.sharp)
+        check(dup6Map.count == TimePlanner.target(count), "6er-Bildzahl \(dup6Map.count) = 5/6 von \(count)")
+        check(zip(dup6Map.raw, dup6Map.raw.dropFirst()).allSatisfy { $0 < $1 }, "6er-Quellbilder steigen streng")
+        let dropped6 = Set(0..<count).subtracting(dup6Map.raw)
+        check(dropped6.allSatisfy { $0 % 6 == 5 }, "6er lässt die Kopien weg (Phase 5)")
+        let dup5 = cadence(count: count, cycle: 5)
+        let dup5Plan = TimePlanner.solve(dup5, fps: 30)
+        check(dup5Plan.accepted && dup5Plan.cycle == 5, "5er-Takt erkannt")
+        let dup5Map = TimePlanner.map(dup5Plan, sharp: dup5.sharp)
+        check(dup5Map.count == TimePlanner.target(count, source: 5, output: 4), "5er-Bildzahl = 4/5")
+        check(zip(dup5Map.raw, dup5Map.raw.dropFirst()).allSatisfy { $0 < $1 }, "5er-Quellbilder steigen streng")
+        var dup25 = cadence(count: count, cycle: 6)
+        dup25.fps = 25
+        check(!TimePlanner.solve(dup25, fps: 25).accepted, "25 fps mit Takt nicht übernommen")
+
+        // 8. Film list: old entries, new entries, round trip.
         let decoder = JSONDecoder()
         let old = try decoder.decode(PreprocessConfig.self, from: Data(#"{"decimate":"auto"}"#.utf8))
-        check(old.timing == .duplicates && old.decimateInForce == .auto, "alter Eintrag decimate=auto liest als „Nur doppelte Bilder“")
+        check(old.timing == .on && old.plansTime, "alter Eintrag decimate=auto liest als An")
         let empty = try decoder.decode(PreprocessConfig.self, from: Data("{}".utf8))
-        check(empty == .none && empty.decimateInForce == .off, "leerer Eintrag ist aus")
-        let planned = PreprocessConfig(timing: .manual, overrides: [TimeOverride(from: 10, to: 20, phase: 3)])
-        let back = try decoder.decode(PreprocessConfig.self, from: JSONEncoder().encode(planned))
-        check(back == planned && back.plansTime && back.decimateInForce == .off, "neuer Eintrag mit Korrektur übersteht Speichern und Laden")
+        check(empty == .none && !empty.plansTime, "leerer Eintrag ist aus")
+        let auto = try decoder.decode(PreprocessConfig.self, from: Data(#"{"timing":"auto"}"#.utf8))
+        let manual = try decoder.decode(PreprocessConfig.self, from: Data(#"{"timing":"manual"}"#.utf8))
+        check(auto.timing == .on && manual.timing == .on, "auto und manuell lesen als An")
+        let planned = PreprocessConfig(timing: .on, overrides: [TimeOverride(from: 10, to: 20, phase: 3)])
+        let encoded = try JSONEncoder().encode(planned)
+        let back = try decoder.decode(PreprocessConfig.self, from: encoded)
+        check(back == planned && back.plansTime, "neuer Eintrag mit Korrektur übersteht Speichern und Laden")
+        check(!String(data: encoded, encoding: .utf8)!.contains("decimate"), "gespeicherter Eintrag ohne decimate-Feld")
 
-        // 8. Times beyond 32 bits.
+        // 9. Times beyond 32 bits.
         let tick = CMTime(value: 1001, timescale: 30000)
         let far = Film.scaled(tick, by: 3_000_000 * 6, over: 5)
         check(abs(far.seconds - 3_000_000 * 1.2 * 1001 / 30000) < 1e-6, String(format: "Zeit bei 3 Mio. Bildern exakt (%.6f s)", far.seconds))

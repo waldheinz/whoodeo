@@ -28,9 +28,6 @@ struct ContentView: View {
             }
         }
         .onAppear { session.installKeys() }
-        .onChange(of: session.selection) { _, _ in
-            session.openSelection()
-        }
         .onDrop(of: FilmDrop.dropTypes, isTargeted: $swiftDrop) { providers in
             FilmDrop.read(providers) { urls in
                 Task { @MainActor in
@@ -131,11 +128,11 @@ struct ContentView: View {
             session.mainPane = .models
         } label: {
             VStack(alignment: .leading, spacing: 3) {
-                Text(session.selectedModel?.title ?? "Kein Modell")
+                Text(currentUpscalerTitle)
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(session.selectedModel?.detail ?? "Unter Modelle wählen")
+                Text(currentUpscalerDetail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -155,6 +152,18 @@ struct ContentView: View {
         .help("Zu Modelle wechseln")
         Divider()
         }
+    }
+
+    private var currentUpscalerTitle: String {
+        if let model = session.selectedModel { return model.title }
+        if session.facts != nil { return "Kein Upscaler" }
+        return "Kein Film"
+    }
+
+    private var currentUpscalerDetail: String {
+        if let model = session.selectedModel { return model.detail }
+        if session.facts != nil { return "Ohne Hochskalierung" }
+        return "Upscaler wird pro Film gewählt"
     }
 
     private var filmSelection: Binding<String?> {
@@ -306,7 +315,7 @@ struct ContentView: View {
         } description: {
             Text(session.placeholder)
         } actions: {
-            if session.failure == nil && session.selection != nil && session.frameCount == 0 {
+            if session.failure == nil && session.frameCount == 0 {
                 Button("Film öffnen…") { session.pickFilm() }
             }
         }
@@ -314,16 +323,12 @@ struct ContentView: View {
 
     private var emptyHeading: String {
         if session.failure != nil { return "Das hat nicht geklappt" }
-        if session.library.isEmpty { return "Keine Modelle" }
-        if session.selection == nil { return "Modell wählen" }
         if session.frameCount == 0 { return "Kein Film" }
         return "Whoodeo"
     }
 
     private var emptySymbol: String {
         if session.failure != nil { return "exclamationmark.triangle" }
-        if session.library.isEmpty { return "square.stack.3d.up" }
-        if session.selection == nil { return "sidebar.left" }
         return "film"
     }
 
@@ -586,6 +591,8 @@ struct TimeStrip: View, Equatable {
             return Color.secondary.opacity(0.5)
         case .blend:
             return segment.confidence < 0.3 ? .orange : Color.green.opacity(0.45 + 0.55 * segment.confidence)
+        case .repeat6, .repeat5:
+            return segment.confidence < 0.3 ? .orange : Color.blue.opacity(0.45 + 0.55 * segment.confidence)
         }
     }
 }

@@ -63,6 +63,64 @@ nonisolated enum Export {
         )
     }
 
+    /// Encode the film after preprocessing, at source size, without a model or a frame cache.
+    static func writeSource(
+        film: Film,
+        url: URL,
+        codec: Codec,
+        range: Range<Int>,
+        grade: ColorGrade = .neutral,
+        progress: @escaping (Int, Int) -> Void,
+        cancelled: @escaping () -> Bool
+    ) throws {
+        if range.isEmpty { throw CLIError("der Bereich ist leer") }
+        let width = film.facts.width
+        let height = film.facts.height
+        if width % 2 != 0 || height % 2 != 0 {
+            throw CLIError("Ausgabe \(width)×\(height) ist ungerade")
+        }
+        if url.exists { try FileManager.default.removeItem(at: url) }
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let video = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings(codec, width: width, height: height, fps: film.facts.fps))
+        let format = pixelFormat(codec)
+        guard writer.canAdd(video) else { throw CLIError("der Schreiber nimmt das Bild nicht an") }
+        var attributes = CVPixelBufferCreationAttributes(
+            pixelFormatType: CVPixelFormatType(rawValue: format),
+            size: CVImageSize(width: width, height: height)
+        )
+        attributes.backing = .ioSurface
+        let pictures = writer.inputPixelBufferReceiver(for: video, pixelBufferAttributes: attributes)
+        let audioPipes = try audioInputs(film: film, writer: writer, range: range)
+        try writer.start()
+        writer.startSession(atSourceTime: film.time(for: range.lowerBound))
+        let transfer = try ColorTransfer()
+        let renderer = grade.isNeutral ? nil : GradeRenderer(grade)
+        let pulse = Pulse()
+        try commit(writer: writer, url: url, pulse: pulse, cancelled: cancelled) {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    try await writeSourcePictures(
+                        film: film, range: range,
+                        width: width, height: height, format: format, transfer: transfer, renderer: renderer,
+                        receiver: pictures, progress: progress,
+                        pulse: pulse, cancelled: cancelled
+                    )
+                }
+                for pipe in audioPipes {
+                    let reader = pipe.reader
+                    let receiver = pipe.receiver
+                    group.addTask {
+                        try await writeAudioSamples(
+                            reader: reader, receiver: receiver,
+                            pulse: pulse, cancelled: cancelled
+                        )
+                    }
+                }
+                try await group.waitForAll()
+            }
+        }
+    }
+
     private static func dimensions(
         film: Film,
         predictor: Predictor,
@@ -313,6 +371,42 @@ nonisolated enum Export {
                 }
                 let cached = try store.image(at: index)
                 return try transfer.convert(cached, format: format, pool: nil)
+            }
+            try await receiver.append(CVReadOnlyPixelBuffer(unsafeBuffer: buffer), with: time)
+            done += 1
+            pulse.tick()
+            progress(done, total)
+        }
+        receiver.finish()
+    }
+
+    @concurrent
+    private static func writeSourcePictures(
+        film: Film,
+        range: Range<Int>,
+        width: Int,
+        height: Int,
+        format: OSType,
+        transfer: ColorTransfer,
+        renderer: GradeRenderer?,
+        receiver: AVAssetWriterInput.PixelBufferReceiver,
+        progress: (Int, Int) -> Void,
+        pulse: Pulse,
+        cancelled: () -> Bool
+    ) async throws {
+        let total = range.count
+        var done = 0
+        for index in range {
+            try Task.checkCancellation()
+            if cancelled() { throw CLIError("abgebrochen") }
+            let time = film.time(for: index)
+            let decoded = try film.decode(at: index)
+            let buffer: CVPixelBuffer = try autoreleasepool {
+                if let renderer {
+                    let source = try ColorTransfer.tagged(decoded.rgb, width: width, height: height)
+                    return try transfer.convert(renderer.render(source), format: format, pool: nil)
+                }
+                return try transfer.convert(decoded.rgb, width: width, height: height, format: format, pool: nil)
             }
             try await receiver.append(CVReadOnlyPixelBuffer(unsafeBuffer: buffer), with: time)
             done += 1

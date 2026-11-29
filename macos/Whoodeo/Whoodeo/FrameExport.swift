@@ -37,20 +37,13 @@ nonisolated enum FrameExport {
         switch preprocess.timing {
         case .off:
             return (film, nil, "Zeitstruktur aus")
-        case .duplicates:
-            guard let scan = Decimate.cached(filmID: filmID, count: count) else {
-                return (film, nil, "Wiederholungs-Messung fehlt, Film ohne Vorverarbeitung")
-            }
-            let resolved = Decimate.resolve(preprocess.decimateInForce, diffs: scan)
-            film.apply(resolved.map)
-            return (film, nil, resolved.note)
-        case .auto, .manual:
+        case .on:
             guard let features = TimeAnalysis.cached(filmID: filmID, count: count) else {
                 return (film, nil, "Zeitmessung fehlt, Film ohne Vorverarbeitung")
             }
             let solver = SolverParams.cached(filmID: filmID) ?? .standard
-            let plan = TimePlanner.solve(features, fps: features.fps, overrides: preprocess.overrides, force: preprocess.timing == .manual, solver: solver)
-            guard plan.accepted else { return (film, plan, "Plan nicht angenommen: \(plan.note)") }
+            let plan = TimePlanner.solve(features, fps: features.fps, overrides: preprocess.overrides, solver: solver)
+            guard plan.accepted else { return (film, plan, plan.note) }
             film.apply(TimePlanner.map(plan, sharp: features.sharp))
             return (film, plan, plan.note)
         }

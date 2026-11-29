@@ -71,7 +71,7 @@
             <property name="filling" code="Wflg" type="integer" access="r" description="Bild, das der Hintergrund gerade rechnet. 0, wenn er steht.">
                 <cocoa key="scriptFilling"/>
             </property>
-            <property name="model" code="Wmod" type="text" access="rw" description="Das gewählte Modell, zum Beispiel „Schritt 21250 · flexibel“. Leer, wenn keins gewählt ist. Die Wahl bleibt nach einem Neustart erhalten.">
+            <property name="model" code="Wmod" type="text" access="rw" description="Das Upscale-Modell des offenen Films, zum Beispiel „Schritt 21250 · flexibel“. Leer bedeutet kein Upscaler: Vorschau und Export in Originalgröße. Die Wahl bleibt beim Film. Ohne offenen Film setzt der Wert die Vorgabe für neue Filme.">
                 <cocoa key="scriptModel"/>
             </property>
             <property name="models" code="Wmds" access="r" description="Die Modelle, die die App kennt.">
@@ -87,10 +87,10 @@
             <property name="active codec" code="Wacd" type="text" access="r" description="Codec des geladenen Pakets: h264, mpeg4, mpeg2 oder unknown. Leer bei einem Modell ohne Codec-Bedingung.">
                 <cocoa key="scriptActiveCodec"/>
             </property>
-            <property name="decimate" code="Wdcm" type="text" access="rw" description="Doppelte Bilder des offenen Films weglassen: off, auto, cycle6 (30 → 25 fps) oder cycle5 (30 → 24 fps). Gilt pro Film.">
-                <cocoa key="scriptDecimate"/>
+            <property name="timing" code="Wtim" type="text" access="rw" description="Zeitstruktur des offenen Films: off (Originaldatei, Plan bleibt), on (Plan anwenden) oder auto (einmal messen und anwenden). Gilt pro Film.">
+                <cocoa key="scriptTiming"/>
             </property>
-            <property name="pipeline" code="Wppl" type="text" access="r" description="Bildrate und Bildzahl nach der Vorverarbeitung, zum Beispiel „30 → 25 fps · 44847 Bilder“, oder der Fortschritt der Suche nach doppelten Bildern.">
+            <property name="pipeline" code="Wppl" type="text" access="r" description="Bildrate und Bildzahl nach der Vorverarbeitung, zum Beispiel „30 → 25 fps · 44847 Bilder“, oder der Fortschritt der Zeitstruktur-Messung.">
                 <cocoa key="scriptPipeline"/>
             </property>
             <property name="pipeline shown" code="Wpsh" type="boolean" access="rw" description="Das Pipeline-Panel rechts ist offen.">

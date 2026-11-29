@@ -8,10 +8,10 @@ nonisolated enum ScreenSource: Sendable {
     case upscale, original, comparison
 }
 
-/// What the screen can show for one film, timed on the film clock: the stored upscale, the decoded
-/// original, and the stored upscale of a comparison model.
+/// What the screen can show for one film, timed on the film clock: the stored upscale when there
+/// is a model, the decoded original, and the stored upscale of a comparison model.
 nonisolated struct Reel: Sendable {
-    let store: FrameStore
+    let store: FrameStore?
     let originals: Originals?
     /// The archive of the comparison model. The session computes a missing frame into it before showing it.
     let comparison: FrameStore?
@@ -21,7 +21,7 @@ nonisolated struct Reel: Sendable {
     func has(_ frame: Int, source: ScreenSource) -> Bool {
         guard frame >= 0, frame < count else { return false }
         switch source {
-        case .upscale: return store.contains(frame)
+        case .upscale: return store?.contains(frame) == true
         case .original: return originals != nil
         case .comparison: return comparison?.contains(frame) == true
         }
@@ -38,6 +38,7 @@ nonisolated struct Reel: Sendable {
             guard let comparison else { throw CLIError("Vergleichsmodell fehlt") }
             return try comparison.sample(at: frame, time: time, duration: duration)
         case .upscale:
+            guard let store else { throw CLIError("Cache fehlt") }
             return try store.sample(at: frame, time: time, duration: duration)
         }
     }

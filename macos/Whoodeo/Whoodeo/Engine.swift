@@ -73,6 +73,13 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
+    /// Drop the loaded package so it no longer occupies the GPU. The open film stays.
+    func dropModel() {
+        queue.async(qos: .userInitiated, flags: .enforceQoS) {
+            self.predictor = nil
+        }
+    }
+
     /// `qos` is how urgent the frame is: `.utility` for background fill, `.userInitiated` for a
     /// frame on screen. Enforced, so fill does not inherit the main thread's priority.
     func request(
@@ -145,6 +152,54 @@ nonisolated final class Engine: @unchecked Sendable {
                     grade: grade,
                     progress: progress,
                     stored: stored,
+                    cancelled: {
+                        self.lock.lock()
+                        let stop = self.cancelExport
+                        self.lock.unlock()
+                        return stop
+                    }
+                )
+                done(.success(()))
+            } catch {
+                done(.failure(error))
+            }
+        }
+    }
+
+    /// Write the open film as it is, without a model: source frames after preprocessing, at their own size.
+    func exportSource(
+        url: URL,
+        codec: Codec,
+        range: Range<Int>,
+        grade: ColorGrade = .neutral,
+        progress: @escaping (Int, Int) -> Void,
+        done: @escaping (Result<Void, Error>) -> Void
+    ) {
+        queue.async(qos: .userInitiated, flags: .enforceQoS) {
+            self.lock.lock()
+            self.hold = true
+            self.cancelExport = false
+            self.lock.unlock()
+            defer {
+                self.lock.lock()
+                self.hold = false
+                let resume = self.wanted != nil && !self.busy
+                if resume { self.busy = true }
+                self.lock.unlock()
+                if resume { self.drain() }
+            }
+            guard let film = self.film else {
+                done(.failure(CLIError("Film fehlt")))
+                return
+            }
+            do {
+                try Export.writeSource(
+                    film: film,
+                    url: url,
+                    codec: codec,
+                    range: range,
+                    grade: grade,
+                    progress: progress,
                     cancelled: {
                         self.lock.lock()
                         let stop = self.cancelExport

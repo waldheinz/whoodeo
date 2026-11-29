@@ -19,14 +19,14 @@ struct TimePlanSheet: View {
                     TableColumn("Muster") { segment in
                         HStack(spacing: 6) {
                             Circle().fill(TimeStrip.color(segment)).frame(width: 8, height: 8)
-                            Text(segment.kind == .blend ? "Mischbilder A" : "Original")
+                            Text(segment.kind.title)
                         }
                     }
                     .width(min: 110, ideal: 130)
                     TableColumn("Phase") { Text($0.phase.map(String.init) ?? "–").monospacedDigit() }
                         .width(min: 40, ideal: 50)
                     TableColumn("Zuversicht") { segment in
-                        Text(segment.kind == .blend ? "\(Int((segment.confidence * 100).rounded())) %" : "–").monospacedDigit()
+                        Text(segment.kind == .original ? "–" : "\(Int((segment.confidence * 100).rounded())) %").monospacedDigit()
                     }
                     .width(min: 70, ideal: 80)
                     TableColumn("Korrektur") { segment in
@@ -39,7 +39,7 @@ struct TimePlanSheet: View {
                 }
                 actions(plan)
             } else {
-                Text("Kein Zeitplan. Zeitstruktur auf Automatisch oder Manuell stellen.")
+                Text("Kein Zeitplan. Automatisch einstellen, um den Film zu messen.")
                     .foregroundStyle(.secondary)
             }
             HStack {
@@ -56,7 +56,7 @@ struct TimePlanSheet: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Zeitstruktur").font(.headline)
             Text(plan.note).font(.callout)
-            Text("\(plan.groups.count) Gruppen · \(Int((plan.coverage * 100).rounded())) % rekonstruiert · \(plan.jumps) Phasensprünge · Zuversicht \(Int((plan.confidence * 100).rounded())) % · Plan \(plan.hash)\(plan.accepted ? "" : " · nicht übernommen")")
+            Text("\(plan.groups.count) Mischgruppen · \(plan.repeats.count) Taktgruppen · \(Int((plan.coverage * 100).rounded())) % erkannt · \(plan.jumps) Phasensprünge · Zuversicht \(Int((plan.confidence * 100).rounded())) % · Plan \(plan.hash)\(plan.accepted ? "" : " · nicht übernommen")")
                 .font(.caption)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -77,9 +77,9 @@ struct TimePlanSheet: View {
             }
             .disabled(segment == nil || segment?.kind == .original)
             Button("Phase −1") { shift(segment, by: -1) }
-                .disabled(segment?.phase == nil)
+                .disabled(segment?.kind != .blend || segment?.phase == nil)
             Button("Phase +1") { shift(segment, by: 1) }
-                .disabled(segment?.phase == nil)
+                .disabled(segment?.kind != .blend || segment?.phase == nil)
             Button("Korrektur entfernen") {
                 guard let segment else { return }
                 session.setTimeOverrides(session.preprocess.overrides.filter { !($0.from < segment.to && $0.to > segment.from) })
@@ -114,7 +114,7 @@ struct TimePlanSheet: View {
 
     /// One line for the panel when part of the film has no pattern the solver knows or the file is short.
     static func warning(_ plan: TimePlan?) -> String? {
-        guard let plan, !plan.groups.isEmpty else { return nil }
+        guard let plan, plan.accepted else { return nil }
         var parts: [String] = []
         let unknown = plan.segments.filter { $0.kind == .original }.reduce(0) { $0 + $1.to - $1.from }
         if plan.accepted, plan.usable > 0, unknown * 10 > plan.usable {

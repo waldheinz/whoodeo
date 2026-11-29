@@ -205,7 +205,7 @@ struct TrainingView: View {
                 session.toggleComparison(url)
             }
         } else if !session.isActiveModel(url) {
-            session.selection = url
+            session.chooseUpscaler(url)
         }
     }
 

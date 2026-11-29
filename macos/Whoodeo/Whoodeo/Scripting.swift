@@ -105,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if on {
             session.showSource(source)
         } else if session.wantedSource == source {
-            session.showSource(.upscale)
+            session.showSource(session.primarySource)
         }
     }
 
@@ -171,11 +171,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated { Session.current?.activeCodec?.rawValue ?? "" }
     }
 
-    @objc var scriptDecimate: String {
-        get { MainActor.assumeIsolated { Session.current?.preprocess.decimate.rawValue ?? "off" } }
+    @objc var scriptTiming: String {
+        get { MainActor.assumeIsolated { Session.current?.preprocess.timing.rawValue ?? "off" } }
         set {
             MainActor.assumeIsolated {
-                guard let problem = Session.current?.setDecimate(named: newValue) else { return }
+                guard let problem = Session.current?.setTiming(named: newValue) else { return }
                 NSScriptCommand.current()?.scriptErrorNumber = errAECoercionFail
                 NSScriptCommand.current()?.scriptErrorString = problem
             }
@@ -261,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         "scriptShowingComparison", "scriptComparisonComputing", "scriptComparisonCached", "scriptComparisonModel",
         "scriptStatus", "scriptFillError", "scriptCachedFrames", "scriptFilling",
         "scriptModel", "scriptModels",
-        "scriptCodec", "scriptSourceCodec", "scriptActiveCodec", "scriptDecimate", "scriptPipeline", "scriptPipelineShown", "scriptColorGrade", "scriptInPoint", "scriptOutPoint", "scriptExporting",
+        "scriptCodec", "scriptSourceCodec", "scriptActiveCodec", "scriptTiming", "scriptPipeline", "scriptPipelineShown", "scriptColorGrade", "scriptInPoint", "scriptOutPoint", "scriptExporting",
         "scriptCurrentFilm", "scriptFilms", "scriptMainPane", "scriptTrainerPath",
     ]
 }

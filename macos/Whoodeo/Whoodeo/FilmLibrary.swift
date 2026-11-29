@@ -11,6 +11,9 @@ nonisolated struct OpenFilm: Codable, Identifiable, Hashable, Sendable {
     /// Preprocessing and color of this film. Nil in lists from before the pipeline panel, which means off and neutral.
     var preprocess: PreprocessConfig?
     var grade: ColorGrade?
+    /// Relative path of this film's upscale model under Models/. Empty means no upscaler.
+    /// Nil in lists from before the per-film model means not yet chosen.
+    var upscaler: String?
 
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
 
@@ -87,6 +90,11 @@ nonisolated enum FilmLibrary {
     static func remember(_ id: String, grade: ColorGrade, in list: inout FilmList) {
         guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
         list.films[index].grade = grade.isNeutral ? nil : grade
+    }
+
+    static func remember(_ id: String, upscaler: String, in list: inout FilmList) {
+        guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
+        list.films[index].upscaler = upscaler
     }
 
     private static func read() -> FilmList {

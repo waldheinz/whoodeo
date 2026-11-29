@@ -13,7 +13,7 @@ nonisolated struct FilmFacts: Sendable {
     /// Frames and rate of the file itself. `count` and `fps` are what the app sees after preprocessing.
     var sourceCount: Int = 0
     var sourceFps: Double = 0
-    /// Decimate cycle in force, nil when every source frame is used.
+    /// Time-map cycle in force, nil when every source frame is used.
     var cycle: Int?
     /// Short hash of the time plan in force, nil without one.
     var plan: String?

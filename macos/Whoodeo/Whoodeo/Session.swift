@@ -63,7 +63,7 @@ final class Session: ObservableObject {
     @Published var pixelHeight = 0
     @Published var milliseconds: Double?
     @Published var modelLabel = ""
-    @Published var status = "Modell in der Seitenleiste wählen"
+    @Published var status = "Film öffnen"
     @Published var failure: String?
     @Published var library: [LibraryModel] = []
     @Published var selection: URL?
@@ -98,13 +98,11 @@ final class Session: ObservableObject {
     @Published private(set) var scaleRate: Double = 0
     /// Preprocessing of the open film, as chosen in the pipeline panel.
     @Published private(set) var preprocess = PreprocessConfig.none
-    /// The scan for repeated frames: 0…1 while it runs, nil otherwise.
+    /// The time-structure measurement: 0…1 while it runs, nil otherwise.
     @Published private(set) var decimateProgress: Double?
-    /// What automatic found, or why the scan stopped. Empty when there is nothing to say.
+    /// What the planner found, or why the measurement stopped. Empty when there is nothing to say.
     @Published private(set) var decimateNote = ""
-    /// The running scan measures the time structure (not only repeats).
-    @Published private(set) var scanningTime = false
-    /// The time plan of the open film, also when automatic did not take it. Nil without one.
+    /// The time plan of the open film, also when it is switched off. Nil without a measurement.
     @Published private(set) var timePlan: TimePlan?
     /// Light and color after the upscaler, per film. The screen shows it at once; an export renders it in.
     @Published var grade = ColorGrade.neutral {
@@ -195,7 +193,6 @@ final class Session: ObservableObject {
     private static let fillCacheKey = "fillCache"
     private static let lastModelKey = "lastModel"
     private static let mainPaneKey = "mainPane"
-    private var didRestoreModel = false
     /// Counts model loads. A load that finishes after a newer one started is dropped.
     private var modelLoad = 0
 
@@ -269,6 +266,7 @@ final class Session: ObservableObject {
     var scaleRemaining: Int {
         guard scaleRate > 0 else { return 0 }
         if exporting {
+            guard modelURL != nil else { return 0 }
             return known.missing(from: inPoint, until: outPoint + 1)
         }
         guard fillCache, !fillHalted else { return 0 }
@@ -334,12 +332,15 @@ final class Session: ObservableObject {
     /// Match the sidebar line, for example "Schritt 21250 · flexibel", or a package name.
     /// Returns a message when nothing unique matches.
     func chooseModel(named query: String) -> String? {
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            chooseUpscaler(nil)
+            return nil
+        }
         switch matchModel(query) {
         case .failure(let problem):
             return problem.message
         case .success(let model):
-            selection = model.url
-            openSelection()
+            chooseUpscaler(model.url)
             return nil
         }
     }
@@ -539,7 +540,7 @@ final class Session: ObservableObject {
     /// Start an export of the in/out range. Returns a message when it cannot start.
     /// The write continues on the engine queue. A file already at `path` is replaced.
     func exportFilm(to path: String) -> String? {
-        guard modelURL != nil, facts != nil, frameCount > 0 else { return "Modell oder Film fehlt." }
+        guard facts != nil, frameCount > 0 else { return "Film fehlt." }
         guard !exporting else { return "Ein Export läuft schon." }
         let expanded = (path as NSString).expandingTildeInPath
         let url = URL(fileURLWithPath: expanded).standardizedFileURL
@@ -561,7 +562,7 @@ final class Session: ObservableObject {
         go(min(max(bild, 1), frameCount) - 1)
     }
 
-    var canExport: Bool { modelURL != nil && facts != nil && !exporting && frameCount > 0 }
+    var canExport: Bool { facts != nil && !exporting && frameCount > 0 }
 
     var displayZoom: DisplayZoom {
         if zoomToFit { return .fit }
@@ -614,10 +615,6 @@ final class Session: ObservableObject {
 
     var placeholder: String {
         if failure != nil { return failure! }
-        if modelURL == nil && library.isEmpty {
-            return "Lege ein .mlxmodel in die Sammlung oder starte ein Training."
-        }
-        if modelURL == nil { return "Wähle links ein Modell. Die Vorschau startet, sobald ein Film offen ist." }
         if facts == nil { return "Öffne einen Film oder leg ihn hier ab." }
         if busy { return "rechnet…" }
         return ""
@@ -678,17 +675,117 @@ final class Session: ObservableObject {
         return responder is NSTextView || responder is NSTextField
     }
 
-    func openSelection() {
-        if comparison != nil, comparison == selection { setComparison(nil) }
-        guard let selection, let (url, codec) = resolvedPackage() else { return }
-        UserDefaults.standard.set(WhoodeoDB.relativeModelPath(of: selection), forKey: Self.lastModelKey)
-        if url == modelURL { return }
+    /// Empty path of the pipeline picker: no upscaler.
+    var upscalerPath: String {
+        selection.map { WhoodeoDB.relativeModelPath(of: $0) } ?? ""
+    }
+
+    /// What the picture shows when nothing is held down: the upscale, or the original without a model.
+    var primarySource: ScreenSource { modelURL == nil ? .original : .upscale }
+
+    /// Picker and scripts: empty path means no upscaler, otherwise a relative model path.
+    func chooseUpscaler(path: String) {
+        if path.isEmpty {
+            chooseUpscaler(nil)
+            return
+        }
+        guard let model = model(matching: path) else { return }
+        chooseUpscaler(model.url)
+    }
+
+    /// Assign the upscale model of the open film, or remember it as the default when none is open.
+    func chooseUpscaler(_ url: URL?) {
         if exporting {
             failure = "Während des Exports bleibt das Modell."
             status = failure!
             return
         }
+        let path = url.map { WhoodeoDB.relativeModelPath(of: $0) } ?? ""
+        rememberLastUpscaler(path)
+        if let id = shownFilmID {
+            persistUpscaler(path, id: id)
+        }
+        applyUpscaler(path)
+    }
+
+    private func model(matching path: String) -> LibraryModel? {
+        library.first {
+            WhoodeoDB.relativeModelPath(of: $0.url) == path || $0.url.lastPathComponent == path
+        }
+    }
+
+    /// Last chosen model, or the first in the library, or none.
+    private func defaultUpscalerPath() -> String {
+        if let name = UserDefaults.standard.string(forKey: Self.lastModelKey) {
+            if name.isEmpty { return "" }
+            if model(matching: name) != nil { return name }
+        }
+        if let first = library.first {
+            return WhoodeoDB.relativeModelPath(of: first.url)
+        }
+        return ""
+    }
+
+    private func rememberLastUpscaler(_ path: String) {
+        UserDefaults.standard.set(path, forKey: Self.lastModelKey)
+    }
+
+    private func persistUpscaler(_ path: String, id: String) {
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, upscaler: path, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+        reloadFilms()
+    }
+
+    /// Load or drop the package for `path` without writing the film list. Empty path means no upscaler.
+    private func applyUpscaler(_ path: String) {
+        if let comparison, let model = model(matching: path), comparison == model.url {
+            setComparison(nil)
+        }
+        if path.isEmpty {
+            selection = nil
+            if modelURL != nil || loadingModel {
+                clearModel()
+            } else if facts != nil {
+                modelLabel = "Kein Upscaler"
+                wantedSource = .original
+                showCurrent()
+            } else {
+                modelLabel = ""
+            }
+            return
+        }
+        guard let model = model(matching: path) else { return }
+        selection = model.url
+        guard let (url, codec) = resolvedPackage() else { return }
+        if url == modelURL { return }
+        wantedSource = .upscale
         loadModel(url, codec: codec)
+    }
+
+    /// Resolve the open film's stored model, or apply the default when it has none yet.
+    private func adoptFilmUpscaler(from entry: OpenFilm?) {
+        let path: String
+        if let stored = entry?.upscaler {
+            if stored.isEmpty {
+                path = ""
+            } else if model(matching: stored) != nil {
+                path = stored
+            } else {
+                path = ""
+                if let id = entry?.id {
+                    persistUpscaler(path, id: id)
+                }
+            }
+        } else {
+            path = defaultUpscalerPath()
+            if let id = entry?.id ?? shownFilmID {
+                persistUpscaler(path, id: id)
+            }
+        }
+        applyUpscaler(path)
     }
 
     /// The sidebar line that is selected.
@@ -855,7 +952,12 @@ final class Session: ObservableObject {
                     self.status = self.failure!
                     return
                 }
-                if removingCurrent { self.clearModel() }
+                if removingCurrent {
+                    if let id = self.shownFilmID {
+                        self.persistUpscaler("", id: id)
+                    }
+                    self.clearModel()
+                }
                 if removingSelection {
                     self.selection = nil
                     let stored = UserDefaults.standard.string(forKey: Self.lastModelKey)
@@ -967,7 +1069,7 @@ final class Session: ObservableObject {
         filling = nil
         index = min(max(next, 0), frameCount - 1)
         adoptStore()
-        if store?.contains(index) == true {
+        if modelURL == nil || store?.contains(index) == true {
             display()
         }
         scrubTask?.cancel()
@@ -1002,7 +1104,7 @@ final class Session: ObservableObject {
         scrubbing = false
         scrubTask?.cancel()
         // The comparison is for stills. Playback starts on the upscale.
-        if wantedSource == .comparison { showSource(.upscale) }
+        if wantedSource == .comparison { showSource(primarySource) }
         playing = true
         playGeneration += 1
         Log.play.info("Wiedergabe ab Bild \(self.index + 1, privacy: .public)")
@@ -1011,12 +1113,21 @@ final class Session: ObservableObject {
 
     /// While the mouse button is down. Without a comparison model the original, also during playback.
     /// With one, the comparison of the still; a click during playback pauses first and stays paused.
+    /// Without an upscaler the original is already on screen, so a click does nothing unless a comparison is set.
     func showAlternate(_ show: Bool) {
-        showSource(show ? (comparison == nil ? .original : .comparison) : .upscale)
+        if !show {
+            showSource(primarySource)
+            return
+        }
+        if comparison != nil {
+            showSource(.comparison)
+        } else if modelURL != nil {
+            showSource(.original)
+        }
     }
 
     func showSource(_ next: ScreenSource) {
-        wantedSource = next == .comparison && comparison == nil ? .upscale : next
+        wantedSource = next == .comparison && comparison == nil ? primarySource : next
         if wantedSource == .comparison, playing {
             finishPlay()
             Log.play.info("Vergleich hält die Wiedergabe an")
@@ -1039,10 +1150,10 @@ final class Session: ObservableObject {
         case .upscale, .original:
             return wantedSource
         case .comparison:
-            guard comparison != nil, !playing else { return .upscale }
+            guard comparison != nil, !playing else { return primarySource }
             if reel.comparison?.contains(index) == true { return .comparison }
             requestComparison(index)
-            return .upscale
+            return primarySource
         }
     }
 
@@ -1055,7 +1166,7 @@ final class Session: ObservableObject {
     func setComparison(_ url: URL?) {
         let next = url == selection ? nil : url
         guard next != comparison else { return }
-        if wantedSource == .comparison { showSource(.upscale) }
+        if wantedSource == .comparison { showSource(primarySource) }
         comparison = next
         dropComparison()
         Log.model.info("Vergleich \(next?.lastPathComponent ?? "-", privacy: .public)")
@@ -1204,7 +1315,7 @@ final class Session: ObservableObject {
 
     private func loadFilm(_ url: URL, id: String) {
         if shownFilmID == id, busy { return }
-        cancelDecimateScan()
+        cancelTimeScan()
         facts = nil
         frameCount = 0
         shownFilmID = id
@@ -1214,18 +1325,18 @@ final class Session: ObservableObject {
         let entry = films.first { $0.id == id }
         preprocess = entry?.preprocess ?? .none
         grade = entry?.grade ?? .neutral
-        // A scan from before resolves at once. The film checks that it was made for this file.
-        let decimate = preprocess.decimateInForce
-        let scan = decimate == .off ? nil : Decimate.cached(filmID: id)
-        let resolved = scan.map { Decimate.resolve(decimate, diffs: $0) }
-        frameMap = resolved?.map
-        decimateNote = resolved?.note ?? ""
+        adoptFilmUpscaler(from: entry)
+        // A measurement from before resolves at once. The film checks that it was made for this file.
+        frameMap = nil
+        decimateNote = ""
         timePlan = nil
-        let features = preprocess.plansTime ? TimeAnalysis.cached(filmID: id) : nil
+        let features = TimeAnalysis.cached(filmID: id)
         if let features {
             let planned = planTime(features, id: id)
-            frameMap = planned.map
-            decimateNote = planned.note
+            if preprocess.plansTime {
+                frameMap = planned.map
+                decimateNote = planned.note
+            }
         }
         releaseArchive()
         busy = true
@@ -1237,9 +1348,6 @@ final class Session: ObservableObject {
                 case .success(let facts):
                     self.loadingFilmID = nil
                     if facts.cycle == nil { self.frameMap = nil }
-                    if self.preprocess.decimateInForce != .off, scan?.count != facts.sourceCount {
-                        self.startDecimateScan(url: url, id: id)
-                    }
                     if self.preprocess.plansTime, features?.count != facts.sourceCount {
                         self.timePlan = nil
                         self.startTimeScan(url: url, id: id)
@@ -1288,7 +1396,7 @@ final class Session: ObservableObject {
 
     /// Drop the picture. The list entry and the cache stay.
     private func closeShownFilm() {
-        cancelDecimateScan()
+        cancelTimeScan()
         frameMap = nil
         timePlan = nil
         preprocess = .none
@@ -1305,7 +1413,13 @@ final class Session: ObservableObject {
         busy = false
         failure = nil
         releaseArchive()
-        status = modelURL == nil ? "Modell in der Seitenleiste wählen" : "Film öffnen"
+        selection = nil
+        if modelURL != nil || loadingModel {
+            clearModel()
+        } else {
+            modelLabel = ""
+        }
+        status = "Film öffnen"
     }
 
     private func startLibraryWatch() {
@@ -1354,21 +1468,16 @@ final class Session: ObservableObject {
         if let selection, !library.contains(where: { $0.url == selection }) {
             self.selection = nil
         }
-        if let modelURL, !urls.contains(modelURL) { clearModel() }
+        if let modelURL, !urls.contains(modelURL) {
+            if let id = shownFilmID {
+                persistUpscaler("", id: id)
+            }
+            clearModel()
+        }
         if let comparison, !library.contains(where: { $0.url == comparison }) { setComparison(nil) }
         if selection != nil, modelURL != nil, !loadingModel {
             syncCodecPackage()
         }
-        guard !didRestoreModel else { return }
-        didRestoreModel = true
-        guard selection == nil,
-              let name = UserDefaults.standard.string(forKey: Self.lastModelKey),
-              let match = library.first(where: {
-                  $0.url.lastPathComponent == name || WhoodeoDB.relativeModelPath(of: $0.url) == name
-              })
-        else { return }
-        selection = match.url
-        openSelection()
     }
 
     private func clearModel() {
@@ -1377,12 +1486,18 @@ final class Session: ObservableObject {
         modelURL = nil
         conditionSize = 0
         activeCodec = nil
-        modelLabel = ""
-        pixelWidth = 0
-        pixelHeight = 0
+        modelLabel = facts != nil ? "Kein Upscaler" : ""
         releaseArchive()
+        engine.dropModel()
         failure = nil
-        status = facts == nil ? "Modell unter Modelle wählen" : status
+        wantedSource = .original
+        if facts != nil {
+            display()
+        } else {
+            pixelWidth = 0
+            pixelHeight = 0
+            status = "Film öffnen"
+        }
     }
 
     /// Quit: stop playback, fill and scans, then wait off the main thread until both engines
@@ -1393,7 +1508,7 @@ final class Session: ObservableObject {
         epoch += 1
         stopPlay()
         scrubTask?.cancel()
-        cancelDecimateScan()
+        cancelTimeScan()
         let engines = [engine] + (comparisonEngine.map { [$0] } ?? [])
         Log.fill.info("Beenden: warte auf das Modell")
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1446,7 +1561,12 @@ final class Session: ObservableObject {
     }
 
     private func showCurrent() {
-        guard modelURL != nil, facts != nil else { return }
+        guard facts != nil else { return }
+        if modelURL == nil {
+            busy = false
+            display()
+            return
+        }
         resetFillHolds()
         adoptStore()
         if store?.contains(index) == true {
@@ -1498,12 +1618,18 @@ final class Session: ObservableObject {
 
     /// Playback hands ProRes samples, or the originals or the comparison while the mouse is down, to the system video display.
     private func beginPlayback() {
-        adoptStore()
+        if modelURL != nil { adoptStore() }
+        if pixelWidth == 0, let facts {
+            pixelWidth = facts.width
+            pixelHeight = facts.height
+        }
         guard pixelWidth > 0, let stage, let reel = reel() else {
             playing = false
             return
         }
-        if known.contains(index) {
+        if modelURL == nil {
+            if status != "Wiedergabe" { status = "Wiedergabe" }
+        } else if known.contains(index) {
             if status != "Wiedergabe · Cache" { status = "Wiedergabe · Cache" }
         } else if status != "rechnet…" {
             status = "rechnet…"
@@ -1519,7 +1645,11 @@ final class Session: ObservableObject {
         case .show(let frame):
             guard playing, frame >= 0, frame < frameCount else { return }
             if frame != index { index = frame }
-            if status != "Wiedergabe · Cache" { status = "Wiedergabe · Cache" }
+            if modelURL == nil {
+                if status != "Wiedergabe" { status = "Wiedergabe" }
+            } else if status != "Wiedergabe · Cache" {
+                status = "Wiedergabe · Cache"
+            }
         case .needs(let frame):
             guard playing else { return }
             if frame <= index + 1, !known.contains(frame), status != "rechnet…" {
@@ -1540,7 +1670,7 @@ final class Session: ObservableObject {
 
     /// The frame under or just ahead of the playhead is missing. Store it, and let the video layer show the ProRes sample.
     private func ensureFrame(_ frame: Int) {
-        guard playing, frame >= 0, frame < frameCount else { return }
+        guard playing, modelURL != nil, frame >= 0, frame < frameCount else { return }
         if known.contains(frame) || playFetching || filling == frame { return }
         playFetching = true
         let generation = playGeneration
@@ -1596,8 +1726,20 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Show the stored frame under the playhead as a still.
+    /// Show the stored frame under the playhead as a still, or the original without a model.
     private func display(milliseconds computed: Double? = nil) {
+        if modelURL == nil {
+            guard let facts else { return }
+            pixelWidth = facts.width
+            pixelHeight = facts.height
+            hasPicture = true
+            milliseconds = nil
+            failure = nil
+            modelLabel = "Kein Upscaler"
+            status = "Bild \(index + 1) von \(frameCount)"
+            showStill()
+            return
+        }
         guard let size = store?.dimensions() else { return }
         pixelWidth = size.width
         pixelHeight = size.height
@@ -1622,7 +1764,12 @@ final class Session: ObservableObject {
 
     /// What the screen may show for the open film and model.
     private func reel() -> Reel? {
-        guard let store, let facts else { return nil }
+        guard let facts else { return nil }
+        if modelURL != nil {
+            guard store != nil else { return nil }
+        } else {
+            guard originals != nil else { return nil }
+        }
         adoptComparison()
         return Reel(store: store, originals: originals, comparison: comparisonStore, fps: max(facts.fps, 1), count: frameCount)
     }
@@ -1771,7 +1918,7 @@ final class Session: ObservableObject {
     func resumeCache() {
         cacheSuspended = false
         cacheSettingsChanged()
-        if shownFilmID != nil, modelURL != nil, facts != nil {
+        if shownFilmID != nil, facts != nil {
             showCurrent()
         } else if status == "Cache wird umgestellt…" {
             status = ""
@@ -1785,7 +1932,7 @@ final class Session: ObservableObject {
         if shown {
             store?.flush()
             let engines = [engine] + (comparisonEngine.map { [$0] } ?? [])
-            cancelDecimateScan()
+            cancelTimeScan()
             releaseArchive()
             for engine in engines {
                 let gate = DispatchSemaphore(value: 0)
@@ -1810,6 +1957,10 @@ final class Session: ObservableObject {
         filling = nil
         exporting = true
         failure = nil
+        if modelURL == nil {
+            startSourceExport(url)
+            return
+        }
         adoptStore()
         guard let store else {
             exporting = false
@@ -1847,30 +1998,38 @@ final class Session: ObservableObject {
         })
     }
 
+    /// Export the open film at source size, without a model or a frame cache.
+    private func startSourceExport(_ url: URL) {
+        let range = inPoint..<(outPoint + 1)
+        status = "exportiert 0 / \(range.count)"
+        engine.exportSource(url: url, codec: codec, range: range, grade: grade, progress: { [weak self] done, total in
+            Task { @MainActor in
+                self?.status = "exportiert \(done) / \(total)"
+            }
+        }, done: { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                self.exporting = false
+                switch result {
+                case .success:
+                    self.failure = nil
+                    self.status = "geschrieben \(url.lastPathComponent)"
+                case .failure(let error):
+                    self.failure = error.localizedDescription
+                    self.status = self.failure!
+                }
+            }
+        })
+    }
+
     func cancelExport() {
         engine.cancelExportNow()
     }
 
     // MARK: Pipeline
 
-    /// Scripts: which repeated frames to drop. Off switches the time structure off,
-    /// anything else means "nur doppelte Bilder" with that cycle.
-    func setDecimate(_ mode: DecimateMode) {
-        guard mode != preprocess.decimateInForce || (mode == .off && preprocess.timing != .off) else { return }
-        guard !exporting else {
-            failure = "Während des Exports bleibt die Vorverarbeitung."
-            status = failure!
-            return
-        }
-        preprocess.decimate = mode
-        preprocess.timing = mode == .off ? .off : .duplicates
-        Log.model.info("Decimate \(mode.rawValue, privacy: .public)")
-        savePreprocess()
-        applyTiming()
-    }
-
-    /// Pipeline panel and scripts: how the time structure is read. Measures the film once,
-    /// then switches the film the app sees. The frame cache of the other choice stays on disk.
+    /// Pipeline panel and scripts: whether the time plan is applied. Off shows the file
+    /// as it is and keeps the plan. On follows it, and measures the film when needed.
     func setTiming(_ mode: TimingMode) {
         guard mode != preprocess.timing else { return }
         guard !exporting else {
@@ -1879,15 +2038,42 @@ final class Session: ObservableObject {
             return
         }
         preprocess.timing = mode
-        // Older versions read only `decimate`: it stays set only where repeats are dropped.
-        if mode == .duplicates {
-            if preprocess.decimate == .off { preprocess.decimate = .auto }
-        } else {
-            preprocess.decimate = .off
-        }
         Log.model.info("Zeitstruktur \(mode.rawValue, privacy: .public)")
         savePreprocess()
         applyTiming()
+    }
+
+    /// "Automatisch einstellen": measure once (or reuse the cache), apply every clear stretch,
+    /// leave the rest original, and turn the plan on. Model and color stay as they are.
+    func detectTiming() {
+        guard !exporting else {
+            failure = "Während des Exports bleibt die Vorverarbeitung."
+            status = failure!
+            return
+        }
+        if preprocess.timing != .on {
+            preprocess.timing = .on
+            savePreprocess()
+        }
+        Log.model.info("Zeitstruktur automatisch einstellen")
+        applyTiming()
+    }
+
+    /// `off`, `on` or `auto` (auto measures and turns the plan on). Returns a message when the name is unknown.
+    func setTiming(named name: String) -> String? {
+        switch name.lowercased() {
+        case "off", "aus", "none":
+            setTiming(.off)
+            return nil
+        case "on", "an":
+            setTiming(.on)
+            return nil
+        case "auto", "automatisch":
+            detectTiming()
+            return nil
+        default:
+            return "Zeitstruktur ist off, on oder auto."
+        }
     }
 
     /// Detail sheet: replaces the corrections of the time plan and plans again.
@@ -1895,7 +2081,7 @@ final class Session: ObservableObject {
         guard overrides != preprocess.overrides, !exporting else { return }
         preprocess.overrides = overrides
         savePreprocess()
-        if preprocess.plansTime { applyTiming() }
+        applyTiming()
     }
 
     /// Detail sheet: show the film at a source frame.
@@ -1921,41 +2107,32 @@ final class Session: ObservableObject {
         reloadFilms()
     }
 
-    /// Bring the film in line with `preprocess`: off, repeats or a time plan, scanning when needed.
+    /// Bring the film in line with `preprocess`: off keeps the plan and shows the file,
+    /// on follows the plan, measuring when the cache is missing.
     private func applyTiming() {
-        cancelDecimateScan()
+        cancelTimeScan()
         decimateNote = ""
-        if !preprocess.plansTime { timePlan = nil }
         guard let facts, let id = shownFilmID else { return }
-        switch preprocess.timing {
-        case .off:
-            switchMap(nil)
-        case .duplicates:
-            guard let scan = Decimate.cached(filmID: id, count: facts.sourceCount) else {
-                startDecimateScan(url: facts.url, id: id)
-                return
-            }
-            let resolved = Decimate.resolve(preprocess.decimateInForce, diffs: scan)
-            decimateNote = resolved.note
-            switchMap(resolved.map)
-        case .auto, .manual:
-            guard let features = TimeAnalysis.cached(filmID: id, count: facts.sourceCount) else {
-                startTimeScan(url: facts.url, id: id)
-                return
-            }
+        let features = TimeAnalysis.cached(filmID: id, count: facts.sourceCount)
+        if let features {
             let planned = planTime(features, id: id)
             decimateNote = planned.note
-            switchMap(planned.map)
+            switchMap(preprocess.plansTime ? planned.map : nil)
+            return
         }
+        if !preprocess.plansTime {
+            switchMap(nil)
+            return
+        }
+        startTimeScan(url: facts.url, id: id)
     }
 
-    /// Solve the plan with the film's corrections. Automatic takes it only when it is clear.
+    /// Solve the plan with the film's corrections. Only accepted plans become a map.
     private func planTime(_ features: TimeFeatures, id: String) -> (map: TimeMap?, note: String) {
         let plan = TimePlanner.solve(
             features,
             fps: features.fps,
             overrides: preprocess.overrides,
-            force: preprocess.timing == .manual,
             solver: SolverParams.cached(filmID: id) ?? .standard
         )
         timePlan = plan
@@ -1967,16 +2144,16 @@ final class Session: ObservableObject {
         }
         Log.model.info("Zeitplan \(plan.hash, privacy: .public): \(plan.note, privacy: .public)")
         guard plan.accepted else {
-            return (nil, plan.groups.isEmpty ? "kein Muster erkannt" : plan.note)
+            return (nil, plan.note)
         }
         return (TimePlanner.map(plan, sharp: features.sharp), plan.note)
     }
 
     /// The solver learns its two parameters from the film (a few dozen groups, a few seconds, in the
     /// background). Until then it uses the standard values; with the fit the plan hash, and so the
-    /// frame cache, changes once.
+    /// frame cache, changes once. Only type A groups need it.
     private func fitSolverIfNeeded(_ plan: TimePlan, id: String) {
-        guard plan.accepted, solverFitting != id, SolverParams.cached(filmID: id) == nil,
+        guard preprocess.plansTime, plan.accepted, !plan.groups.isEmpty, solverFitting != id, SolverParams.cached(filmID: id) == nil,
               let entry = films.first(where: { $0.id == id }) else { return }
         solverFitting = id
         let url = URL(fileURLWithPath: entry.path)
@@ -1994,7 +2171,7 @@ final class Session: ObservableObject {
                         return
                     }
                     Log.model.info("Solver-Parameter κ \(fit.params.kappa, privacy: .public) σ² \(fit.params.sigma2, privacy: .public) aus \(fit.groups, privacy: .public) Gruppen")
-                    if self.shownFilmID == id, self.preprocess.plansTime, !self.exporting { self.applyTiming() }
+                    if self.shownFilmID == id, !self.exporting { self.applyTiming() }
                 case .failure(let error):
                     Log.model.error("Solver-Parameter nicht geschätzt: \(error.localizedDescription, privacy: .public)")
                 }
@@ -2002,21 +2179,11 @@ final class Session: ObservableObject {
         }
     }
 
-    /// `off`, `auto`, `cycle6` or `cycle5`. Returns a message when the name is unknown.
-    func setDecimate(named name: String) -> String? {
-        guard let mode = DecimateMode.parse(name) else {
-            return "Decimate ist off, auto, cycle6 oder cycle5."
-        }
-        setDecimate(mode)
-        return nil
-    }
-
     /// One line for the panel and for scripts, for example "30 → 25 fps · 44847 Bilder".
     var pipelineSummary: String {
         guard let facts else { return "" }
         if let decimateProgress {
-            let what = scanningTime ? "misst Zeitstruktur" : "sucht doppelte Bilder"
-            return "\(what) … \(Int((decimateProgress * 100).rounded())) %"
+            return "misst Zeitstruktur … \(Int((decimateProgress * 100).rounded())) %"
         }
         let rate = { (fps: Double) in fps.formatted(.number.precision(.fractionLength(0...3))) }
         var text = facts.cycle == nil
@@ -2026,26 +2193,24 @@ final class Session: ObservableObject {
         return text
     }
 
-    private func cancelDecimateScan() {
+    private func cancelTimeScan() {
         decimateToken += 1
         decimateCancel?.withLock { $0 = true }
         decimateCancel = nil
         decimateProgress = nil
-        scanningTime = false
     }
 
     /// Measure the time structure on background threads. The film stays as it is until it is done.
     private func startTimeScan(url: URL, id: String) {
-        cancelDecimateScan()
+        cancelTimeScan()
         let token = decimateToken
         let cancel = OSAllocatedUnfairLock(initialState: false)
         decimateCancel = cancel
         decimateProgress = 0
-        scanningTime = true
         decimateNote = ""
         Log.model.info("Zeitstruktur-Messung startet \(url.lastPathComponent, privacy: .public)")
         let report: @Sendable (Double) -> Void = { fraction in
-            Task { @MainActor in self.noteDecimateProgress(fraction, token: token) }
+            Task { @MainActor in self.noteTimeScanProgress(fraction, token: token) }
         }
         Task.detached(priority: .utility) { [weak self] in
             let started = CFAbsoluteTimeGetCurrent()
@@ -2065,13 +2230,11 @@ final class Session: ObservableObject {
         guard token == decimateToken, shownFilmID == id else { return }
         decimateCancel = nil
         decimateProgress = nil
-        scanningTime = false
         switch result {
         case .success(let features):
-            guard preprocess.plansTime else { return }
             let planned = planTime(features, id: id)
             decimateNote = planned.note
-            switchMap(planned.map)
+            switchMap(preprocess.plansTime ? planned.map : nil)
         case .failure(let error):
             if error is CancellationError { return }
             decimateNote = "Messung fehlgeschlagen: \(error.localizedDescription)"
@@ -2079,55 +2242,11 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Measure the frame differences on a background thread. The film stays as it is until the scan is done.
-    private func startDecimateScan(url: URL, id: String) {
-        cancelDecimateScan()
-        let token = decimateToken
-        let cancel = OSAllocatedUnfairLock(initialState: false)
-        decimateCancel = cancel
-        decimateProgress = 0
-        decimateNote = ""
-        Log.model.info("Decimate-Scan startet \(url.lastPathComponent, privacy: .public)")
-        let report: @Sendable (Double) -> Void = { fraction in
-            Task { @MainActor in self.noteDecimateProgress(fraction, token: token) }
-        }
-        Task.detached(priority: .utility) { [weak self] in
-            let started = CFAbsoluteTimeGetCurrent()
-            let result = Result {
-                try Decimate.scan(url: url, progress: report, cancelled: { cancel.withLock { $0 } })
-            }
-            if case .success(let diffs) = result {
-                try? Decimate.store(diffs, filmID: id)
-                let seconds = String(format: "%.1f s", CFAbsoluteTimeGetCurrent() - started)
-                Log.model.info("Decimate-Scan \(diffs.count, privacy: .public) Bilder in \(seconds, privacy: .public)")
-            }
-            await self?.finishDecimateScan(result, token: token, id: id)
-        }
-    }
-
-    private func noteDecimateProgress(_ fraction: Double, token: Int) {
+    private func noteTimeScanProgress(_ fraction: Double, token: Int) {
         guard token == decimateToken, decimateProgress != nil else { return }
         decimateProgress = fraction
     }
 
-    private func finishDecimateScan(_ result: Result<[Float], Error>, token: Int, id: String) {
-        guard token == decimateToken, shownFilmID == id else { return }
-        decimateCancel = nil
-        decimateProgress = nil
-        switch result {
-        case .success(let diffs):
-            let resolved = Decimate.resolve(preprocess.decimateInForce, diffs: diffs)
-            decimateNote = resolved.note
-            switchMap(resolved.map)
-        case .failure(let error):
-            if error is CancellationError { return }
-            decimateNote = "Suche fehlgeschlagen: \(error.localizedDescription)"
-            Log.model.error("Decimate-Scan: \(error.localizedDescription, privacy: .public)")
-        }
-    }
-
-    /// Show the film through another frame map. The playhead stays on the same source frame,
-    /// the in and out points span the film again, and the caches of the new map take over.
     private func switchMap(_ map: FrameMap?) {
         guard map != frameMap, facts != nil, let id = shownFilmID else { return }
         let sourceFrame = frameMap.map { $0.raw[min(max(index, 0), $0.count - 1)] } ?? index

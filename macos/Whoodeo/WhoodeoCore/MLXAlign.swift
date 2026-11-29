@@ -28,22 +28,22 @@ nonisolated final class MLXAlignModel {
     }
 
     static let fileExtension = "mlxmodel"
-    private static let dilations = [1, 2, 4]
-    private static let factor = 4
+    static let dilations = [1, 2, 4]
+    static let factor = 4
     /// State-dict prefix of SPyNet inside latent_up's FeatureAlign.
-    private static let spynetPrefix = "align.spynet."
+    static let spynetPrefix = "align.spynet."
 
     let config: Config
     /// Precision of latent_up and the decoder. float16, what the app
     /// computes; WHOODEO_MLX_PRECISION=float32 overrides it for checks.
     let dtype: DType
     private(set) var p: [String: MLXArray]
-    private let relu: Bool
+    let relu: Bool
     /// When true, the SPyNet flow stays in the graph so its weights can learn.
     /// The default detaches the flow (inference and the usual frozen-SPyNet training).
     var trainSpynet = false
-    private let mean = MLXArray([Float(0.485), 0.456, 0.406])
-    private let std = MLXArray([Float(0.229), 0.224, 0.225])
+    let mean = MLXArray([Float(0.485), 0.456, 0.406])
+    let std = MLXArray([Float(0.229), 0.224, 0.225])
 
     /// What the front features of one frame depend on besides the model: its pixels
     /// (film and source frame), the size, and the condition through FiLM.
@@ -106,16 +106,16 @@ nonisolated final class MLXAlignModel {
 
     // MARK: ops, as mlxport/ops.py
 
-    private func act(_ x: MLXArray) -> MLXArray {
+    func act(_ x: MLXArray) -> MLXArray {
         relu ? maximum(x, Float(0)) : x * sigmoid(x)
     }
 
-    private func weight(_ name: String) -> MLXArray {
+    func weight(_ name: String) -> MLXArray {
         guard let value = p[name] else { fatalError("MLX-Modell: \(name) fehlt") }
         return value
     }
 
-    private func conv(_ name: String, _ x: MLXArray, stride: Int = 1, padding: Int = 1, dilation: Int = 1) -> MLXArray {
+    func conv(_ name: String, _ x: MLXArray, stride: Int = 1, padding: Int = 1, dilation: Int = 1) -> MLXArray {
         var y = conv2d(
             x, weight(name + ".weight"),
             stride: IntOrPair(integerLiteral: stride),
@@ -126,19 +126,19 @@ nonisolated final class MLXAlignModel {
         return y
     }
 
-    private static func avgPool2(_ x: MLXArray) -> MLXArray {
+    static func avgPool2(_ x: MLXArray) -> MLXArray {
         let s = x.shape
         return x.reshaped([s[0], s[1] / 2, 2, s[2] / 2, 2, s[3]]).mean(axes: [2, 4])
     }
 
-    private static func upsampleNearest2(_ x: MLXArray) -> MLXArray {
+    static func upsampleNearest2(_ x: MLXArray) -> MLXArray {
         let s = x.shape
         let wide = broadcast(x.expandedDimensions(axes: [2, 4]), to: [s[0], s[1], 2, s[2], 2, s[3]])
         return wide.reshaped([s[0], 2 * s[1], 2 * s[2], s[3]])
     }
 
     /// Indices and weights of 1-D bilinear sampling, as torch upsample_bilinear2d.
-    private static func sourceIndex(_ sizeIn: Int, _ sizeOut: Int, alignCorners: Bool) -> (MLXArray, MLXArray, MLXArray) {
+    static func sourceIndex(_ sizeIn: Int, _ sizeOut: Int, alignCorners: Bool) -> (MLXArray, MLXArray, MLXArray) {
         var i0 = [Int32](repeating: 0, count: sizeOut)
         var i1 = [Int32](repeating: 0, count: sizeOut)
         var frac = [Float](repeating: 0, count: sizeOut)
@@ -155,7 +155,7 @@ nonisolated final class MLXAlignModel {
         return (MLXArray(i0), MLXArray(i1), MLXArray(frac))
     }
 
-    private static func resizeBilinear(_ x: MLXArray, _ height: Int, _ width: Int, alignCorners: Bool) -> MLXArray {
+    static func resizeBilinear(_ x: MLXArray, _ height: Int, _ width: Int, alignCorners: Bool) -> MLXArray {
         let h = x.dim(1), w = x.dim(2)
         if h == height, w == width, !alignCorners { return x }
         let (y0, y1, fy) = sourceIndex(h, height, alignCorners: alignCorners)
@@ -170,7 +170,7 @@ nonisolated final class MLXAlignModel {
     }
 
     /// common.pad_to: bottom and right to a multiple of `factor`, reflect when it fits.
-    private static func padReflect(_ x: MLXArray, _ factor: Int) -> MLXArray {
+    static func padReflect(_ x: MLXArray, _ factor: Int) -> MLXArray {
         let h = x.dim(1), w = x.dim(2)
         let padH = (factor - h % factor) % factor
         let padW = (factor - w % factor) % factor
@@ -215,7 +215,7 @@ nonisolated final class MLXAlignModel {
 
     // MARK: SPyNet
 
-    private func spynetBlock(_ level: Int, _ input: MLXArray) -> MLXArray {
+    func spynetBlock(_ level: Int, _ input: MLXArray) -> MLXArray {
         var x = input
         for index in 0..<5 {
             x = conv(Self.spynetPrefix + "basic_module.\(level).basic_module.\(index).conv", x, padding: 3)
@@ -224,7 +224,7 @@ nonisolated final class MLXAlignModel {
         return x
     }
 
-    private func computeFlow(_ refIn: MLXArray, _ suppIn: MLXArray) -> MLXArray {
+    func computeFlow(_ refIn: MLXArray, _ suppIn: MLXArray) -> MLXArray {
         var ref = [(refIn - mean) / std]
         var supp = [(suppIn - mean) / std]
         for _ in 0..<5 {
@@ -259,7 +259,7 @@ nonisolated final class MLXAlignModel {
     /// FeatureAlign: previous and next features warped onto the middle ones along the
     /// SPyNet flow (middle -> neighbor), fused with the warp error, added to the middle.
     /// `images` are the padded low frames in fp32, `feats` their features.
-    private func fuse(_ images: [MLXArray], _ feats: [MLXArray]) -> MLXArray {
+    func fuse(_ images: [MLXArray], _ feats: [MLXArray]) -> MLXArray {
         let b = feats[1].dim(0)
         let supp = concatenated([images[0], images[2]], axis: 0)
         let ref = concatenated([images[1], images[1]], axis: 0)
@@ -276,7 +276,7 @@ nonisolated final class MLXAlignModel {
 
     // MARK: latent_up
 
-    private func film(_ condition: MLXArray) -> [(MLXArray, MLXArray)] {
+    func film(_ condition: MLXArray) -> [(MLXArray, MLXArray)] {
         let hidden = act(matmul(condition, weight("film.inner.weight").T) + weight("film.inner.bias"))
         let out = matmul(hidden, weight("film.outer.weight").T) + weight("film.outer.bias")
         let b = condition.dim(0)
@@ -291,12 +291,12 @@ nonisolated final class MLXAlignModel {
         return pairs
     }
 
-    private func block(_ name: String, _ x: MLXArray, dilation: Int) -> MLXArray {
+    func block(_ name: String, _ x: MLXArray, dilation: Int) -> MLXArray {
         let h = conv(name + ".conv1", act(x), padding: dilation, dilation: dilation)
         return x + conv(name + ".conv2", act(h))
     }
 
-    private func blocks(
+    func blocks(
         _ prefix: String, _ count: Int, _ input: MLXArray,
         _ pairs: inout ArraySlice<(MLXArray, MLXArray)>, dilations: [Int] = [1]
     ) -> MLXArray {
