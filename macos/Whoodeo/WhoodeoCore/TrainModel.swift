@@ -41,8 +41,13 @@ enum TrainModel {
         )
     }
 
-    static func fromScratch(_ train: TrainConfig) throws -> MLXAlignModel {
+    static func fromScratch(_ train: TrainConfig) throws -> UpscaleNet {
         seed(train.seed)
+        if train.isSimple {
+            let weights = SimpleSR.initialWeights(inFrames: train.inFrames, outFrames: train.outFrames, channels: train.channels, blocks: train.midBlocks)
+            eval(Array(weights.values))
+            return SimpleSR(config: simpleConfig(train, step: 0, compute: "float32"), weights: weights, dtype: train.computeDType)
+        }
         var weights: [String: MLXArray] = [:]
         try loadFrozen(into: &weights)
         let widths = blockWidths(channels: train.channels, encoderBlocks: train.encoderBlocks, midBlocks: train.midBlocks)
@@ -70,12 +75,28 @@ enum TrainModel {
         return MLXAlignModel(config: makeConfig(train, step: 0, compute: "float32"), weights: weights, dtype: train.computeDType)
     }
 
-    static func load(from url: URL, train: TrainConfig) throws -> MLXAlignModel {
+    static func simpleConfig(_ train: TrainConfig, step: Int, compute: String) -> SimpleSR.Config {
+        SimpleSR.Config(
+            step: step, in_frames: train.inFrames, channels: train.channels, blocks: train.midBlocks, compute: compute,
+            out_frames: train.outFrames
+        )
+    }
+
+    static func load(from url: URL, train: TrainConfig) throws -> UpscaleNet {
         let stored = try loadArrays(url: url.appendingPathComponent("model.safetensors"))
         var weights: [String: MLXArray] = [:]
         for (key, value) in stored { weights[key] = value.asType(.float32) }
         eval(Array(weights.values))
         let data = try Data(contentsOf: url.appendingPathComponent("config.json"))
+        if train.isSimple {
+            let config = try JSONDecoder().decode(SimpleSR.Config.self, from: data)
+            guard config.arch == SimpleSR.arch, config.channels == train.channels,
+                  config.blocks == train.midBlocks, config.in_frames == train.inFrames,
+                  (config.out_frames ?? 1) == train.outFrames else {
+                throw CLIError("Checkpoint passt nicht zum Lauf (simple \(train.inFrames)→\(train.outFrames) Bilder, \(train.midBlocks)×\(train.channels))")
+            }
+            return SimpleSR(config: config, weights: weights, dtype: train.computeDType)
+        }
         var config = try JSONDecoder().decode(MLXAlignModel.Config.self, from: data)
         if config.block_widths.first != train.channels {
             throw CLIError(
@@ -105,8 +126,18 @@ enum TrainModel {
         return max(value, 0).squareRoot()
     }
 
-    static func exportFP16(model: MLXAlignModel, to url: URL, step: Int, train: TrainConfig) throws {
+    static func exportFP16(model: UpscaleNet, to url: URL, step: Int, train: TrainConfig) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        if train.isSimple {
+            let stored = model.p.mapValues { $0.asType(.float16) }
+            eval(Array(stored.values))
+            try MLX.save(arrays: stored, url: url.appendingPathComponent("model.safetensors"))
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(simpleConfig(train, step: step, compute: "float16"))
+                .write(to: url.appendingPathComponent("config.json"))
+            return
+        }
         var stored: [String: MLXArray] = [:]
         for (key, value) in model.p {
             stored[key] = key.hasPrefix(spynetPrefix) ? value.asType(.float32) : value.asType(.float16)

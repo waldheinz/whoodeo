@@ -325,8 +325,19 @@ nonisolated extension WhoodeoDB {
 
     static func packageMeta(_ url: URL) throws -> PackageMeta {
         let data = try Data(contentsOf: url.appendingPathComponent("config.json"))
-        let config = try JSONDecoder().decode(MLXAlignModel.Config.self, from: data)
         let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if raw["arch"] as? String == SimpleSR.arch {
+            let simple = try JSONDecoder().decode(SimpleSR.Config.self, from: data)
+            let stored: [String: Any] = [
+                "arch": SimpleSR.arch, "in_frames": simple.in_frames, "channels": simple.channels,
+                "blocks": simple.blocks, "out_frames": simple.out_frames ?? 1, "condition_size": 0, "compute": simple.compute ?? "float16", "imported": true,
+            ]
+            return PackageMeta(
+                step: simple.step ?? 0, channels: simple.channels, blocksJSON: "[\(simple.blocks)]",
+                dtype: "fp16", configJSON: jsonText(stored, options: [.sortedKeys]) ?? "{}"
+            )
+        }
+        let config = try JSONDecoder().decode(MLXAlignModel.Config.self, from: data)
         let blocks = config.encoder_blocks + [config.blocks]
         let dtype: String
         switch (config.compute ?? (raw["compute"] as? String))?.lowercased() {

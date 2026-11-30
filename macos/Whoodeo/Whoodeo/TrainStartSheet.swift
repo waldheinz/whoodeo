@@ -24,6 +24,9 @@ struct TrainStartSheet: View {
     @State private var placeholder = TrainConfig.automaticName()
     @State private var launchError: String?
 
+    /// Architecture chosen in the form; rows of the other one are hidden.
+    private var arch: String { values["arch"] ?? request.base.arch }
+
     private var isResume: Bool {
         if case .resume = request.mode { return true }
         return false
@@ -54,7 +57,7 @@ struct TrainStartSheet: View {
                 }
                 ForEach(TrainParameterSection.allCases, id: \.self) { section in
                     Section {
-                        ForEach(TrainParameterSpec.specs(in: section)) { spec in
+                        ForEach(TrainParameterSpec.specs(in: section).filter { $0.applies(toArch: arch) }) { spec in
                             row(spec)
                         }
                     } header: {

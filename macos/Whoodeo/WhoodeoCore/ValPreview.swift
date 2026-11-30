@@ -99,7 +99,7 @@ enum ValPreview {
 
     /// Writes the first `sampleCount` deterministic val samples as PNG triples.
     static func write(
-        runName: String, step: Int, model: MLXAlignModel, vae: MLXVAEEncoder,
+        runName: String, step: Int, model: UpscaleNet, vae: MLXVAEEncoder,
         data: TrainDataset, lossFn: TrainLoss?
     ) throws {
         let samples = try data.previewSamples(Self.sampleCount)
@@ -110,13 +110,15 @@ enum ValPreview {
             let (pred, psnr, ssim) = try predict(sample, model: model, vae: vae, lossFn: lossFn)
             let lowH = sample.low.dim(1), lowW = sample.low.dim(2)
             let highH = sample.high.dim(1), highW = sample.high.dim(2)
+            // Several outputs (both fields) stand one below the other.
+            let pictures = sample.high.dim(0)
             eval(sample.low, sample.high, pred)
             let low = sample.low.asArray(Float.self)
             let high = sample.high.asArray(Float.self)
             let out = pred.asArray(Float.self)
-            guard let lowImage = upscaledInput(low, width: lowW, height: lowH, targetWidth: highW, targetHeight: highH),
-                  let predImage = imageNHWC(out, width: highW, height: highH),
-                  let origImage = imageNHWC(high, width: highW, height: highH)
+            guard let lowImage = upscaledInput(low, channels: sample.low.dim(3), width: lowW, height: lowH, targetWidth: highW, targetHeight: highH),
+                  let predImage = imageNHWC(out, width: highW, height: highH * pictures),
+                  let origImage = imageNHWC(high, width: highW, height: highH * pictures)
             else {
                 throw CLIError("Val-Bild \(index) lässt sich nicht schreiben")
             }
@@ -156,22 +158,17 @@ enum ValPreview {
     }
 
     private static func predict(
-        _ sample: TrainSample, model: MLXAlignModel, vae: MLXVAEEncoder, lossFn: TrainLoss?
+        _ sample: TrainSample, model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss?
     ) throws -> (pred: MLXArray, psnr: Double?, ssim: Double?) {
-        let height = sample.low.dim(1), width = sample.low.dim(2)
-        let padded = padTo(sample.low, 4)
-        let z = model.code(padded.asType(model.dtype), padded, sample.condition.asType(model.dtype))
-        let shift = vae.shift.reshaped([1, 1, 1, TrainModel.latent]).asType(z.dtype)
-        let scale = vae.scale.reshaped([1, 1, 1, TrainModel.latent]).asType(z.dtype)
-        let rgb = model.decode(z / scale + shift)
-        let pred = clip(rgb[0..., 0 ..< 2 * height, 0 ..< 2 * width].asType(.float32), min: Float(0), max: Float(1))
+        let (z, rgb) = model.forward(sample.low, condition: sample.condition, latent: lossFn != nil, pixels: true)
+        let pred = clip(rgb!, min: Float(0), max: Float(1))
         eval(pred)
         var psnr: Double? = Double(TrainLoss.psnr(pred, sample.high))
         var ssim: Double?
         if let lossFn {
-            let target = vae.normalizedCode(sample.high)
+            let target = z.map { _ in vae.normalizedCode(sample.high).asType(.float32) }
             let (_, values) = lossFn.terms(
-                predZ: z.asType(.float32), targetZ: target.asType(.float32),
+                predZ: z, targetZ: target,
                 predRGB: pred, targetRGB: sample.high, metrics: true
             )
             let scalars = lossFn.scalars(values)
@@ -180,14 +177,15 @@ enum ValPreview {
         return (pred, psnr, ssim)
     }
 
-    /// Middle low frame (channels 3–5 of the 9-channel stack), drawn to the master size.
-    private static func upscaledInput(_ lowNHWC: [Float], width: Int, height: Int, targetWidth: Int, targetHeight: Int) -> CGImage? {
+    /// Middle low frame of the stack, drawn to the master size.
+    private static func upscaledInput(_ lowNHWC: [Float], channels: Int, width: Int, height: Int, targetWidth: Int, targetHeight: Int) -> CGImage? {
         let plane = width * height
+        let center = 3 * (channels / 3 / 2)
         var planar = [Float](repeating: 0, count: plane * 3)
         for i in 0..<plane {
-            planar[i] = lowNHWC[i * 9 + 3]
-            planar[plane + i] = lowNHWC[i * 9 + 4]
-            planar[2 * plane + i] = lowNHWC[i * 9 + 5]
+            planar[i] = lowNHWC[i * channels + center]
+            planar[plane + i] = lowNHWC[i * channels + center + 1]
+            planar[2 * plane + i] = lowNHWC[i * channels + center + 2]
         }
         guard let small = PlaygroundImage.image(planar: planar, width: width, height: height) else { return nil }
         if targetWidth == width, targetHeight == height { return small }

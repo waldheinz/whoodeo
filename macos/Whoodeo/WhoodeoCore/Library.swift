@@ -65,6 +65,7 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
         let config = Self.config(checkpoint.configJSON)
         let blocks = config.blocks ?? Self.lastBlock(checkpoint.blocksJSON) ?? 0
         let frames = config.inFrames ?? 3
+        let outputs = config.outFrames ?? 1
         var detail = "Schritt \(checkpoint.step)"
         if let runDate = Self.runDate(checkpoint.runName) {
             detail += " · Lauf \(runDate)"
@@ -80,7 +81,7 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
         }
         return LibraryModel(
             url: url,
-            title: "latent_up \(blocks)×\(checkpoint.channels) · \(frames) Bilder",
+            title: "\(config.arch ?? "latent_up") \(blocks)×\(checkpoint.channels) · \(frames) Bilder" + (outputs > 1 ? " → \(outputs)" : ""),
             detail: detail,
             symbol: "arrow.up.left.and.arrow.down.right",
             tint: .orange,
@@ -93,8 +94,10 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
     }
 
     private struct ConfigBits {
+        var arch: String?
         var blocks: Int?
         var inFrames: Int?
+        var outFrames: Int?
         var conditionSize: Int?
     }
 
@@ -103,8 +106,10 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return ConfigBits() }
         return ConfigBits(
+            arch: object["arch"] as? String,
             blocks: object["blocks"] as? Int,
             inFrames: object["in_frames"] as? Int,
+            outFrames: object["out_frames"] as? Int,
             conditionSize: object["condition_size"] as? Int
         )
     }

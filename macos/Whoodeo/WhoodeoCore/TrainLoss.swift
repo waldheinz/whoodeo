@@ -60,7 +60,7 @@ nonisolated final class TrainLoss {
     /// `metrics` (validation) also computes the cheap Oklab and MS-SSIM terms with weight 0, so PSNR/SSIM
     /// and the curves stay comparable; they do not enter the total. VGG runs only when it is loaded.
     func terms(
-        predZ: MLXArray, targetZ: MLXArray?, predRGB: MLXArray?, targetRGB: MLXArray, metrics: Bool = false
+        predZ: MLXArray?, targetZ: MLXArray?, predRGB: MLXArray?, targetRGB: MLXArray, metrics: Bool = false
     ) -> (total: MLXArray, values: [String: MLXArray]) {
         var total: MLXArray?
         var values: [String: MLXArray] = [:]
@@ -69,7 +69,7 @@ nonisolated final class TrainLoss {
             let part = term * weight
             total = total.map { $0 + part } ?? part
         }
-        if let targetZ, config.latentWeight > 0 || metrics {
+        if let predZ, let targetZ, config.latentWeight > 0 || metrics {
             let latent = mean(abs(predZ - targetZ))
             values["latent_l1"] = latent
             add(latent, config.latentWeight)

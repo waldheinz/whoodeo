@@ -136,12 +136,14 @@ final class Session: ObservableObject {
     /// Length of the loaded package's condition input, 0 without one.
     private var conditionSize = 0
     private var deleteTarget: URL?
-    private var librarySource: DispatchSourceFileSystemObject?
-    private var libraryWatches: [DispatchSourceFileSystemObject] = []
+    private var libraryWatch: ChangeWatch?
     /// The open film after preprocessing: `count` and `fps` as shown, `sourceCount` and `sourceFps` of the file.
     @Published private(set) var facts: FilmFacts?
     /// Which source frames the open film keeps. Nil when it keeps all of them.
     private var frameMap: FrameMap?
+    /// Pictures per frame of the film: 2 while a model that splits a blend into both fields is
+    /// loaded. Then the film runs at twice the rate and index `i` shows field `i % 2` of frame `i / 2`.
+    private var fields = 1
     private var decimateToken = 0
     /// Film whose solver parameters are being measured.
     private var solverFitting: String?
@@ -848,11 +850,11 @@ final class Session: ObservableObject {
     /// Nil for a package without FiLM on an unprocessed film, so older caches keep their names.
     private func conditionTag() -> String? {
         let condition = conditionSize > 0 ? (activeCodec ?? wantedCodec()).cacheTag : nil
-        return Self.archiveTag(condition, frameMap)
+        return Self.archiveTag(condition, frameMap, fields: fields)
     }
 
-    private static func archiveTag(_ condition: String?, _ map: FrameMap?) -> String? {
-        let parts = [condition, map?.cacheTag].compactMap { $0 }
+    private static func archiveTag(_ condition: String?, _ map: FrameMap?, fields: Int) -> String? {
+        let parts = [condition, map?.cacheTag, fields > 1 ? "f\(fields)" : nil].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: "-")
     }
 
@@ -1196,7 +1198,7 @@ final class Session: ObservableObject {
         let package = model.url
         guard package != modelURL else { return }
         do {
-            let tag = Self.archiveTag(model.conditionInput ? wantedCodec().cacheTag : nil, frameMap)
+            let tag = Self.archiveTag(model.conditionInput ? wantedCodec().cacheTag : nil, frameMap, fields: fields)
             comparisonStore = try FrameStore.open(filmID: shownFilmID, model: package, count: facts.count, condition: tag)
             comparisonPackage = package
         } catch {
@@ -1219,7 +1221,7 @@ final class Session: ObservableObject {
             comparisonEngine = engine
             comparisonLoading = true
             Log.model.info("Vergleich lädt \(package.lastPathComponent, privacy: .public)")
-            engine.openFilm(facts.url, filmID: shownFilmID, map: frameMap) { _ in }
+            engine.openFilm(facts.url, filmID: shownFilmID, map: frameMap, fields: fields) { _ in }
             let codec = activeCodec ?? wantedCodec()
             engine.openModel(package, condition: codec) { [weak self] result in
                 Task { @MainActor in
@@ -1305,6 +1307,15 @@ final class Session: ObservableObject {
             if facts == nil {
                 status = "Film öffnen"
             }
+            if info.outFrames != fields {
+                // A field-splitting model shows the film at twice the rate; switchMap shows the frame.
+                if facts != nil {
+                    switchMap(frameMap, fields: info.outFrames)
+                } else {
+                    fields = info.outFrames
+                }
+                return
+            }
             showCurrent()
         case .failure(let error):
             loadingModel = false
@@ -1341,7 +1352,8 @@ final class Session: ObservableObject {
         releaseArchive()
         busy = true
         status = "öffnet \(url.lastPathComponent)"
-        engine.openFilm(url, filmID: id, map: frameMap) { [weak self] result in
+        let openedFields = fields
+        engine.openFilm(url, filmID: id, map: frameMap, fields: openedFields) { [weak self] result in
             Task { @MainActor in
                 guard let self, self.loadingFilmID == id else { return }
                 switch result {
@@ -1353,7 +1365,7 @@ final class Session: ObservableObject {
                         self.startTimeScan(url: url, id: id)
                     }
                     self.facts = facts
-                    self.originals = Originals(url: facts.url, map: self.frameMap)
+                    self.originals = Originals(url: facts.url, map: self.frameMap, fields: self.fields)
                     self.frameCount = facts.count
                     self.index = 0
                     self.inPoint = 0
@@ -1364,6 +1376,13 @@ final class Session: ObservableObject {
                     self.filmCodec = facts.codec
                     Log.model.info("Film-Codec \(facts.codecName, privacy: .public) → \(facts.codec.rawValue, privacy: .public)")
                     self.rememberShownFacts(facts, id: id)
+                    // A model that loaded meanwhile wants other pictures per frame.
+                    if self.fields != openedFields {
+                        let wanted = self.fields
+                        self.fields = openedFields
+                        self.switchMap(self.frameMap, fields: wanted)
+                        return
+                    }
                     // Automatic follows the film: another codec loads another package, and that shows the frame.
                     if !self.syncCodecPackage() {
                         self.showCurrent()
@@ -1424,43 +1443,18 @@ final class Session: ObservableObject {
 
     private func startLibraryWatch() {
         reloadLibrary()
-        if librarySource == nil {
-            librarySource = watchFolder(ModelLibrary.directory)
-        }
-        if libraryWatches.isEmpty {
-            let db = WhoodeoPaths.databaseURL
-            let paths = [
-                WhoodeoPaths.supportDirectory,
-                db,
-                URL(fileURLWithPath: db.path + "-wal"),
-                URL(fileURLWithPath: db.path + "-shm"),
-            ]
-            for path in paths {
-                if let source = watchFolder(path) {
-                    libraryWatches.append(source)
-                }
+        if libraryWatch == nil {
+            libraryWatch = ChangeWatch([ModelLibrary.directory] + ChangeWatch.databaseFiles) { [weak self] in
+                self?.reloadLibrary()
             }
         }
     }
 
-    private func watchFolder(_ folder: URL) -> DispatchSourceFileSystemObject? {
-        let fd = Darwin.open(folder.path, O_EVTONLY)
-        guard fd >= 0 else { return nil }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .extend, .rename, .delete, .attrib],
-            queue: .main
-        )
-        source.setEventHandler { [weak self] in
-            self?.reloadLibrary()
-        }
-        source.setCancelHandler { Darwin.close(fd) }
-        source.resume()
-        return source
-    }
-
+    /// Only a changed list is published; metric rows of a training leave it alone.
     private func reloadLibrary() {
-        library = ModelLibrary.models()
+        let models = ModelLibrary.models()
+        guard models != library else { return }
+        library = models
         let urls = library.map(\.url)
         DispatchQueue.global(qos: .utility).async {
             FrameStore.pruneModelCaches(keep: Set(urls.map(FrameStore.modelKey(of:))))
@@ -1491,6 +1485,13 @@ final class Session: ObservableObject {
         engine.dropModel()
         failure = nil
         wantedSource = .original
+        if fields != 1 {
+            if facts != nil {
+                switchMap(frameMap, fields: 1)
+            } else {
+                fields = 1
+            }
+        }
         if facts != nil {
             display()
         } else {
@@ -1545,6 +1546,14 @@ final class Session: ObservableObject {
         known = Coverage(count: frameCount)
         flushCoverage()
         resetScale()
+    }
+
+    /// A computed frame stores every picture of its source frame (both fields), so all count as known.
+    private func noteStored(_ index: Int) {
+        let first = index - index % fields
+        for picture in first ..< first + fields where picture == index || store?.contains(picture) == true {
+            known.insert(picture)
+        }
     }
 
     private func adoptStore() {
@@ -1682,7 +1691,7 @@ final class Session: ObservableObject {
                 guard token == self.epoch else { return }
                 switch result {
                 case .success(let shown):
-                    if shown.stored { self.known.insert(shown.index) }
+                    if shown.stored { self.noteStored(shown.index) }
                     if !shown.fromCache { self.noteScaled(1) }
                     guard self.playing else { return }
                     self.scheduleFill(allowWhilePlaying: true)
@@ -1713,7 +1722,7 @@ final class Session: ObservableObject {
         busy = false
         switch result {
         case .success(let shown):
-            if shown.stored { known.insert(shown.index) }
+            if shown.stored { noteStored(shown.index) }
             if !shown.fromCache { noteScaled(1) }
             if shown.index == index, shown.stored, !playing {
                 display(milliseconds: shown.fromCache ? nil : shown.milliseconds)
@@ -1840,7 +1849,7 @@ final class Session: ObservableObject {
                 case .success(let shown):
                     self.fillStrikes = 0
                     self.fillError = nil
-                    if shown.stored { self.known.insert(shown.index) }
+                    if shown.stored { self.noteStored(shown.index) }
                     if !shown.fromCache { self.noteScaled(1) }
                     Log.fill.debug("fill speichert Bild \(shown.index + 1, privacy: .public)")
                     if self.playing {
@@ -2087,13 +2096,15 @@ final class Session: ObservableObject {
     /// Detail sheet: show the film at a source frame.
     func showSourceFrame(_ source: Int) {
         guard let facts, facts.count > 0 else { return }
-        scrub(frameMap?.index(forSource: source) ?? min(max(source, 0), facts.count - 1))
+        let frame = frameMap?.index(forSource: source) ?? source
+        scrub(min(max(frame * fields, 0), facts.count - 1))
     }
 
     /// The source frame behind the frame on screen, for the detail sheet.
     var currentSourceFrame: Int {
-        guard let frameMap, frameMap.count > 0 else { return index }
-        return frameMap.raw[min(max(index, 0), frameMap.count - 1)]
+        let frame = max(index, 0) / fields
+        guard let frameMap, frameMap.count > 0 else { return frame }
+        return frameMap.raw[min(frame, frameMap.count - 1)]
     }
 
     private func savePreprocess() {
@@ -2186,7 +2197,7 @@ final class Session: ObservableObject {
             return "misst Zeitstruktur … \(Int((decimateProgress * 100).rounded())) %"
         }
         let rate = { (fps: Double) in fps.formatted(.number.precision(.fractionLength(0...3))) }
-        var text = facts.cycle == nil
+        var text = facts.cycle == nil && facts.fps == facts.sourceFps
             ? "\(rate(facts.fps)) fps · \(facts.count) Bilder"
             : "\(rate(facts.sourceFps)) → \(rate(facts.fps)) fps · \(facts.count) Bilder"
         if !decimateNote.isEmpty { text += " · \(decimateNote)" }
@@ -2247,13 +2258,17 @@ final class Session: ObservableObject {
         decimateProgress = fraction
     }
 
-    private func switchMap(_ map: FrameMap?) {
-        guard map != frameMap, facts != nil, let id = shownFilmID else { return }
-        let sourceFrame = frameMap.map { $0.raw[min(max(index, 0), $0.count - 1)] } ?? index
+    /// New preprocessing or pictures per frame (`fields`, nil keeps it). The frame on screen stays.
+    private func switchMap(_ map: FrameMap?, fields next: Int? = nil) {
+        let nextFields = next ?? fields
+        guard map != frameMap || nextFields != fields, facts != nil, let id = shownFilmID else { return }
+        let sourceFrame = currentSourceFrame
+        let part = min(max(index, 0) % fields, nextFields - 1)
         releaseArchive()
         frameMap = map
+        fields = nextFields
         busy = true
-        engine.applyMap(map) { [weak self] result in
+        engine.applyMap(map, fields: nextFields) { [weak self] result in
             Task { @MainActor in
                 guard let self, self.shownFilmID == id else { return }
                 self.busy = false
@@ -2261,9 +2276,10 @@ final class Session: ObservableObject {
                 case .success(let facts):
                     if facts.cycle == nil { self.frameMap = nil }
                     self.facts = facts
-                    self.originals = Originals(url: facts.url, map: self.frameMap)
+                    self.originals = Originals(url: facts.url, map: self.frameMap, fields: self.fields)
                     self.frameCount = facts.count
-                    self.index = min(self.frameMap?.index(forSource: sourceFrame) ?? sourceFrame, max(facts.count - 1, 0))
+                    let frame = self.frameMap?.index(forSource: sourceFrame) ?? sourceFrame
+                    self.index = min(frame * self.fields + part, max(facts.count - 1, 0))
                     self.inPoint = 0
                     self.outPoint = max(facts.count - 1, 0)
                     self.known = Coverage(count: facts.count)
@@ -2287,6 +2303,7 @@ final class Session: ObservableObject {
         estimatingGrade = true
         let url = facts.url
         let map = frameMap
+        let fields = fields
         let id = shownFilmID
         let frame = min(max(index, 0), frameCount - 1)
         let cached = store?.contains(frame) == true ? store : nil
@@ -2296,7 +2313,7 @@ final class Session: ObservableObject {
                 if let cached {
                     buffer = try cached.image(at: frame)
                 } else {
-                    let decoded = try Film.open(url, map: map).decode(at: frame)
+                    let decoded = try Film.open(url, map: map, fields: fields).decode(at: frame)
                     buffer = try ColorTransfer.tagged(decoded.rgb, width: decoded.width, height: decoded.height)
                 }
                 return ColorGrade.auto(for: ColorGrade.image(buffer))

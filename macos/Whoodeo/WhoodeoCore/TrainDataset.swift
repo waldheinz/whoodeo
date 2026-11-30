@@ -1,10 +1,10 @@
 import Foundation
 import MLX
 
-/// One packed training example: 3 low frames, the master at t, and the codec vector.
+/// One packed training example: `in_frames` low frames, the master at t, and the codec vector.
 struct TrainSampleMeta: Sendable {
     var name: String
-    /// Master frame of the target (`high`).
+    /// Master frame of the (first) target (`high`).
     var frame: Int
     /// Center low frame of the input; equals `frame` for a 1/1 preset.
     var lowFrame: Int
@@ -14,8 +14,8 @@ struct TrainSampleMeta: Sendable {
 }
 
 struct TrainSample {
-    var low: MLXArray   // (1, h, w, 9) in [0, 1]
-    var high: MLXArray  // (1, 2h, 2w, 3) in [0, 1]
+    var low: MLXArray   // (1, h, w, 3·in_frames) in [0, 1]
+    var high: MLXArray  // (out_frames, 2h, 2w, 3) in [0, 1], the targets of one window in order
     var condition: MLXArray // (1, condition_size)
     var unknown: Bool
     var meta: TrainSampleMeta
@@ -61,7 +61,13 @@ final class TrainDataset {
                 skipped += 1
                 continue
             }
-            if (pair.frameRatioNum, pair.frameRatioDen) != (1, 1), pair.lowFrames(masterFrames: pair.frames) < 3 {
+            if config.outFrames > 1, (pair.frameRatioNum, pair.frameRatioDen) != (config.outFrames, 1) {
+                throw CLIError(
+                    "out-frames \(config.outFrames) braucht Presets mit frame_ratio \(config.outFrames)/1 (ein Low-Bild aus \(config.outFrames) Master-Bildern); "
+                        + "\(pair.preset) hat \(pair.frameRatioNum)/\(pair.frameRatioDen)"
+                )
+            }
+            if (pair.frameRatioNum, pair.frameRatioDen) != (1, 1), pair.lowFrames(masterFrames: pair.frames) < config.inFrames {
                 skipped += 1
                 continue
             }
@@ -91,20 +97,23 @@ final class TrainDataset {
         try makeCursor().previewSamples(count)
     }
 
-    func prefetcher(workers: Int, batch: Int, capacity: Int = 5) -> TrainPrefetcher {
-        TrainPrefetcher(dataset: self, workers: workers, batchSize: batch, capacity: capacity, seed: seed)
+    /// The queue holds two batches per worker, so a few slow reads from the share (a cold seek
+    /// into a master takes up to a second) do not drain it at once.
+    func prefetcher(workers: Int, batch: Int) -> TrainPrefetcher {
+        TrainPrefetcher(dataset: self, workers: workers, batchSize: batch, capacity: max(5, 2 * workers), seed: seed)
     }
 
     static func packLow(_ planes: [[Float]], width: Int, height: Int) -> [Float] {
         let plane = width * height
-        var out = [Float](repeating: 0, count: height * width * 9)
+        let channels = 3 * planes.count
+        var out = [Float](repeating: 0, count: height * width * channels)
         for y in 0..<height {
             for x in 0..<width {
                 let pix = y * width + x
                 var channel = 0
                 for frame in planes {
                     for c in 0..<3 {
-                        out[(pix * 9) + channel] = frame[c * plane + pix]
+                        out[(pix * channels) + channel] = frame[c * plane + pix]
                         channel += 1
                     }
                 }
@@ -187,28 +196,28 @@ final class TrainCursor {
         let orig = try handles.open(origURL, frames: pair.frames)
         // A low file of a non-1/1 preset has its own frame count (e.g. 2/1: floor(N / 2)).
         let low = try handles.open(lowURL, frames: pair.lowFrames(masterFrames: pair.frames))
+        let radius = config.inFrames / 2
         let t: Int      // center low frame
-        let target: Int // master frame trained against L[t]
-        let prev: Int
-        let next: Int
+        let target: Int // (first) master frame trained against L[t]
+        let window: [Int]
         if (pair.frameRatioNum, pair.frameRatioDen) == (1, 1) {
             let frames = min(orig.count, low.count, pair.frames)
             if frames < 1 { return nil }
             t = Int(rng.next() % UInt64(frames))
             target = t
-            prev = max(t - 1, 0)
-            next = min(t + 1, frames - 1)
+            window = (-radius...radius).map { min(max(t + $0, 0), frames - 1) }
         } else {
-            // Interior low frames only, so L[t-1] and L[t+1] are real neighbours,
-            // and M[target] must exist in the master.
+            // Interior low frames only, so all neighbours L[t±radius] are real,
+            // and every target M[target ..< target + outFrames] must exist in the master.
+            // With 2 outputs on a 2/1 preset: L[k] = mix(M[2k], M[2k+1]) (tmix of n-1 and n, select odd n).
             let masterCount = min(orig.count, pair.frames)
-            var lastLow = low.count - 2
-            while lastLow >= 1, pair.masterIndex(lowIndex: lastLow) > masterCount - 1 { lastLow -= 1 }
-            if lastLow < 1 { return nil }
-            t = 1 + Int(rng.next() % UInt64(lastLow))
-            target = pair.masterIndex(lowIndex: t)
-            prev = t - 1
-            next = t + 1
+            let first: (Int) -> Int = { [config] t in config.outFrames > 1 ? t * pair.frameRatioNum : pair.masterIndex(lowIndex: t) }
+            var lastLow = low.count - 1 - radius
+            while lastLow >= radius, first(lastLow) + config.outFrames - 1 > masterCount - 1 { lastLow -= 1 }
+            if lastLow < radius { return nil }
+            t = radius + Int(rng.next() % UInt64(lastLow - radius + 1))
+            target = first(t)
+            window = (-radius...radius).map { t + $0 }
         }
         var ox = 0, oy = 0, cropW = orig.width, cropH = orig.height
         if let crop = config.cropSize {
@@ -225,22 +234,20 @@ final class TrainCursor {
         }
         let lx = ox / 2, ly = oy / 2, lw = cropW / 2, lh = cropH / 2
         if low.width < lx + lw || low.height < ly + lh { return nil }
-        // Sequential t-1, t, t+1 on the same low handle: one seek, then decode forward.
-        let lowPlanes = [
-            try low.crop(frame: prev, x: lx, y: ly, width: lw, height: lh),
-            try low.crop(frame: t, x: lx, y: ly, width: lw, height: lh),
-            try low.crop(frame: next, x: lx, y: ly, width: lw, height: lh),
-        ]
-        let highPlane = try orig.crop(frame: target, x: ox, y: oy, width: cropW, height: cropH)
+        // Sequential frames on the same low handle: one seek, then decode forward.
+        let lowPlanes = try window.map { try low.crop(frame: $0, x: lx, y: ly, width: lw, height: lh) }
+        let targets = (0..<config.outFrames).map { target + $0 }
+        let highNHWC = try targets.flatMap {
+            TrainDataset.planarToNHWC(try orig.crop(frame: $0, x: ox, y: oy, width: cropW, height: cropH), width: cropW, height: cropH)
+        }
         let lowNHWC = TrainDataset.packLow(lowPlanes, width: lw, height: lh)
-        let highNHWC = TrainDataset.planarToNHWC(highPlane, width: cropW, height: cropH)
         let detected = SourceCodec.detect(ffmpegName: pair.codec)
         let unknown = unknownChance > 0 && rng.unit() < unknownChance
         let codec: SourceCodec = unknown ? .unknown : detected
         let vector = codec.vector(size: config.conditionSize)
         return TrainSample(
-            low: MLXArray(lowNHWC, [1, lh, lw, 9]),
-            high: MLXArray(highNHWC, [1, cropH, cropW, 3]),
+            low: MLXArray(lowNHWC, [1, lh, lw, 3 * window.count]),
+            high: MLXArray(highNHWC, [targets.count, cropH, cropW, 3]),
             condition: MLXArray(vector, [1, config.conditionSize]),
             unknown: unknown,
             meta: TrainSampleMeta(

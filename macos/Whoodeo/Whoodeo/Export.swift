@@ -143,6 +143,23 @@ nonisolated enum Export {
         stored: (Int) -> Void
     ) async throws -> (data: Data, rgb: [Float]?) {
         if let data = try store.data(at: index) { return (data, nil) }
+        let pictures = try await predictPictures(index, film: film, predictor: predictor)
+        var mine: (data: Data, rgb: [Float]?)?
+        for picture in pictures where picture.index == index || !store.contains(picture.index) {
+            let data = try store.put(rgb: picture.rgb, width: picture.width, height: picture.height, index: picture.index)
+            stored(picture.index)
+            if picture.index == index { mine = (data, picture.rgb) }
+        }
+        guard let mine else { throw CLIError("Bild \(index + 1) fehlt in der Ausgabe des Modells") }
+        return mine
+    }
+
+    /// Runs the model once for the frame behind `index` and returns every picture of that frame:
+    /// one, or both fields when the film shows two pictures per frame. A net with fewer outputs
+    /// than the film has fields repeats its last one.
+    static func predictPictures(
+        _ index: Int, film: Film, predictor: Predictor
+    ) async throws -> [(index: Int, rgb: [Float], width: Int, height: Int)] {
         let window = try await film.window(at: index, frames: predictor.info.inFrames)
         let predicted = try predictor.predict(
             stack: window.stack,
@@ -150,9 +167,12 @@ nonisolated enum Export {
             height: window.current.height,
             frames: window.frames
         )
-        let data = try store.put(rgb: predicted.image, width: predicted.width, height: predicted.height, index: index)
-        stored(index)
-        return (data, predicted.image)
+        let first = index - film.field(index)
+        let end = min(first + film.fields, film.facts.count)
+        return (first ..< end).map { picture in
+            let rgb = predicted.images[min(picture - first, predicted.images.count - 1)]
+            return (picture, rgb, predicted.width, predicted.height)
+        }
     }
 
     private static func writePassthrough(

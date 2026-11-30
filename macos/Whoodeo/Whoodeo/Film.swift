@@ -45,7 +45,19 @@ nonisolated struct Decoded {
 /// Without a frame map that is the file itself. With one, index `i` is source frame `map.raw[i]`,
 /// timed evenly at the reduced rate over the same total length, so the sound stays in place.
 nonisolated final class Film {
-    private(set) var facts: FilmFacts
+    /// The film after preprocessing, one picture per (kept) source frame.
+    private var plain: FilmFacts
+    /// Output pictures per source frame: 2 when the model splits a blend into both fields.
+    /// Then index `i` is picture `i % fields` of frame `i / fields`, at twice the rate.
+    private(set) var fields = 1
+    /// What the app sees: `plain` with `fields` pictures per frame.
+    var facts: FilmFacts {
+        guard fields > 1 else { return plain }
+        var doubled = plain
+        doubled.count *= fields
+        doubled.fps *= Double(fields)
+        return doubled
+    }
     /// The file as it is.
     let source: FilmFacts
     let audio: [AudioFacts]
@@ -66,12 +78,12 @@ nonisolated final class Film {
     private static let heldLimit = 16
 
     @concurrent
-    static func load(_ url: URL, map: FrameMap? = nil) async throws -> Film {
-        try open(url, map: map)
+    static func load(_ url: URL, map: FrameMap? = nil, fields: Int = 1) async throws -> Film {
+        try open(url, map: map, fields: fields)
     }
 
     /// Opens the file on the calling thread. A map made for another frame count is ignored.
-    static func open(_ url: URL, map: FrameMap? = nil) throws -> Film {
+    static func open(_ url: URL, map: FrameMap? = nil, fields: Int = 1) throws -> Film {
         var message = [CChar](repeating: 0, count: 512)
         let opened = message.withUnsafeMutableBufferPointer { buffer in
             url.path.withCString { source_open($0, buffer.baseAddress, Int32(buffer.count)) }
@@ -118,6 +130,7 @@ nonisolated final class Film {
         )
         let film = Film(facts: facts, audio: audio, frameDuration: duration, reader: opened)
         film.apply(map)
+        film.fields = max(fields, 1)
         return film
     }
 
@@ -145,11 +158,71 @@ nonisolated final class Film {
         frameDuration: CMTime,
         reader: OpaquePointer
     ) {
-        self.facts = facts
+        self.plain = facts
         self.source = facts
         self.audio = audio
         self.sourceDuration = frameDuration
         self.reader = reader
+    }
+
+
+    /// Switch how many output pictures stand for one frame (1, or 2 for both fields of a blend).
+    func setFields(_ count: Int) {
+        fields = max(count, 1)
+    }
+
+    /// Which picture of its frame index `i` is: 0, or 1 for the later field.
+    func field(_ index: Int) -> Int { max(index, 0) % fields }
+
+    /// The frame (after preprocessing) behind index `i`.
+    private func frameIndex(_ index: Int) -> Int { max(index, 0) / fields }
+
+    /// Length of one picture as the app sees it.
+    var frameDuration: CMTime {
+        fields > 1 ? Film.scaled(plainFrameDuration, by: 1, over: Int64(fields)) : plainFrameDuration
+    }
+
+    /// The source frame behind a picture of the app, clamped to the film.
+    func sourceIndex(_ index: Int) -> Int { plainSourceIndex(frameIndex(index)) }
+
+    func time(for index: Int) -> CMTime {
+        guard fields > 1 else { return plainTime(for: index) }
+        let frame = frameIndex(index)
+        let start = plainTime(for: frame)
+        let part = field(index)
+        guard part > 0 else { return start }
+        return CMTimeAdd(start, Film.scaled(plainDuration(at: frame), by: Int64(part), over: Int64(fields)))
+    }
+
+    func duration(at index: Int) -> CMTime {
+        guard fields > 1 else { return plainDuration(at: index) }
+        return Film.scaled(plainDuration(at: frameIndex(index)), by: 1, over: Int64(fields))
+    }
+
+    func frame(at index: Int) async throws -> Decoded {
+        try decode(at: index)
+    }
+
+    /// Decodes on the calling thread. One film is not safe to share between threads.
+    /// Both pictures of a frame show the same source frame.
+    func decode(at index: Int) throws -> Decoded {
+        guard fields > 1 else { return try plainDecode(at: index) }
+        var decoded = try plainDecode(at: frameIndex(index))
+        let clamped = min(max(index, 0), max(facts.count - 1, 0))
+        decoded.index = clamped
+        decoded.time = time(for: clamped)
+        return decoded
+    }
+
+    /// Previous, current, next frame around the frame behind index `i`; with fields both
+    /// pictures of a frame share one window. `frames` names the source frame of each plane.
+    func window(at index: Int, frames: Int) async throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
+        guard fields > 1 else { return try plainWindow(at: index, frames: frames) }
+        var window = try plainWindow(at: frameIndex(index), frames: frames)
+        let clamped = min(max(index, 0), max(facts.count - 1, 0))
+        window.current.index = clamped
+        window.current.time = time(for: clamped)
+        return window
     }
 
     /// Switch the preprocessing. Nil shows every source frame again.
@@ -160,7 +233,7 @@ nonisolated final class Film {
         pairOrder = []
         guard let next, next.rawCount == source.count, next.count > 0 else {
             map = nil
-            facts = source
+            plain = source
             return
         }
         map = next
@@ -169,18 +242,18 @@ nonisolated final class Film {
         logical.fps = next.fps(source: source.fps)
         logical.cycle = next.cycle
         logical.plan = next.plan
-        facts = logical
+        plain = logical
     }
 
-    /// Length of one frame as the app sees it.
-    var frameDuration: CMTime {
+    /// Length of one frame after preprocessing.
+    private var plainFrameDuration: CMTime {
         guard let map else { return sourceDuration }
         return CMTimeMultiplyByRatio(sourceDuration, multiplier: Int32(map.cycle), divisor: Int32(map.cycle - 1))
     }
 
     /// The source frame behind a frame of the app, clamped to the film.
-    func sourceIndex(_ index: Int) -> Int {
-        let clamped = min(max(index, 0), max(facts.count - 1, 0))
+    private func plainSourceIndex(_ index: Int) -> Int {
+        let clamped = min(max(index, 0), max(plain.count - 1, 0))
         guard let map else { return clamped }
         return map.raw[clamped]
     }
@@ -189,18 +262,18 @@ nonisolated final class Film {
         source_close(reader)
     }
 
-    func time(for index: Int) -> CMTime {
-        guard facts.count > 0 else { return .zero }
+    private func plainTime(for index: Int) -> CMTime {
+        guard plain.count > 0 else { return .zero }
         if let map {
             // Even steps from the first source stamp: `cycle` source frames become `cycle - 1`.
             let start = Film.stamp(0, reader)
             return CMTimeAdd(start, Film.scaled(sourceDuration, by: Int64(max(index, 0)) * Int64(map.cycle), over: Int64(map.cycle - 1)))
         }
-        if index < facts.count { return Film.stamp(max(index, 0), reader) }
-        let last = Film.stamp(facts.count - 1, reader)
-        let extra = index - (facts.count - 1)
+        if index < plain.count { return Film.stamp(max(index, 0), reader) }
+        let last = Film.stamp(plain.count - 1, reader)
+        let extra = index - (plain.count - 1)
         guard extra > 0, extra <= Int(Int32.max) else { return last }
-        return CMTimeAdd(last, CMTimeMultiply(frameDuration, multiplier: Int32(extra)))
+        return CMTimeAdd(last, CMTimeMultiply(plainFrameDuration, multiplier: Int32(extra)))
     }
 
     /// `duration · multiplier / divisor` in 64 bits. CMTimeMultiplyByRatio takes 32-bit factors,
@@ -216,26 +289,22 @@ nonisolated final class Film {
         return CMTime(seconds: seconds, preferredTimescale: 90_000)
     }
 
-    func duration(at index: Int) -> CMTime {
-        if map != nil { return frameDuration }
-        guard index + 1 < facts.count else { return frameDuration }
-        let delta = CMTimeSubtract(time(for: index + 1), time(for: index))
-        return delta.seconds > 0 ? delta : frameDuration
-    }
-
-    func frame(at index: Int) async throws -> Decoded {
-        try decode(at: index)
+    private func plainDuration(at index: Int) -> CMTime {
+        if map != nil { return plainFrameDuration }
+        guard index + 1 < plain.count else { return plainFrameDuration }
+        let delta = CMTimeSubtract(plainTime(for: index + 1), plainTime(for: index))
+        return delta.seconds > 0 ? delta : plainFrameDuration
     }
 
     /// Decodes on the calling thread. One film is not safe to share between threads.
-    func decode(at index: Int) throws -> Decoded {
-        let clamped = min(max(index, 0), max(facts.count - 1, 0))
+    private func plainDecode(at index: Int) throws -> Decoded {
+        let clamped = min(max(index, 0), max(plain.count - 1, 0))
         if let map, map.op(at: clamped) != 0 {
             return try decodeVirtual(clamped, map: map)
         }
-        var decoded = try decodeSource(sourceIndex(clamped))
+        var decoded = try decodeSource(plainSourceIndex(clamped))
         decoded.index = clamped
-        decoded.time = time(for: clamped)
+        decoded.time = plainTime(for: clamped)
         return decoded
     }
 
@@ -254,13 +323,13 @@ nonisolated final class Film {
             for offset in 0..<TimeSolver.inputs {
                 planes.append(try decodeSource(first + offset).rgb)
             }
-            pair = TimeSolver.reconstructPair(planes, width: facts.width, height: facts.height, params: map.solver)
+            pair = TimeSolver.reconstructPair(planes, width: plain.width, height: plain.height, params: map.solver)
             pairHeld[first] = pair
             pairOrder.append(first)
             while pairOrder.count > 2 { pairHeld.removeValue(forKey: pairOrder.removeFirst()) }
         }
         let rgb = op == TimeSolver.opS3 ? pair.s3 : pair.s4
-        let decoded = Decoded(index: index, time: time(for: index), width: facts.width, height: facts.height, rgb: rgb)
+        let decoded = Decoded(index: index, time: plainTime(for: index), width: plain.width, height: plain.height, rgb: rgb)
         virtualHeld[index] = decoded
         virtualOrder.append(index)
         while virtualOrder.count > 4 {
@@ -272,7 +341,7 @@ nonisolated final class Film {
     /// 8-bit luma of a source frame on a grid of every `step`-th pixel, for frame comparisons.
     /// Reading the frames in order never seeks.
     func luma(source index: Int, step: Int, into buffer: inout [UInt8]) throws -> (width: Int, height: Int) {
-        let needed = ((facts.width + step - 1) / step) * ((facts.height + step - 1) / step)
+        let needed = ((plain.width + step - 1) / step) * ((plain.height + step - 1) / step)
         if buffer.count < needed { buffer = [UInt8](repeating: 0, count: needed) }
         var width: Int32 = 0
         var height: Int32 = 0
@@ -296,7 +365,7 @@ nonisolated final class Film {
     private func decodeSource(_ index: Int) throws -> Decoded {
         let clamped = min(max(index, 0), max(source.count - 1, 0))
         if let hit = held[clamped] { return hit }
-        let plane = facts.width * facts.height
+        let plane = plain.width * plain.height
         var rgb = [Float](repeating: 0, count: plane * 3)
         var width: Int32 = 0
         var height: Int32 = 0
@@ -309,8 +378,8 @@ nonisolated final class Film {
         }
         let pictureWidth = Int(width)
         let pictureHeight = Int(height)
-        if pictureWidth != facts.width || pictureHeight != facts.height {
-            throw CLIError("Bild \(clamped + 1) ist \(pictureWidth)×\(pictureHeight), der Film \(facts.width)×\(facts.height)")
+        if pictureWidth != plain.width || pictureHeight != plain.height {
+            throw CLIError("Bild \(clamped + 1) ist \(pictureWidth)×\(pictureHeight), der Film \(plain.width)×\(plain.height)")
         }
         let decoded = Decoded(
             index: clamped,
@@ -326,22 +395,22 @@ nonisolated final class Film {
     /// Previous, current, next. The same edge repeat as `iter_reconstructions`.
     /// `frames` names the source frame of each plane (the edge repeats the first or last one).
     /// With a frame map the neighbors are the kept frames, so a repeat never stands in for one.
-    func window(at index: Int, frames: Int) async throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
+    private func plainWindow(at index: Int, frames: Int) throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
         let radius = frames / 2
         var planes: [[Float]] = []
         var slots: [Int] = []
         var variants: [Int] = []
         var current: Decoded?
         for dt in -radius...radius {
-            let slot = min(max(index + dt, 0), max(facts.count - 1, 0))
-            let decoded = try await frame(at: slot)
+            let slot = min(max(index + dt, 0), max(plain.count - 1, 0))
+            let decoded = try plainDecode(at: slot)
             planes.append(decoded.rgb)
-            slots.append(sourceIndex(slot))
+            slots.append(plainSourceIndex(slot))
             variants.append(map?.variant(at: slot) ?? 0)
             if dt == 0 { current = decoded }
         }
         guard let current else { throw CLIError("Bild \(index) fehlt") }
-        return (Pixels.stack(planes), current, FrameKeys(film: facts.url, slots: slots, variants: variants))
+        return (Pixels.stack(planes), current, FrameKeys(film: plain.url, slots: slots, variants: variants))
     }
 
     private func remember(_ decoded: Decoded) {

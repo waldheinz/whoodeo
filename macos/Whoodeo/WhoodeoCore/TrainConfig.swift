@@ -6,6 +6,13 @@ import MLX
 nonisolated struct TrainConfig: Equatable, Sendable {
     var name: String
     var parentCheckpointID: Int? = nil
+    /// `latent_up` (VAE latent, SPyNet alignment, FiLM) or `simple` (early-fusion pixel net, see `SimpleSR`).
+    var arch: String = "latent_up"
+    /// Low frames per window, centered on the target. latent_up is fixed at 3.
+    var inFrames: Int = 3
+    /// Pictures the net yields per window. 2 needs presets with frame ratio 2/1: both master
+    /// frames M[2k], M[2k+1] behind low frame k (both fields of a 50i → 25p blend). simple only.
+    var outFrames: Int = 1
     var channels: Int = 64
     var encoderBlocks: [Int] = [2, 4]
     var midBlocks: Int = 12
@@ -44,6 +51,8 @@ nonisolated struct TrainConfig: Equatable, Sendable {
 
     var spynetLearningRate: Float { learningRate * spynetLrScale }
 
+    var isSimple: Bool { arch == SimpleSR.arch }
+
     var spynetLabel: String {
         trainSpynet ? String(format: "SPyNet: trainiert (%.2g× LR)", spynetLrScale) : "SPyNet: eingefroren"
     }
@@ -52,6 +61,10 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return "SPyNet: eingefroren" }
+        if object["arch"] as? String == SimpleSR.arch {
+            let out = object["out_frames"] as? Int ?? 1
+            return "simple, \(object["in_frames"] as? Int ?? 3) Bilder\(out > 1 ? " → \(out)" : ""), ohne VAE und SPyNet"
+        }
         let train: Bool
         if let value = object["train_spynet"] as? Bool { train = value }
         else if let value = object["train_spynet"] as? Int { train = value != 0 }
@@ -71,7 +84,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     }
 
     var blocksJSON: String {
-        let values = encoderBlocks + [midBlocks]
+        let values = isSimple ? [midBlocks] : encoderBlocks + [midBlocks]
         if let data = try? JSONSerialization.data(withJSONObject: values),
            let text = String(data: data, encoding: .utf8)
         {
@@ -82,14 +95,14 @@ nonisolated struct TrainConfig: Equatable, Sendable {
 
     var configJSON: String {
         var object: [String: Any] = [
-            "arch": "latent_up",
-            "align": "feature",
             "activation": "relu",
-            "in_frames": 3,
-            "condition": "codec",
-            "condition_size": conditionSize,
+            "condition_size": isSimple ? 0 : conditionSize,
             "compute": dtype == "bf16" ? "bfloat16" : "float32",
         ]
+        if !isSimple {
+            object["align"] = "feature"
+            object["condition"] = "codec"
+        }
         for spec in TrainParameterSpec.all {
             object[spec.key] = spec.json(self)
         }
@@ -121,6 +134,22 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     func validated() throws -> TrainConfig {
         var copy = self
         if copy.channels < 1 { throw CLIError("channels muss positiv sein") }
+        switch copy.arch {
+        case SimpleSR.arch:
+            if copy.inFrames < 1 || copy.inFrames % 2 == 0 {
+                throw CLIError("in-frames muss ungerade sein (1, 3, 5, …), nicht \(copy.inFrames)")
+            }
+            if !(1...2).contains(copy.outFrames) {
+                throw CLIError("out-frames muss 1 oder 2 sein, nicht \(copy.outFrames)")
+            }
+            // No latent: the latent term does not exist for this net.
+            copy.latentWeight = 0
+        case "latent_up":
+            copy.inFrames = 3
+            copy.outFrames = 1
+        default:
+            throw CLIError("arch muss latent_up oder simple sein, nicht \(copy.arch)")
+        }
         if copy.encoderBlocks.contains(where: { $0 < 1 }) || copy.midBlocks < 1 {
             throw CLIError("blocks müssen positiv sein")
         }

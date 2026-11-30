@@ -155,7 +155,7 @@ struct PipelinePanel: View {
         guard let facts = session.facts else { return "–" }
         let rate = { (fps: Double) in fps.formatted(.number.precision(.fractionLength(0...3))) }
         let frames = facts.count.formatted(.number)
-        var text = facts.cycle == nil
+        var text = facts.cycle == nil && facts.fps == facts.sourceFps
             ? "\(rate(facts.fps)) fps · \(frames) Bilder"
             : "\(rate(facts.sourceFps)) → \(rate(facts.fps)) fps · \(frames) Bilder"
         if !session.decimateNote.isEmpty { text += " · \(session.decimateNote)" }

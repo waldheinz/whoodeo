@@ -54,12 +54,15 @@ nonisolated struct Reel: Sendable {
 nonisolated final class Originals: @unchecked Sendable {
     private let url: URL
     private let map: FrameMap?
+    private let fields: Int
     private let lock = NSLock()
     private var film: Film?
 
-    init(url: URL, map: FrameMap? = nil) {
+    /// With `fields` 2 both pictures of a frame show its original.
+    init(url: URL, map: FrameMap? = nil, fields: Int = 1) {
         self.url = url
         self.map = map
+        self.fields = fields
     }
 
     /// One original frame as 16-bit RGB, tagged BT.709 like the cache. The layer scales it.
@@ -68,7 +71,7 @@ nonisolated final class Originals: @unchecked Sendable {
     func sample(at index: Int, time: CMTime, duration: CMTime) throws -> CMSampleBuffer {
         lock.lock()
         defer { lock.unlock() }
-        if film == nil { film = try Film.open(url, map: map) }
+        if film == nil { film = try Film.open(url, map: map, fields: fields) }
         let decoded = try film!.decode(at: index)
         let buffer = try Pixels.rgba16(decoded.rgb, width: decoded.width, height: decoded.height)
         CVBufferRemoveAllAttachments(buffer)

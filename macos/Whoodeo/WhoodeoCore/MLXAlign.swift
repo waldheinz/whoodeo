@@ -402,3 +402,21 @@ nonisolated final class MLXAlignModel {
         return values
     }
 }
+
+nonisolated extension MLXAlignModel: UpscaleNet {
+    var inFrames: Int { config.in_frames }
+    var outFrames: Int { 1 }
+    var conditionSize: Int { config.condition_size }
+
+    func forward(_ low: MLXArray, condition: MLXArray, latent: Bool, pixels: Bool) -> (z: MLXArray?, rgb: MLXArray?) {
+        let height = low.dim(1), width = low.dim(2)
+        let padded = Self.padReflect(low, Self.factor)
+        let z = code(padded.asType(dtype), padded, condition.asType(dtype))
+        var rgb: MLXArray?
+        if pixels {
+            let full = decode(z / weight("vae.latent_scale") + weight("vae.latent_shift"))
+            rgb = full[0..., 0 ..< 2 * height, 0 ..< 2 * width].asType(.float32)
+        }
+        return (latent ? z.asType(.float32) : nil, rgb)
+    }
+}

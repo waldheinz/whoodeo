@@ -43,6 +43,8 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
     let write: (inout TrainConfig, String) throws -> Void
     let json: (TrainConfig) -> Any
     let readJSON: (inout TrainConfig, Any) -> Void
+    /// Architecture the parameter belongs to; nil for every one. The form hides it for the others.
+    var only: String? = nil
 
     var id: String { key }
 
@@ -51,23 +53,33 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
 
     var isLossWeight: Bool { section == .loss }
 
+    func applies(toArch arch: String) -> Bool { only == nil || only == arch }
+
     static func spec(key: String) -> TrainParameterSpec? { all.first { $0.key == key } }
     static func specs(in section: TrainParameterSection) -> [TrainParameterSpec] { all.filter { $0.section == section } }
 
     static let all: [TrainParameterSpec] = [
         // Architektur
+        choice("arch", "arch", .architecture, .newOnly, "Modell",
+               "latent_up (VAE, SPyNet, FiLM) oder simple (gestapelte Bilder, Residual-Blöcke, PixelShuffle)",
+               \.arch, ["latent_up", "simple"]),
+        int("in_frames", "in-frames", .architecture, .newOnly, "Eingangsbilder",
+            "Low-Bilder pro Fenster, ungerade, zentriert auf das Ziel", \.inFrames, 1...9, only: "simple"),
+        int("out_frames", "out-frames", .architecture, .newOnly, "Ausgabebilder",
+            "1, oder 2 für beide Halbbilder eines Blends (nur Presets mit frame_ratio 2/1): 25 → 50 Bilder/s",
+            \.outFrames, 1...2, only: "simple"),
         int("channels", "channels", .architecture, .newOnly, "Kanäle",
             "Breite der Feature-Maps", \.channels, 8...512),
         intList("encoder_blocks", "encoder-blocks", .architecture, .newOnly, "Encoder-Blöcke",
-                "Residual-Blöcke je Encoder-Stufe, z. B. 2,4", \.encoderBlocks),
-        int("blocks", "blocks", .architecture, .newOnly, "Mittlere Blöcke",
-            "Residual-Blöcke in der Mitte", \.midBlocks, 1...64),
+                "Residual-Blöcke je Encoder-Stufe, z. B. 2,4", \.encoderBlocks, only: "latent_up"),
+        int("blocks", "blocks", .architecture, .newOnly, "Residual-Blöcke",
+            "latent_up: Blöcke in der Mitte; simple: alle Blöcke", \.midBlocks, 1...64),
         choice("dtype", "dtype", .architecture, .newOnly, "Rechen-Datentyp",
                "fp32 oder bf16 im Training", \.dtype, ["fp32", "bf16"]),
 
         // Optimierer & Schedule
         int("steps", "steps", .optimizer, .always, "Schritte",
-            "Optimierer-Schritte; beim Fortsetzen zusätzlich zum letzten Checkpoint", \.steps, 1...10_000_000),
+            "Gesamtzahl der Optimierer-Schritte des Laufs; Fortsetzen trainiert bis dahin weiter", \.steps, 1...10_000_000),
         float("lr", "lr", .optimizer, .always, "Lernrate",
               "Start-Lernrate (AdamW)", \.learningRate, 1e-8...1),
         choice("schedule", "schedule", .optimizer, .always, "LR-Verlauf",
@@ -77,13 +89,13 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         int("grad_accum", "grad-accum", .optimizer, .always, "Gradient-Akkumulation",
             "Mikro-Batches pro Optimierer-Schritt", \.gradAccum, 1...256),
         bool("train_spynet", "train-spynet", .optimizer, .always, "SPyNet mittrainieren",
-             "Sonst bleibt der optische Fluss eingefroren", \.trainSpynet),
+             "Sonst bleibt der optische Fluss eingefroren", \.trainSpynet, only: "latent_up"),
         float("spynet_lr_scale", "spynet-lr-scale", .optimizer, .always, "SPyNet-LR-Faktor",
-              "SPyNet lernt mit Lernrate × Faktor", \.spynetLrScale, 1e-6...10),
+              "SPyNet lernt mit Lernrate × Faktor", \.spynetLrScale, 1e-6...10, only: "latent_up"),
 
         // Loss-Gewichte
         float("w_latent", "w-latent", .loss, .always, "Latent L1",
-              "L1 auf den VAE-Latents, braucht keinen Decode", \.latentWeight, 0...1000),
+              "L1 auf den VAE-Latents, braucht keinen Decode", \.latentWeight, 0...1000, only: "latent_up"),
         float("w_oklab", "w-oklab", .loss, .always, "Oklab",
               "L1 im Oklab-Farbraum auf dem decodierten Bild", \.oklabWeight, 0...1000),
         float("w_ms_ssim", "w-ms-ssim", .loss, .always, "MS-SSIM",
@@ -113,7 +125,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         stringList("presets", "presets", .data, .always, "Presets",
                    "Codec-Presets, leer = alle", \.presets),
         float("codec_unknown", "codec-unknown", .data, .always, "Codec unbekannt",
-              "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“", \.codecUnknown, 0...1),
+              "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“", \.codecUnknown, 0...1, only: "latent_up"),
         int("workers", "workers", .data, .always, "Prefetch-Threads",
             "0 = synchron ohne Hintergrund-Queue", \.workers, 0...32),
         TrainParameterSpec(
@@ -147,7 +159,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
 
     private static func int(
         _ key: String, _ flag: String, _ section: TrainParameterSection, _ scope: TrainParameterScope,
-        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, Int>, _ range: ClosedRange<Int>
+        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, Int>, _ range: ClosedRange<Int>, only: String? = nil
     ) -> TrainParameterSpec {
         TrainParameterSpec(
             key: key, flag: flag, section: section, scope: scope, label: label, help: help, kind: .int(range),
@@ -161,13 +173,14 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             json: { $0[keyPath: path] },
             readJSON: { config, any in
                 if let value = intValue(any) { config[keyPath: path] = value }
-            }
+            },
+            only: only
         )
     }
 
     private static func float(
         _ key: String, _ flag: String, _ section: TrainParameterSection, _ scope: TrainParameterScope,
-        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, Float>, _ range: ClosedRange<Double>
+        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, Float>, _ range: ClosedRange<Double>, only: String? = nil
     ) -> TrainParameterSpec {
         TrainParameterSpec(
             key: key, flag: flag, section: section, scope: scope, label: label, help: help, kind: .float(range),
@@ -183,13 +196,14 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             json: { NSDecimalNumber(string: floatText($0[keyPath: path])) },
             readJSON: { config, any in
                 if let value = doubleValue(any) { config[keyPath: path] = Float(value) }
-            }
+            },
+            only: only
         )
     }
 
     private static func bool(
         _ key: String, _ flag: String, _ section: TrainParameterSection, _ scope: TrainParameterScope,
-        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, Bool>
+        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, Bool>, only: String? = nil
     ) -> TrainParameterSpec {
         TrainParameterSpec(
             key: key, flag: flag, section: section, scope: scope, label: label, help: help, kind: .bool,
@@ -205,7 +219,8 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             readJSON: { config, any in
                 if let value = any as? Bool { config[keyPath: path] = value }
                 else if let value = intValue(any) { config[keyPath: path] = value != 0 }
-            }
+            },
+            only: only
         )
     }
 
@@ -232,7 +247,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
 
     private static func intList(
         _ key: String, _ flag: String, _ section: TrainParameterSection, _ scope: TrainParameterScope,
-        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, [Int]>
+        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, [Int]>, only: String? = nil
     ) -> TrainParameterSpec {
         TrainParameterSpec(
             key: key, flag: flag, section: section, scope: scope, label: label, help: help, kind: .list,
@@ -248,7 +263,8 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             json: { $0[keyPath: path] },
             readJSON: { config, any in
                 if let values = any as? [Int], !values.isEmpty { config[keyPath: path] = values }
-            }
+            },
+            only: only
         )
     }
 

@@ -26,7 +26,7 @@ enum TrainLoop {
 
         let runID: Int
         var startStep = 0
-        var model: MLXAlignModel
+        var model: UpscaleNet
         let optimizer = TrainAdamW(learningRate: config.learningRate, weightDecay: 0)
 
         if let resumeID {
@@ -47,6 +47,9 @@ enum TrainLoop {
                 }
             }
             startStep = last.step
+            if config.steps <= startStep {
+                throw CLIError("Lauf \(run.name) steht schon bei Schritt \(startStep); steps ist die Gesamtzahl des Laufs und muss größer sein")
+            }
             try db.updateRunConfig(runID, configJSON: config.configJSON(mergingInto: run.configJSON), cropSize: config.cropSize)
             try db.updateRunStatus(runID, status: "running", finished: false)
             fputs("resume \(run.name) ab Schritt \(startStep)\n", stderr)
@@ -81,15 +84,17 @@ enum TrainLoop {
                 status: "running",
                 notes: "from scratch"
             )
-            fputs("from scratch \(config.name)  \(config.channels) Kanäle  crop \(config.cropSize.map(String.init) ?? "voll")\n", stderr)
+            fputs("from scratch \(config.name)  \(config.arch)  \(config.channels) Kanäle  crop \(config.cropSize.map(String.init) ?? "voll")\n", stderr)
         }
 
         try db.setRunPid(getpid(), runID: runID)
-        model.trainSpynet = config.trainSpynet
+        (model as? MLXAlignModel)?.trainSpynet = config.trainSpynet
         try db.clearStopRequest(runID: runID)
         stepDecodes = 0
         fputs("Loss aktiv: \(config.activeLossText)\n", stderr)
-        fputs(config.pixelLossActive ? "VAE-Decode im Trainingsschritt: an\n" : "VAE-Decode im Trainingsschritt: übersprungen (nur Latent)\n", stderr)
+        if !config.isSimple {
+            fputs(config.pixelLossActive ? "VAE-Decode im Trainingsschritt: an\n" : "VAE-Decode im Trainingsschritt: übersprungen (nur Latent)\n", stderr)
+        }
         let lossFn = try TrainLoss(config: config)
         let vae = try MLXVAEEncoder()
         installStopHandler()
@@ -106,7 +111,9 @@ enum TrainLoop {
         eval(Array(spyBefore.values))
         let spyTrainable = keys.filter { $0.hasPrefix(TrainModel.spynetPrefix) }.count
         fputs("\(keys.count) trainierbare Tensoren, davon \(spyTrainable) SPyNet\n", stderr)
-        if config.trainSpynet {
+        if config.isSimple {
+            fputs("simple: \(config.inFrames) Bilder, \(config.midBlocks) Blöcke × \(config.channels) Kanäle, ohne VAE und SPyNet\n", stderr)
+        } else if config.trainSpynet {
             fputs(
                 String(format: "SPyNet wird mittrainiert, lr %.2e (%.2g×)\n", config.spynetLearningRate, config.spynetLrScale),
                 stderr
@@ -124,11 +131,12 @@ enum TrainLoop {
         var lastTrain: [String: Float] = [:]
         var lastVal: [String: Float] = [:]
         var ran = 0
-        let endStep = startStep + config.steps
+        // `steps` is the run's total, so resume continues to the same end and the schedule where it was.
+        let endStep = config.steps
         var status = "finished"
 
         fputs(
-            "train \(config.steps) Schritte  batch \(config.batch) × accum \(config.gradAccum)  lr \(config.learningRate)  dtype \(config.dtype)\n",
+            "train bis Schritt \(endStep)  batch \(config.batch) × accum \(config.gradAccum)  lr \(config.learningRate)  dtype \(config.dtype)\n",
             stderr
         )
 
@@ -163,7 +171,7 @@ enum TrainLoop {
             var grads = accumGrads!
             eval(grads)
             if config.schedule == "cosine" {
-                let t = Float(step - startStep) / Float(max(config.steps, 1))
+                let t = Float(step) / Float(max(config.steps, 1))
                 optimizer.learningRate = config.learningRate * 0.5 * (1 + cos(Float.pi * min(t, 1)))
             }
             optimizer.update(keys: keys, params: &params, grads: grads)
@@ -248,9 +256,11 @@ enum TrainLoop {
             }
             try db.updateRunStatus(runID, status: "finished", finished: true)
         }
-        fputs("VAE-Decodes in Trainingsschritten: \(stepDecodes)\n", stderr)
         let spyDelta = TrainModel.spynetL2Delta(before: spyBefore, after: model.p)
-        fputs(String(format: "SPyNet L2-Delta %.6g  %@\n", spyDelta, config.trainSpynet ? "trainiert" : "eingefroren"), stderr)
+        if !config.isSimple {
+            fputs("VAE-Decodes in Trainingsschritten: \(stepDecodes)\n", stderr)
+            fputs(String(format: "SPyNet L2-Delta %.6g  %@\n", spyDelta, config.trainSpynet ? "trainiert" : "eingefroren"), stderr)
+        }
         if spyDelta.isNaN {
             try db.updateRunStatus(runID, status: "failed", finished: true)
             throw CLIError("NaN in den SPyNet-Gewichten")
@@ -262,26 +272,18 @@ enum TrainLoop {
     /// VAE decodes inside training steps (not validation). Stays 0 in latent-only training.
     nonisolated(unsafe) private static var stepDecodes = 0
 
-    private static func computeLoss(model: MLXAlignModel, vae: MLXVAEEncoder, lossFn: TrainLoss, slot: BatchSlot) -> MLXArray {
+    private static func computeLoss(model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss, slot: BatchSlot) -> MLXArray {
         guard let low = slot.low, let high = slot.high, let condition = slot.condition else {
             return MLXArray(Float(0))
         }
         let config = lossFn.config
-        let height = low.dim(1), width = low.dim(2)
-        let padded = padTo(low, 4)
-        let z = model.code(padded.asType(model.dtype), padded, condition.asType(model.dtype))
         // The target latent is only needed for the latent term, the decode only for pixel terms.
-        let target = config.latentWeight > 0 ? stopGradient(vae.normalizedCode(high)).asType(.float32) : nil
-        var predRGB: MLXArray?
-        if config.pixelLossActive {
-            let shift = vae.shift.reshaped([1, 1, 1, TrainModel.latent]).asType(z.dtype)
-            let scale = vae.scale.reshaped([1, 1, 1, TrainModel.latent]).asType(z.dtype)
-            let rgb = model.decode(z / scale + shift)
-            predRGB = rgb[0..., 0 ..< 2 * height, 0 ..< 2 * width].asType(.float32)
-            stepDecodes += 1
-        }
+        let wantLatent = config.latentWeight > 0
+        let (z, predRGB) = model.forward(low, condition: condition, latent: wantLatent, pixels: config.pixelLossActive)
+        let target = wantLatent && z != nil ? stopGradient(vae.normalizedCode(high)).asType(.float32) : nil
+        if predRGB != nil { stepDecodes += 1 }
         let (total, values) = lossFn.terms(
-            predZ: z.asType(.float32), targetZ: target,
+            predZ: z, targetZ: target,
             predRGB: predRGB, targetRGB: high
         )
         slot.scalars = lossFn.scalars(values)
@@ -289,7 +291,7 @@ enum TrainLoop {
     }
 
     private static func validate(
-        model: MLXAlignModel, vae: MLXVAEEncoder, lossFn: TrainLoss, data: TrainDataset,
+        model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss, data: TrainDataset,
         count: Int, batch: Int
     ) throws -> [String: Float] {
         var sums: [String: Float] = [:]
@@ -299,16 +301,11 @@ enum TrainLoop {
         while seen < count {
             let need = min(batch, count - seen)
             let batchData = try data.batch(need)
-            let height = batchData.low.dim(1), width = batchData.low.dim(2)
-            let padded = padTo(batchData.low, 4)
-            let z = model.code(padded.asType(model.dtype), padded, batchData.condition.asType(model.dtype))
-            let target = vae.normalizedCode(batchData.high)
-            let shift = vae.shift.reshaped([1, 1, 1, TrainModel.latent]).asType(z.dtype)
-            let scale = vae.scale.reshaped([1, 1, 1, TrainModel.latent]).asType(z.dtype)
-            let rgb = model.decode(z / scale + shift)
-            let predRGB = rgb[0..., 0 ..< 2 * height, 0 ..< 2 * width].asType(.float32)
+            let (z, rgb) = model.forward(batchData.low, condition: batchData.condition, latent: true, pixels: true)
+            let predRGB = rgb!
+            let target = z.map { _ in vae.normalizedCode(batchData.high).asType(.float32) }
             let (_, values) = lossFn.terms(
-                predZ: z.asType(.float32), targetZ: target.asType(.float32),
+                predZ: z, targetZ: target,
                 predRGB: predRGB, targetRGB: batchData.high, metrics: true
             )
             let scalars = lossFn.scalars(values)
@@ -324,7 +321,7 @@ enum TrainLoop {
     }
 
     private static func saveCheckpoint(
-        db: WhoodeoDB, runID: Int, step: Int, model: MLXAlignModel, optimizer: TrainAdamW,
+        db: WhoodeoDB, runID: Int, step: Int, model: UpscaleNet, optimizer: TrainAdamW,
         config: TrainConfig, val: [String: Float], pause: Bool, visible: Bool? = nil
     ) throws {
         let rel = String(format: "%@/step-%06d.mlxmodel", config.name, step)

@@ -834,7 +834,10 @@ final class TrainingBrowser: ObservableObject {
     @Published var secondaryMetric = "psnr"
     @Published var error: String?
     @Published var valSteps: [String: [Int]] = [:]
-    @Published var loading = false
+    /// Until the first refresh has read the database.
+    @Published var loading = true
+    /// A refresh is on its way; further events wait for it.
+    private var inFlight = false
     @Published var expanded: Set<Int> = []
     @Published var checkpointPending = false
     @Published var stopPending = false
@@ -846,7 +849,7 @@ final class TrainingBrowser: ObservableObject {
     private var pendingAfterStep = 0
 
     private var timer: Timer?
-    private var watches: [DispatchSourceFileSystemObject] = []
+    private var watch: ChangeWatch?
     private var lastSignature = ""
     private var cacheSignature = ""
     private var selectedRunID: Int?
@@ -894,13 +897,12 @@ final class TrainingBrowser: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
-        for watch in watches { watch.cancel() }
-        watches.removeAll()
+        watch = nil
     }
 
     func refresh(immediately: Bool) {
-        if loading && !immediately { return }
-        loading = true
+        if inFlight && !immediately { return }
+        inFlight = true
         let current = selectedRunID
         let keepExpanded = expanded
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -952,15 +954,11 @@ final class TrainingBrowser: ObservableObject {
                 }
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.error = nil
-                    self.tree = tree
-                    self.headlines = headlines
+                    self.set(\.error, nil)
+                    self.set(\.tree, tree)
+                    if !Self.same(self.headlines, headlines) { self.headlines = headlines }
                     let allIDs = Set(tree.flatMap(\.allRunIDs))
-                    if keepExpanded.isEmpty {
-                        self.expanded = allIDs
-                    } else {
-                        self.expanded.formUnion(allIDs.subtracting(keepExpanded))
-                    }
+                    self.set(\.expanded, keepExpanded.isEmpty ? allIDs : self.expanded.union(allIDs.subtracting(keepExpanded)))
                     if let name = self.pendingSelectName,
                        let run = Self.flattenRuns(tree).first(where: { $0.name == name })
                     {
@@ -975,7 +973,8 @@ final class TrainingBrowser: ObservableObject {
                     }
                     let selected = self.runID(of: self.selection)
                     self.lastSignature = Self.signature(tree)
-                    self.loading = false
+                    self.inFlight = false
+                    self.set(\.loading, false)
                     if cacheSig != self.cacheSignature {
                         self.cacheBytes = sizes
                         self.cacheCounts = recount
@@ -984,16 +983,17 @@ final class TrainingBrowser: ObservableObject {
                     if selected != current {
                         self.reloadDetails(runID: selected)
                     } else {
-                        self.metrics = metrics
-                        self.sourceCounts = sources
+                        self.set(\.metrics, metrics)
+                        if self.sourceCounts != sources { self.sourceCounts = sources }
                     }
                     self.clearCheckpointPendingIfReady()
-                    self.stopPending = stopPending
-                    self.valSteps = valSteps
+                    self.set(\.stopPending, stopPending)
+                    self.set(\.valSteps, valSteps)
                 }
             } catch {
                 DispatchQueue.main.async {
                     self?.error = error.localizedDescription
+                    self?.inFlight = false
                     self?.loading = false
                 }
             }
@@ -1225,28 +1225,18 @@ final class TrainingBrowser: ObservableObject {
     }
 
     private func startWatch() {
-        let db = WhoodeoPaths.databaseURL
-        let paths = [
-            WhoodeoPaths.supportDirectory,
-            db,
-            URL(fileURLWithPath: db.path + "-wal"),
-            URL(fileURLWithPath: db.path + "-shm"),
-        ]
-        for url in paths {
-            let fd = Darwin.open(url.path, O_EVTONLY)
-            guard fd >= 0 else { continue }
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd,
-                eventMask: [.write, .extend, .rename, .delete, .attrib],
-                queue: .main
-            )
-            source.setEventHandler { [weak self] in
-                self?.refresh(immediately: false)
-            }
-            source.setCancelHandler { Darwin.close(fd) }
-            source.resume()
-            watches.append(source)
+        watch = ChangeWatch(ChangeWatch.databaseFiles) { [weak self] in
+            self?.refresh(immediately: false)
         }
+    }
+
+    static func same(_ a: [Int: (step: Int, loss: Double)], _ b: [Int: (step: Int, loss: Double)]) -> Bool {
+        a.count == b.count && a.allSatisfy { key, value in b[key].map { $0 == value } ?? false }
+    }
+
+    /// Assigns only a different value, so an unchanged refresh does not redraw the view.
+    private func set<T: Equatable>(_ path: ReferenceWritableKeyPath<TrainingBrowser, T>, _ value: T) {
+        if self[keyPath: path] != value { self[keyPath: path] = value }
     }
 
     private func runID(of selection: TrainingSelection?) -> Int? {

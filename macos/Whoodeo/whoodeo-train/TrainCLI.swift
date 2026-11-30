@@ -268,7 +268,6 @@ enum TrainCLI {
         let package = WhoodeoPaths.modelsDirectory.appendingPathComponent(checkpoint.relPath)
         fputs("val-preview \(run.name)  Schritt \(checkpoint.step)  \(package.lastPathComponent)\n", stderr)
         let model = try TrainModel.load(from: package, train: config)
-        model.trainSpynet = false
         let vae = try MLXVAEEncoder()
         let lossFn = try TrainLoss(config: config)
         let data = try TrainDataset(db: db, split: "val", config: config, seed: config.seed)

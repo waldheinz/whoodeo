@@ -29,10 +29,10 @@ nonisolated final class Engine: @unchecked Sendable {
     private var closing = false
 
     /// `map` is the preprocessing of the film; one made for another frame count is ignored.
-    func openFilm(_ url: URL, filmID: String, map: FrameMap? = nil, done: @escaping (Result<FilmFacts, Error>) -> Void) {
+    func openFilm(_ url: URL, filmID: String, map: FrameMap? = nil, fields: Int = 1, done: @escaping (Result<FilmFacts, Error>) -> Void) {
         queue.async(qos: .userInitiated, flags: .enforceQoS) {
             do {
-                let film = try Self.wait { try await Film.load(url, map: map) }
+                let film = try Self.wait { try await Film.load(url, map: map, fields: fields) }
                 self.film = film
                 done(.success(film.facts))
             } catch {
@@ -41,14 +41,15 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    /// Switch the preprocessing of the open film. Runs after the requests already queued.
-    func applyMap(_ map: FrameMap?, done: @escaping (Result<FilmFacts, Error>) -> Void) {
+    /// Switch the preprocessing of the open film and its pictures per frame. Runs after the requests already queued.
+    func applyMap(_ map: FrameMap?, fields: Int = 1, done: @escaping (Result<FilmFacts, Error>) -> Void) {
         queue.async(qos: .userInitiated, flags: .enforceQoS) {
             guard let film = self.film else {
                 done(.failure(CLIError("kein Film")))
                 return
             }
             film.apply(map)
+            film.setFields(fields)
             done(.success(film.facts))
         }
     }
@@ -296,23 +297,21 @@ nonisolated final class Engine: @unchecked Sendable {
             return Shown(index: index, milliseconds: 0, width: size?.width ?? 0, height: size?.height ?? 0, fromCache: true, stored: true)
         }
         guard let film, let predictor else { throw CLIError("kein Modell") }
-        let window = try Self.wait { try await film.window(at: index, frames: predictor.info.inFrames) }
-        let predicted = try predictor.predict(
-            stack: window.stack,
-            width: window.current.width,
-            height: window.current.height,
-            frames: window.frames
-        )
+        // With two fields per frame one run yields both pictures; both go to the archive.
+        let pictures = try Self.wait { try await Export.predictPictures(index, film: film, predictor: predictor) }
+        guard let mine = pictures.first(where: { $0.index == index }) else { throw CLIError("Bild \(index + 1) fehlt") }
         var stored = false
         if let store {
-            try store.put(rgb: predicted.image, width: predicted.width, height: predicted.height, index: index)
+            for picture in pictures where picture.index == index || !store.contains(picture.index) {
+                try store.put(rgb: picture.rgb, width: picture.width, height: picture.height, index: picture.index)
+            }
             stored = true
         }
         return Shown(
             index: index,
             milliseconds: (CFAbsoluteTimeGetCurrent() - started) * 1000,
-            width: predicted.width,
-            height: predicted.height,
+            width: mine.width,
+            height: mine.height,
             fromCache: false,
             stored: stored
         )
