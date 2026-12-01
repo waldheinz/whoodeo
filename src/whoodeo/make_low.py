@@ -30,6 +30,7 @@ import math
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -2038,7 +2039,14 @@ def import_main(argv):
         conn.close()
 
 
+def _interrupt(signum, frame):
+    # subprocess.run kills its ffmpeg child when an exception escapes, so a plain kill of make-low ends it too.
+    raise KeyboardInterrupt
+
+
 def main(argv=None):
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _interrupt)
     if argv is None:
         argv = sys.argv[1:]
     if argv and argv[0] == "import":
