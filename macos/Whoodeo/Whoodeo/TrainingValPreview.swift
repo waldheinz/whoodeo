@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 /// Val PNG triples for the selected run, shown under the charts in Modelle.
@@ -188,17 +189,12 @@ struct ValPreviewPane: View {
 
     private func zoomPane(url: URL, kind: ValPreview.Kind) -> some View {
         GeometryReader { geo in
-            let size = pixelSize(url)
+            let size = ValImage.pixelSize(of: url)
             ZStack {
                 Color.clear
-                if let image = NSImage(contentsOf: url) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.none)
-                        .antialiased(false)
-                        .frame(width: size.width * zoom, height: size.height * zoom)
-                        .offset(offset)
-                }
+                AsyncValImage(url: url)
+                    .frame(width: size.width * zoom, height: size.height * zoom)
+                    .offset(offset)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
@@ -244,37 +240,7 @@ struct ValPreviewPane: View {
 
     @ViewBuilder
     private func previewImage(_ url: URL, fit: Bool) -> some View {
-        if let image = NSImage(contentsOf: url) {
-            let size = pixelSize(image)
-            if fit {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.none)
-                    .antialiased(false)
-                    .scaledToFit()
-            } else {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.none)
-                    .antialiased(false)
-                    .frame(width: size.width, height: size.height)
-            }
-        } else {
-            Color.secondary.opacity(0.08)
-                .frame(minHeight: 72)
-        }
-    }
-
-    private func pixelSize(_ url: URL) -> CGSize {
-        guard let image = NSImage(contentsOf: url) else { return .zero }
-        return pixelSize(image)
-    }
-
-    private func pixelSize(_ image: NSImage) -> CGSize {
-        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            return CGSize(width: cg.width, height: cg.height)
-        }
-        return image.size
+        AsyncValImage(url: url, fit: fit)
     }
 
     private func fitScale(in size: CGSize = .zero) -> CGFloat {
@@ -303,7 +269,7 @@ struct ValPreviewPane: View {
 
     private func refreshImageSize() {
         guard let page, let url = Optional(page.url(sample: sample, kind: focus)) else { return }
-        imageSize = pixelSize(url)
+        imageSize = ValImage.pixelSize(of: url)
     }
 
     private func zoom(by factor: CGFloat, around point: CGPoint, in size: CGSize) {
@@ -486,6 +452,59 @@ private struct WheelCatcher: NSViewRepresentable {
 
         override func resetCursorRects() {
             addCursorRect(bounds, cursor: .openHand)
+        }
+    }
+}
+
+
+/// Decoded val PNGs, shared by the strip and the stage so a body refresh does not decode again.
+private enum ValImage {
+    static let cache = NSCache<NSURL, NSImage>()
+
+    static func image(at url: URL) -> NSImage? {
+        let key = url as NSURL
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
+    /// Width and height from the PNG header, without decoding the pixels.
+    static func pixelSize(of url: URL) -> CGSize {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height = props[kCGImagePropertyPixelHeight] as? NSNumber
+        else { return .zero }
+        return CGSize(width: width.doubleValue, height: height.doubleValue)
+    }
+}
+
+private struct AsyncValImage: View {
+    let url: URL
+    var fit = false
+    @State private var image: NSImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                let view = Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.none)
+                    .antialiased(false)
+                if fit {
+                    view.scaledToFit()
+                } else {
+                    view
+                }
+            } else {
+                Color.secondary.opacity(0.08)
+            }
+        }
+        .task(id: url) {
+            image = await Task.detached(priority: .userInitiated) {
+                ValImage.image(at: url)
+            }.value
         }
     }
 }

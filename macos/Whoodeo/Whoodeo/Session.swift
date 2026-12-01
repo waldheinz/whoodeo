@@ -39,7 +39,11 @@ enum MainPane: String, CaseIterable {
 final class Session: ObservableObject {
     @Published var zoomToFit = true
     @Published var mainPane: MainPane {
-        didSet { UserDefaults.standard.set(mainPane.rawValue, forKey: Self.mainPaneKey) }
+        didSet {
+            UserDefaults.standard.set(mainPane.rawValue, forKey: Self.mainPaneKey)
+            // The film view goes away; stop the clock so the playhead stays exact and the GPU is free.
+            if oldValue == .films, mainPane != .films, playing { finishPlay() }
+        }
     }
     @Published var magnification: CGFloat = 1
     @Published private(set) var zoomPlacement = 0
@@ -243,6 +247,18 @@ final class Session: ObservableObject {
     }
 
     var cachedCount: Int { known.filled }
+
+    private enum UITick { case playhead, export, timeScan }
+    private var lastUITick: [UITick: TimeInterval] = [:]
+    private var lastTimeScanPercent = -1
+
+    /// Caps SwiftUI invalidations of this large object at about 10 Hz.
+    private func allowUITick(_ key: UITick, every seconds: TimeInterval = 0.1, force: Bool = false) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, let last = lastUITick[key], now - last < seconds { return false }
+        lastUITick[key] = now
+        return true
+    }
 
     private func scheduleCoverage() {
         guard coverageFlush == nil else { return }
@@ -1446,9 +1462,16 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Only a changed list is published; metric rows of a training leave it alone.
+    /// Scans packages off the main thread. Only a changed list is published;
+    /// metric rows of a training leave it alone.
     private func reloadLibrary() {
-        let models = ModelLibrary.models()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let models = ModelLibrary.models()
+            DispatchQueue.main.async { self?.applyLibrary(models) }
+        }
+    }
+
+    private func applyLibrary(_ models: [LibraryModel]) {
         guard models != library else { return }
         library = models
         let urls = library.map(\.url)
@@ -1649,7 +1672,8 @@ final class Session: ObservableObject {
         switch event {
         case .show(let frame):
             guard playing, frame >= 0, frame < frameCount else { return }
-            if frame != index { index = frame }
+            // The screen already shows the frame; the slider only needs about 10 Hz.
+            if frame != index, allowUITick(.playhead) { index = frame }
             if modelURL == nil {
                 if status != "Wiedergabe" { status = "Wiedergabe" }
             } else if status != "Wiedergabe · Cache" {
@@ -1735,28 +1759,30 @@ final class Session: ObservableObject {
     private func display(milliseconds computed: Double? = nil) {
         if modelURL == nil {
             guard let facts else { return }
-            pixelWidth = facts.width
-            pixelHeight = facts.height
-            hasPicture = true
-            milliseconds = nil
-            failure = nil
-            modelLabel = "Kein Upscaler"
-            status = "Bild \(index + 1) von \(frameCount)"
+            if pixelWidth != facts.width { pixelWidth = facts.width }
+            if pixelHeight != facts.height { pixelHeight = facts.height }
+            if !hasPicture { hasPicture = true }
+            if milliseconds != nil { milliseconds = nil }
+            if failure != nil { failure = nil }
+            if modelLabel != "Kein Upscaler" { modelLabel = "Kein Upscaler" }
+            let text = "Bild \(index + 1) von \(frameCount)"
+            if status != text { status = text }
             showStill()
             return
         }
         guard let size = store?.dimensions() else { return }
-        pixelWidth = size.width
-        pixelHeight = size.height
-        hasPicture = true
-        milliseconds = computed
-        failure = nil
+        if pixelWidth != size.width { pixelWidth = size.width }
+        if pixelHeight != size.height { pixelHeight = size.height }
+        if !hasPicture { hasPicture = true }
+        if milliseconds != computed { milliseconds = computed }
+        if failure != nil { failure = nil }
+        let text: String
         if let computed {
-            let timing = String(format: "%.0f ms", computed)
-            status = "Bild \(index + 1) von \(frameCount) · \(timing)\(codecNote)"
+            text = "Bild \(index + 1) von \(frameCount) · \(String(format: "%.0f ms", computed))\(codecNote)"
         } else {
-            status = "Bild \(index + 1) von \(frameCount) · Cache\(codecNote)"
+            text = "Bild \(index + 1) von \(frameCount) · Cache\(codecNote)"
         }
+        if status != text { status = text }
         showStill()
     }
 
@@ -1978,7 +2004,11 @@ final class Session: ObservableObject {
         status = "exportiert 0 / \(range.count)"
         engine.export(url: url, codec: codec, range: range, grade: grade, store: store, progress: { [weak self] done, total in
             Task { @MainActor in
-                self?.status = "exportiert \(done) / \(total)"
+                guard let self else { return }
+                let text = "exportiert \(done) / \(total)"
+                if done >= total || self.allowUITick(.export), self.status != text {
+                    self.status = text
+                }
             }
         }, stored: { [weak self] index in
             Task { @MainActor in
@@ -2009,7 +2039,11 @@ final class Session: ObservableObject {
         status = "exportiert 0 / \(range.count)"
         engine.exportSource(url: url, codec: codec, range: range, grade: grade, progress: { [weak self] done, total in
             Task { @MainActor in
-                self?.status = "exportiert \(done) / \(total)"
+                guard let self else { return }
+                let text = "exportiert \(done) / \(total)"
+                if done >= total || self.allowUITick(.export), self.status != text {
+                    self.status = text
+                }
             }
         }, done: { [weak self] result in
             Task { @MainActor in
@@ -2214,6 +2248,7 @@ final class Session: ObservableObject {
         let cancel = OSAllocatedUnfairLock(initialState: false)
         decimateCancel = cancel
         decimateProgress = 0
+        lastTimeScanPercent = 0
         decimateNote = ""
         Log.model.info("Zeitstruktur-Messung startet \(url.lastPathComponent, privacy: .public)")
         let report: @Sendable (Double) -> Void = { fraction in
@@ -2251,6 +2286,9 @@ final class Session: ObservableObject {
 
     private func noteTimeScanProgress(_ fraction: Double, token: Int) {
         guard token == decimateToken, decimateProgress != nil else { return }
+        let percent = Int((fraction * 100).rounded())
+        guard percent != lastTimeScanPercent, allowUITick(.timeScan) || percent >= 100 else { return }
+        lastTimeScanPercent = percent
         decimateProgress = fraction
     }
 

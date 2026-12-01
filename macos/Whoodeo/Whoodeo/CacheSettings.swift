@@ -210,6 +210,7 @@ final class CacheUsage: ObservableObject {
     @Published var moveError: String?
 
     private var pending = false
+    private var lastMoveTick: TimeInterval = 0
 
     private init() {}
 
@@ -276,7 +277,12 @@ final class CacheUsage: ObservableObject {
                 let result = Result {
                     try CacheMover.move(from: source, to: destination) { fraction in
                         DispatchQueue.main.async {
-                            MainActor.assumeIsolated { self.moveProgress = fraction }
+                            MainActor.assumeIsolated {
+                                let now = ProcessInfo.processInfo.systemUptime
+                                if fraction < 1, now - self.lastMoveTick < 0.1 { return }
+                                self.lastMoveTick = now
+                                self.moveProgress = fraction
+                            }
                         }
                     }
                 }

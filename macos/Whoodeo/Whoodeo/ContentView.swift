@@ -7,11 +7,12 @@ struct ContentView: View {
     @State private var transportInset: CGFloat = 0
     @AppStorage("showPipeline") private var showPipeline = true
     @AppStorage("filmsExpanded") private var filmsExpanded = true
+    @StateObject private var trainingBrowser = TrainingBrowser()
 
     var body: some View {
         Group {
             if session.mainPane == .models {
-                TrainingView()
+                TrainingView(browser: trainingBrowser)
             } else {
                 filmSplit
             }

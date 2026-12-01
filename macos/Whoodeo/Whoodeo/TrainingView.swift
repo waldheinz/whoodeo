@@ -5,7 +5,7 @@ import SwiftUI
 /// Stammbaum der Läufe und Live-Trainingskurven, im Modelle-Modus des Hauptfensters.
 struct TrainingView: View {
     @EnvironmentObject private var session: Session
-    @StateObject private var browser = TrainingBrowser()
+    @ObservedObject var browser: TrainingBrowser
     @AppStorage("trainingMetric") private var metric = "total"
     @AppStorage("trainingEMA") private var smooth = true
     @AppStorage("trainingLogScale") private var logScale = false
@@ -930,9 +930,6 @@ final class TrainingBrowser: ObservableObject {
     }
 
     func start() {
-        if expanded.isEmpty {
-            // First open: expand every run so checkpoints are visible.
-        }
         refresh(immediately: true)
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
@@ -953,6 +950,7 @@ final class TrainingBrowser: ObservableObject {
         inFlight = true
         let current = selectedRunID
         let keepExpanded = expanded
+        let knownCacheSignature = cacheSignature
         DispatchQueue.global(qos: .utility).async { [weak self] in
             do {
                 guard let db = WhoodeoDB.shared else {
@@ -967,27 +965,9 @@ final class TrainingBrowser: ObservableObject {
                         headlines[id] = (Int(train["_step"] ?? 0), total)
                     }
                 }
-                var metrics: [MetricPoint] = []
-                var sources: (Int, Int) = (0, 0)
-                if let current, tree.containsRun(current) {
-                    metrics = try db.metrics(runID: current)
-                    var found = try db.runSourceCounts(runID: current)
-                    if found.train + found.val == 0 {
-                        let counts = try db.counts()
-                        found = (counts.train, counts.val)
-                    }
-                    sources = found
-                }
-                let cacheSig = try db.counts().cacheFiles.description
-                    + tree.flatMap(\.allCheckpoints).map { "\($0.id):\($0.step)" }.joined()
-                let sizes: [Int: Int64]
-                let recount: [Int: Int]
-                if cacheSig != self?.cacheSignature {
-                    sizes = try db.cacheBytesByCheckpoint()
-                    recount = try db.cacheCountsByCheckpoint()
-                } else {
-                    sizes = self?.cacheBytes ?? [:]
-                    recount = self?.cacheCounts ?? [:]
+                var valSteps: [String: [Int]] = [:]
+                for run in tree.flatMap(\.allRuns) {
+                    valSteps[run.name] = ValPreview.steps(forRun: run.name)
                 }
                 var stopPending = false
                 if let current, tree.containsRun(current) {
@@ -996,47 +976,33 @@ final class TrainingBrowser: ObservableObject {
                         stopPending = try db.hasStopRequest(runID: current)
                     }
                 }
-                var valSteps: [String: [Int]] = [:]
-                for run in tree.flatMap(\.allRuns) {
-                    valSteps[run.name] = ValPreview.steps(forRun: run.name)
-                }
+                // Show the tree before walking cache folders on the external volume.
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.set(\.error, nil)
-                    self.set(\.tree, tree)
-                    if !Self.same(self.headlines, headlines) { self.headlines = headlines }
-                    let allIDs = Set(tree.flatMap(\.allRunIDs))
-                    self.set(\.expanded, keepExpanded.isEmpty ? allIDs : self.expanded.union(allIDs.subtracting(keepExpanded)))
-                    if let name = self.pendingSelectName,
-                       let run = Self.flattenRuns(tree).first(where: { $0.name == name })
-                    {
-                        self.selection = .run(run.id)
-                        self.expanded.insert(run.id)
-                        self.pendingSelectName = nil
-                    }
-                    if self.selection == nil, let first = tree.first {
-                        self.selection = .run(first.run.id)
-                    } else if let sel = self.selection, !tree.contains(sel) {
-                        self.selection = tree.first.map { .run($0.run.id) }
-                    }
-                    let selected = self.runID(of: self.selection)
-                    self.lastSignature = Self.signature(tree)
-                    self.inFlight = false
-                    self.set(\.loading, false)
-                    if cacheSig != self.cacheSignature {
-                        self.cacheBytes = sizes
-                        self.cacheCounts = recount
-                        self.cacheSignature = cacheSig
-                    }
-                    if selected != current {
-                        self.reloadDetails(runID: selected)
+                    self.applyTree(
+                        tree, headlines: headlines, keepExpanded: keepExpanded,
+                        previousRunID: current, valSteps: valSteps, stopPending: stopPending
+                    )
+                }
+
+                let cacheSig = try db.counts().cacheFiles.description
+                    + tree.flatMap(\.allCheckpoints).map { "\($0.id):\($0.step)" }.joined()
+                do {
+                    if cacheSig != knownCacheSignature {
+                        let sizes = try db.cacheBytesByCheckpoint()
+                        let recount = try db.cacheCountsByCheckpoint()
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.cacheBytes = sizes
+                            self.cacheCounts = recount
+                            self.cacheSignature = cacheSig
+                            self.inFlight = false
+                        }
                     } else {
-                        self.set(\.metrics, metrics)
-                        if self.sourceCounts != sources { self.sourceCounts = sources }
+                        DispatchQueue.main.async { self?.inFlight = false }
                     }
-                    self.clearCheckpointPendingIfReady()
-                    self.set(\.stopPending, stopPending)
-                    self.set(\.valSteps, valSteps)
+                } catch {
+                    DispatchQueue.main.async { self?.inFlight = false }
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1045,6 +1011,44 @@ final class TrainingBrowser: ObservableObject {
                     self?.loading = false
                 }
             }
+        }
+    }
+
+    /// Puts the cheap tree data on screen. Cache folder sizes arrive in a later hop.
+    private func applyTree(
+        _ tree: [RunTreeNode],
+        headlines: [Int: (step: Int, loss: Double)],
+        keepExpanded: Set<Int>,
+        previousRunID: Int?,
+        valSteps: [String: [Int]],
+        stopPending: Bool
+    ) {
+        set(\.error, nil)
+        set(\.tree, tree)
+        if !Self.same(self.headlines, headlines) { self.headlines = headlines }
+        let allIDs = Set(tree.flatMap(\.allRunIDs))
+        set(\.expanded, keepExpanded.isEmpty ? allIDs : expanded.union(allIDs.subtracting(keepExpanded)))
+        if let name = pendingSelectName,
+           let run = Self.flattenRuns(tree).first(where: { $0.name == name })
+        {
+            selection = .run(run.id)
+            expanded.insert(run.id)
+            pendingSelectName = nil
+        }
+        if selection == nil, let first = tree.first {
+            selection = .run(first.run.id)
+        } else if let sel = selection, !tree.contains(sel) {
+            selection = tree.first.map { .run($0.run.id) }
+        }
+        lastSignature = Self.signature(tree)
+        set(\.loading, false)
+        set(\.valSteps, valSteps)
+        set(\.stopPending, stopPending)
+        clearCheckpointPendingIfReady()
+        let selected = runID(of: selection)
+        // A selection change is handled by `onSelectionChange`. Same run: pull new points.
+        if selected == previousRunID {
+            reloadDetails(runID: selected)
         }
     }
 
@@ -1223,6 +1227,7 @@ final class TrainingBrowser: ObservableObject {
         if smooth, train.count >= 3 {
             train = Self.ema(train, alpha: 0.2)
         }
+        train = Self.downsample(train)
         return ChartSeries(train: train, val: val, trainLabel: smooth ? "Train (EMA)" : "Train")
     }
 
@@ -1341,6 +1346,35 @@ final class TrainingBrowser: ObservableObject {
     private func metricsOf(runID: Int, split: String, name: String) -> [MetricPoint] {
         guard selectedRunID == runID else { return [] }
         return metrics.filter { $0.split == split && $0.name == name }.sorted { $0.step < $1.step }
+    }
+
+    /// Caps a train curve at `limit` points so Swift Charts stays fluid. Each bucket keeps
+    /// its minimum and maximum, so spikes remain visible.
+    static func downsample(_ points: [ChartPoint], limit: Int = 800) -> [ChartPoint] {
+        let count = points.count
+        guard count > limit, limit >= 2 else { return points }
+        let buckets = limit / 2
+        var result: [ChartPoint] = []
+        result.reserveCapacity(limit)
+        for bucket in 0..<buckets {
+            let start = bucket * count / buckets
+            let end = (bucket + 1) * count / buckets
+            guard start < end else { continue }
+            var lo = points[start], hi = points[start]
+            for i in start..<end {
+                let point = points[i]
+                if point.value < lo.value || (point.value == lo.value && point.step < lo.step) { lo = point }
+                if point.value > hi.value || (point.value == hi.value && point.step > hi.step) { hi = point }
+            }
+            if lo.step <= hi.step {
+                result.append(lo)
+                if hi.step != lo.step { result.append(hi) }
+            } else {
+                result.append(hi)
+                result.append(lo)
+            }
+        }
+        return result
     }
 
     private static func ema(_ points: [ChartPoint], alpha: Double) -> [ChartPoint] {

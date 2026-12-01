@@ -18,6 +18,11 @@ final class PictureView: NSView {
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 
+    override func viewWillMove(toWindow window: NSWindow?) {
+        if window == nil { created?.stop() }
+        super.viewWillMove(toWindow: window)
+    }
+
     /// The screen, created on first use.
     func screen() -> FrameScreen {
         if let created { return created }
