@@ -119,10 +119,15 @@ nonisolated final class TrainLoss {
 
     // MARK: Oklab
 
+    /// sRGB to linear. Outside 0..1 the curve continues linearly (x/12.92 below, the tangent at 1 above),
+    /// so an overshooting output gives a bounded gradient instead of growing with |x|^2.4.
     func srgbLinear(_ image: MLXArray) -> MLXArray {
-        let size = abs(image)
-        let curve = pow((maximum(size, Float(0.04045)) + Float(0.055)) / Float(1.055), Float(2.4))
-        return which(lessEqual(size, Float(0.04045)), image / Float(12.92), sign(image) * curve)
+        let curve = pow((clip(image, min: Float(0.04045), max: Float(1)) + Float(0.055)) / Float(1.055), Float(2.4))
+        let above = Float(1) + (image - Float(1)) * Float(2.4 / 1.055)
+        return which(
+            lessEqual(image, Float(0.04045)), image / Float(12.92),
+            which(greaterEqual(image, Float(1)), above, curve)
+        )
     }
 
     func safeCbrt(_ value: MLXArray) -> MLXArray {
