@@ -639,7 +639,7 @@ nonisolated final class WhoodeoDB: Sendable {
 
     // MARK: Deleting
 
-    /// Deletes a checkpoint row and, when `removeFiles` is true, its package, optimizer, validation previews,
+    /// Deletes a checkpoint row and, when `removeFiles` is true, its package, optimizer, GAN discriminator, validation previews,
     /// and recorded cache folders. Only paths under the models folder or the cache root are touched.
     func deleteCheckpoint(id: Int, removeFiles: Bool) throws {
         if removeFiles {
@@ -661,6 +661,7 @@ nonisolated final class WhoodeoDB: Sendable {
                 if let optimizerRel { try Self.removeIfSafe(models.appendingPathComponent(optimizerRel), under: models) }
                 try ValPreview.remove(runName: runName, step: step)
                 let package = models.appendingPathComponent(packageRel)
+                try Self.removeIfSafe(PatchDiscriminator.url(forPackage: package), under: models)
                 try Self.removeIfSafe(package, under: models)
                 // The run folder goes once its last package is gone.
                 let parent = package.deletingLastPathComponent()

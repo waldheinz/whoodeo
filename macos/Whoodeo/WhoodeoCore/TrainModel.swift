@@ -258,15 +258,24 @@ final class TrainAdamW {
     }
 
     func save(to url: URL) throws {
-        var arrays: [String: MLXArray] = ["opt.step": MLXArray(Int32(step))]
-        for (key, value) in m { arrays["m." + key] = value }
-        for (key, value) in v { arrays["v." + key] = value }
-        eval(Array(arrays.values))
-        try MLX.save(arrays: arrays, url: url)
+        let state = arrays()
+        eval(Array(state.values))
+        try MLX.save(arrays: state, url: url)
     }
 
     func load(from url: URL) throws {
-        let arrays = try loadArrays(url: url)
+        load(arrays: try loadArrays(url: url))
+    }
+
+    /// Step and moments as named arrays (`opt.step`, `m.<key>`, `v.<key>`).
+    func arrays() -> [String: MLXArray] {
+        var arrays: [String: MLXArray] = ["opt.step": MLXArray(Int32(step))]
+        for (key, value) in m { arrays["m." + key] = value }
+        for (key, value) in v { arrays["v." + key] = value }
+        return arrays
+    }
+
+    func load(arrays: [String: MLXArray]) {
         if let s = arrays["opt.step"] {
             eval(s)
             step = Int(s.item(Int32.self))

@@ -50,6 +50,12 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     /// Official SPyNet stays frozen unless this is set. Then it uses `lr * spynetLrScale`.
     var trainSpynet: Bool = false
     var spynetLrScale: Float = 0.1
+    /// Adversarial term against a patch discriminator (`PatchDiscriminator`), simple only. 0 is off: no D at all.
+    var ganWeight: Float = 0
+    /// Discriminator learning rate (AdamW, constant).
+    var dLearningRate: Float = 1e-4
+    /// D steps before the GAN term reaches the model. Counted on the D itself, so it holds for resume too.
+    var dWarmup: Int = 200
 
     var spynetLearningRate: Float { learningRate * spynetLrScale }
 
@@ -184,6 +190,16 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         if copy.workers < 0 {
             throw CLIError("workers darf nicht negativ sein")
         }
+        if copy.ganWeight < 0 || !copy.ganWeight.isFinite {
+            throw CLIError("Loss-Gewichte dürfen nicht negativ sein")
+        }
+        if copy.ganWeight > 0 && !copy.isSimple {
+            throw CLIError("w-gan gibt es nur für arch simple")
+        }
+        if copy.dLearningRate <= 0 || copy.dWarmup < 0 {
+            throw CLIError("d-lr muss positiv und d-warmup mindestens 0 sein")
+        }
+        // The GAN term is not an anchor: one of the others must stay on.
         let weights = [copy.latentWeight, copy.oklabWeight, copy.msSSIMWeight, copy.vggWeight]
         if weights.contains(where: { $0 < 0 || !$0.isFinite }) {
             throw CLIError("Loss-Gewichte dürfen nicht negativ sein")

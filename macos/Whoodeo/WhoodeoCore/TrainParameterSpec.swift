@@ -92,6 +92,10 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
              "Sonst bleibt der optische Fluss eingefroren", \.trainSpynet, only: "latent_up"),
         float("spynet_lr_scale", "spynet-lr-scale", .optimizer, .always, "SPyNet-LR-Faktor",
               "SPyNet lernt mit Lernrate × Faktor", \.spynetLrScale, 1e-6...10, only: "latent_up"),
+        float("d_lr", "d-lr", .optimizer, .always, "D-Lernrate",
+              "Lernrate des GAN-Diskriminators (AdamW, konstant), nur mit w-gan", \.dLearningRate, 1e-8...1, only: "simple"),
+        int("d_warmup", "d-warmup", .optimizer, .always, "D-Vorlauf",
+            "Diskriminator-Schritte, bevor der GAN-Term auf das Modell wirkt", \.dWarmup, 0...1_000_000, only: "simple"),
 
         // Loss-Gewichte
         float("w_latent", "w-latent", .loss, .always, "Latent L1",
@@ -102,6 +106,9 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
               "Struktur auf der Oklab-Helligkeit, 5 Skalen", \.msSSIMWeight, 0...1000),
         float("w_vgg", "w-vgg", .loss, .always, "VGG",
               "Wahrnehmung über VGG19 relu2_2 und relu3_4 (Faktor auf die Layer-Gewichte)", \.vggWeight, 0...1000),
+        float("w_gan", "w-gan", .loss, .always, "GAN",
+              "Adversarial gegen einen Patch-Diskriminator (nur im Training), für erfundenes feines Detail; klein halten, etwa 0.01",
+              \.ganWeight, 0...1000, only: "simple"),
 
         // Daten & Laufzeit
         TrainParameterSpec(
@@ -360,12 +367,13 @@ nonisolated extension TrainConfig {
         return formatter.string(from: date)
     }
 
-    var pixelLossActive: Bool { oklabWeight > 0 || msSSIMWeight > 0 || vggWeight > 0 }
+    var pixelLossActive: Bool { oklabWeight > 0 || msSSIMWeight > 0 || vggWeight > 0 || ganWeight > 0 }
 
     /// Short German list of the active loss terms, for the log and the app.
     var activeLossText: String {
         let parts: [(String, Float)] = [
             ("latent", latentWeight), ("oklab", oklabWeight), ("ms-ssim", msSSIMWeight), ("vgg", vggWeight),
+            ("gan", ganWeight),
         ]
         let active = parts.filter { $0.1 > 0 }.map { "\($0.0) \(TrainParameterSpec.floatText($0.1))" }
         return active.isEmpty ? "keine" : active.joined(separator: ", ")

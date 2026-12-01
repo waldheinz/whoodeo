@@ -175,7 +175,8 @@ struct TrainStartSheet: View {
             set: { enabled in
                 if enabled {
                     let previous = lastWeights[spec.key] ?? spec.defaultText
-                    values[spec.key] = (Float(previous) ?? 0) > 0 ? previous : "1"
+                    // GAN switches on small: weight 1 would drown the anchor losses.
+                    values[spec.key] = (Float(previous) ?? 0) > 0 ? previous : (spec.key == "w_gan" ? "0.01" : "1")
                 } else {
                     if weight(spec.key) > 0 { lastWeights[spec.key] = values[spec.key] }
                     values[spec.key] = "0"

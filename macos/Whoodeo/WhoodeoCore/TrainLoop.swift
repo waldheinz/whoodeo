@@ -27,6 +27,8 @@ enum TrainLoop {
         let runID: Int
         var startStep = 0
         var model: UpscaleNet
+        /// Package the weights came from; its D file (if any) seeds the discriminator.
+        var sourcePackage: URL?
         let optimizer = TrainAdamW(learningRate: config.learningRate, weightDecay: 0)
 
         if let resumeID {
@@ -39,6 +41,7 @@ enum TrainLoop {
             }
             let package = WhoodeoPaths.modelsDirectory.appendingPathComponent(last.relPath)
             model = try TrainModel.load(from: package, train: config)
+            sourcePackage = package
             if let opt = last.optimizerPath {
                 let optURL = WhoodeoPaths.modelsDirectory.appendingPathComponent(opt)
                 if FileManager.default.fileExists(atPath: optURL.path) {
@@ -59,6 +62,7 @@ enum TrainLoop {
             }
             let package = WhoodeoPaths.modelsDirectory.appendingPathComponent(checkpoint.relPath)
             model = try TrainModel.load(from: package, train: config)
+            sourcePackage = package
             runID = try db.createRun(
                 name: config.name,
                 parentCheckpointID: parent,
@@ -123,6 +127,35 @@ enum TrainLoop {
         } else {
             fputs("SPyNet eingefroren\n", stderr)
         }
+        let disc: PatchDiscriminator? = config.ganWeight > 0 ? PatchDiscriminator(learningRate: config.dLearningRate) : nil
+        if let disc {
+            let file = sourcePackage.map(PatchDiscriminator.url(forPackage:))
+            if let file, FileManager.default.fileExists(atPath: file.path), try disc.load(from: file) {
+                fputs("Diskriminator geladen (\(disc.optimizer.step) D-Schritte): \(file.lastPathComponent)\n", stderr)
+            } else if let file, FileManager.default.fileExists(atPath: file.path) {
+                fputs("Diskriminator neu (\(file.lastPathComponent) hat ein älteres Format)\n", stderr)
+            } else {
+                fputs("Diskriminator neu\n", stderr)
+            }
+            fputs(
+                String(
+                    format: "GAN: w %@  d-lr %.2e  Vorlauf %d D-Schritte  Patch-D %d Parameter\n",
+                    TrainParameterSpec.floatText(config.ganWeight), config.dLearningRate, config.dWarmup, disc.parameterCount
+                ),
+                stderr
+            )
+        }
+        slot.disc = disc
+        let dvg = disc.map { disc in
+            valueAndGrad({ arrays -> [MLXArray] in
+                guard let real = slot.high, let fake = slot.fake else { return [MLXArray(Float(0))] }
+                let weights = Dictionary(uniqueKeysWithValues: zip(disc.keys, arrays))
+                let result = disc.loss(real: real, fake: fake, weights: weights)
+                slot.discU = result.u
+                return [result.loss / Float(max(slot.accum, 1)), result.real, result.fake]
+            }, argumentNumbers: Array(disc.keys.indices))
+        }
+
         let vg = valueAndGrad({ arrays -> [MLXArray] in
             var merged = frozen
             for (key, array) in zip(keys, arrays) { merged[key] = array }
@@ -145,7 +178,10 @@ enum TrainLoop {
         step: for step in (startStep + 1)...endStep {
             let t0 = Date()
             var accumGrads: [MLXArray]?
+            var accumDGrads: [MLXArray]?
             var accumScalars: [String: Float] = [:]
+            // The GAN term reaches the model once the discriminator has had its warm-up steps.
+            slot.ganWeight = disc.map { $0.optimizer.step >= config.dWarmup ? config.ganWeight : 0 } ?? 0
             for _ in 0..<config.gradAccum {
                 let data = try prefetch?.next() ?? trainData.batch(config.batch)
                 slot.low = data.low
@@ -153,7 +189,7 @@ enum TrainLoop {
                 slot.condition = data.condition
                 slot.accum = config.gradAccum
                 let (values, grads) = vg(params)
-                eval(values)
+                eval(values + (slot.fake.map { [$0] } ?? []))
                 let total = values[0].item(Float.self)
                 if !total.isFinite {
                     try db.updateRunStatus(runID, status: "failed", finished: true)
@@ -169,6 +205,31 @@ enum TrainLoop {
                         accumGrads![index] = accumGrads![index] + grads[index]
                     }
                 }
+                if let disc, let dvg {
+                    let params = disc.keys.map { disc.p[$0]! }
+                    let (dValues, dGrads) = dvg(params)
+                    eval(dValues)
+                    let dLoss = dValues[0].item(Float.self) * Float(config.gradAccum)
+                    if !dLoss.isFinite {
+                        try db.updateRunStatus(runID, status: "failed", finished: true)
+                        throw CLIError("NaN oder Inf im Diskriminator bei Schritt \(step)")
+                    }
+                    accumScalars["d_loss", default: 0] += dLoss / Float(config.gradAccum)
+                    accumScalars["d_real", default: 0] += dValues[1].item(Float.self) / Float(config.gradAccum)
+                    accumScalars["d_fake", default: 0] += dValues[2].item(Float.self) / Float(config.gradAccum)
+                    if accumDGrads == nil {
+                        accumDGrads = dGrads
+                    } else {
+                        for index in dGrads.indices {
+                            accumDGrads![index] = accumDGrads![index] + dGrads[index]
+                        }
+                    }
+                    slot.fake = nil
+                }
+            }
+            if let disc, let dGrads = accumDGrads {
+                eval(dGrads)
+                disc.update(grads: dGrads, u: slot.discU)
             }
             var grads = accumGrads!
             eval(grads)
@@ -192,7 +253,10 @@ enum TrainLoop {
             if step % max(config.logEvery, 1) == 0 {
                 // Only the active terms; a term with weight 0 is not computed and not logged.
                 var line = String(format: "step %d  loss %.4f", step, lastTrain["total"] ?? 0)
-                for (key, label) in [("latent_l1", "latent"), ("oklab", "oklab"), ("ms_ssim", "ms-ssim"), ("vgg", "vgg")] {
+                for (key, label) in [
+                    ("latent_l1", "latent"), ("oklab", "oklab"), ("ms_ssim", "ms-ssim"), ("vgg", "vgg"),
+                    ("g_adv", "g-adv"), ("d_loss", "d"), ("d_real", "d-real"), ("d_fake", "d-fake"),
+                ] {
                     if let value = lastTrain[key] { line += String(format: "  %@ %.4f", label, value) }
                 }
                 line += String(format: "  %.2fs\n", elapsed)
@@ -233,7 +297,7 @@ enum TrainLoop {
                     )
                 }
                 try saveCheckpoint(
-                    db: db, runID: runID, step: step, model: model, optimizer: optimizer,
+                    db: db, runID: runID, step: step, model: model, optimizer: optimizer, disc: disc,
                     config: config, val: lastVal,
                     pause: TrainSignals.stopRequested && step < endStep && !requested,
                     visible: requested ? true : nil
@@ -252,7 +316,7 @@ enum TrainLoop {
         if status == "finished" {
             if ran > startStep, config.saveEvery == 0 || ran % max(config.saveEvery, 1) != 0 {
                 try saveCheckpoint(
-                    db: db, runID: runID, step: ran, model: model, optimizer: optimizer,
+                    db: db, runID: runID, step: ran, model: model, optimizer: optimizer, disc: disc,
                     config: config, val: lastVal, pause: false
                 )
             }
@@ -288,8 +352,19 @@ enum TrainLoop {
             predZ: z, targetZ: target,
             predRGB: predRGB, targetRGB: high
         )
-        slot.scalars = lossFn.scalars(values)
-        return total / Float(max(slot.accum, 1))
+        var objective = total
+        var logged = values
+        if let disc = slot.disc, let predRGB {
+            // `total` stays the anchor sum, comparable with runs without GAN; g_adv is logged on its own.
+            if slot.ganWeight > 0 {
+                let adversarial = disc.generatorLoss(predRGB)
+                logged["g_adv"] = adversarial
+                objective = objective + adversarial * slot.ganWeight
+            }
+            slot.fake = stopGradient(predRGB)
+        }
+        slot.scalars = lossFn.scalars(logged)
+        return objective / Float(max(slot.accum, 1))
     }
 
     private static func validate(
@@ -325,7 +400,7 @@ enum TrainLoop {
     }
 
     private static func saveCheckpoint(
-        db: WhoodeoDB, runID: Int, step: Int, model: UpscaleNet, optimizer: TrainAdamW,
+        db: WhoodeoDB, runID: Int, step: Int, model: UpscaleNet, optimizer: TrainAdamW, disc: PatchDiscriminator?,
         config: TrainConfig, val: [String: Float], pause: Bool, visible: Bool? = nil
     ) throws {
         let rel = String(format: "%@/step-%06d.mlxmodel", config.name, step)
@@ -334,6 +409,7 @@ enum TrainLoop {
         let optRel = String(format: "%@/step-%06d.optimizer.safetensors", config.name, step)
         let optURL = WhoodeoPaths.modelsDirectory.appendingPathComponent(optRel)
         try optimizer.save(to: optURL)
+        try disc?.save(to: PatchDiscriminator.url(forPackage: package))
         _ = try db.insertCheckpoint(
             runID: runID,
             step: step,
@@ -375,6 +451,12 @@ private final class BatchSlot: @unchecked Sendable {
     var condition: MLXArray?
     var accum: Int = 1
     var scalars: [String: Float] = [:]
+    /// GAN fine-tune: the discriminator, the current weight of its term (0 in warm-up),
+    /// the detached prediction of the last micro-batch, and the power-iteration vectors of the last D pass.
+    var disc: PatchDiscriminator?
+    var ganWeight: Float = 0
+    var fake: MLXArray?
+    var discU: [String: MLXArray] = [:]
 }
 
 private enum TrainSignals {
