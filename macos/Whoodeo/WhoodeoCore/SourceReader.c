@@ -1,6 +1,7 @@
 #include "SourceReader.h"
 
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
@@ -50,6 +51,19 @@ struct SourceFile {
     int clipped;
     AVFrame *held;
     int heldReady;
+    // Delayed I/P so B-frames of a packed stream display first. Packed only.
+    AVFrame *reorderHeld;
+    int reorderReady;
+    // mpeg4_unpack_bframes, so a packed DivX AVI yields one picture per packet
+    // in display order after a seek, like a regular B-frame stream.
+    AVBSFContext *bsf;
+    AVPacket *bsfQueue[4];
+    int bsfQueued;
+    AVPacket *pending;
+    // Packed MPEG-4 stores two pictures in one packet and an empty N_VOP next.
+    // The index already has one slot per display picture; frame timestamps after
+    // a seek are not a reliable display index, so position() counts from the key.
+    int packed;
     char error[512];
 };
 
@@ -92,6 +106,18 @@ static void set_status(char *error, int length, int status, const char *what) {
     av_strerror(status, detail, sizeof detail);
     if (error == NULL || length <= 0) return;
     snprintf(error, (size_t)length, "%s: %s", what, detail);
+}
+
+static int index_looks_packed(AVStream *stream) {
+    int entries = avformat_index_get_entries_count(stream);
+    int limit = entries < 400 ? entries : 400;
+    if (limit < 20) return 0;
+    int small = 0;
+    for (int i = 0; i < limit; i++) {
+        const AVIndexEntry *entry = avformat_index_get_entry(stream, i);
+        if (entry != NULL && entry->size > 0 && entry->size <= 16) small++;
+    }
+    return small * 4 > limit;
 }
 
 static int grow_timeline(SourceFile *file, int count) {
@@ -161,6 +187,7 @@ static int timeline_from_index(SourceFile *file, AVStream *stream) {
     if (!clipped && seconds > 0 && rate > 0 && count < 0.9 * seconds * rate) return -1;
     file->count = count;
     file->clipped = clipped > 0;
+    file->packed = index_looks_packed(stream);
     return 0;
 }
 
@@ -215,6 +242,7 @@ static int timeline_from_packets(SourceFile *file, AVStream *stream) {
         stamps[count].pts = packet->pts == AV_NOPTS_VALUE ? packet->dts : packet->pts;
         stamps[count].order = count;
         stamps[count].key = (packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
+        if (packet->size > 0 && packet->size <= 16) file->packed++;
         count++;
         av_packet_unref(packet);
     }
@@ -234,6 +262,8 @@ static int timeline_from_packets(SourceFile *file, AVStream *stream) {
     }
     av_free(stamps);
     file->count = count;
+    // Reuse packed as the tiny-packet count, then turn it into a flag.
+    file->packed = count >= 20 && file->packed * 4 > count;
     return 0;
 }
 
@@ -256,10 +286,26 @@ static int open_decoder(SourceFile *file, AVStream *stream, char *error, int err
     file->dec->pkt_timebase = stream->time_base;
     // One thread. Frame threading would add pictures the index count does not expect.
     file->dec->thread_count = 1;
+    if (file->packed) {
+        // Coded order, then a one-frame I/P delay in decode_one, so a seek
+        // emits the same display order as a sequential read.
+        file->dec->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        file->dec->has_b_frames = 0;
+    }
     status = avcodec_open2(file->dec, codec, NULL);
     if (status < 0) {
         set_status(error, errorLength, status, "Decoder startet nicht");
         return -1;
+    }
+    if (stream->codecpar->codec_id == AV_CODEC_ID_MPEG4) {
+        const AVBitStreamFilter *filter = av_bsf_get_by_name("mpeg4_unpack_bframes");
+        if (filter != NULL && av_bsf_alloc(filter, &file->bsf) == 0) {
+            int copy = avcodec_parameters_copy(file->bsf->par_in, stream->codecpar);
+            file->bsf->time_base_in = stream->time_base;
+            if (copy < 0 || av_bsf_init(file->bsf) < 0) {
+                av_bsf_free(&file->bsf);
+            }
+        }
     }
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(file->dec->pix_fmt);
     file->bits = desc != NULL && desc->comp[0].depth > 0 ? desc->comp[0].depth : 8;
@@ -413,8 +459,12 @@ void source_close(SourceFile *file) {
     if (file == NULL) return;
     sws_freeContext(file->sws);
     av_freep(&file->rgb);
+    av_frame_free(&file->reorderHeld);
     av_frame_free(&file->held);
     av_frame_free(&file->frame);
+    for (int i = 0; i < file->bsfQueued; i++) av_packet_free(&file->bsfQueue[i]);
+    av_packet_free(&file->pending);
+    av_bsf_free(&file->bsf);
     av_packet_free(&file->packet);
     avcodec_free_context(&file->dec);
     avformat_close_input(&file->fmt);
@@ -525,9 +575,145 @@ int source_set_count(SourceFile *file, int count) {
 static void drop_held(SourceFile *file) {
     if (file->held != NULL) av_frame_unref(file->held);
     file->heldReady = 0;
+    if (file->reorderHeld != NULL) av_frame_unref(file->reorderHeld);
+    file->reorderReady = 0;
 }
 
-static int decode_one(SourceFile *file, AVFrame *frame) {
+static void drop_bsf_queue(SourceFile *file) {
+    for (int i = 0; i < file->bsfQueued; i++) av_packet_free(&file->bsfQueue[i]);
+    file->bsfQueued = 0;
+    if (file->pending != NULL) av_packet_unref(file->pending);
+}
+
+static int bsf_drain(SourceFile *file) {
+    if (file->bsf == NULL) return 0;
+    while (file->bsfQueued < 4) {
+        AVPacket *pkt = av_packet_alloc();
+        if (pkt == NULL) return AVERROR(ENOMEM);
+        int status = av_bsf_receive_packet(file->bsf, pkt);
+        if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) {
+            av_packet_free(&pkt);
+            return 0;
+        }
+        if (status < 0) {
+            av_packet_free(&pkt);
+            return status;
+        }
+        file->bsfQueue[file->bsfQueued++] = pkt;
+    }
+    return 0;
+}
+
+static int bsf_take(SourceFile *file, AVPacket *pkt) {
+    if (file->bsf == NULL) return avcodec_send_packet(file->dec, pkt);
+    int status = bsf_drain(file);
+    if (status < 0) return status;
+    status = av_bsf_send_packet(file->bsf, pkt);
+    if (status == AVERROR(EAGAIN)) {
+        status = bsf_drain(file);
+        if (status < 0) return status;
+        status = av_bsf_send_packet(file->bsf, pkt);
+    }
+    if (status < 0) return status;
+    return bsf_drain(file);
+}
+
+static int read_video_packet(SourceFile *file) {
+    if (file->pending != NULL && file->pending->size > 0) {
+        av_packet_unref(file->packet);
+        av_packet_move_ref(file->packet, file->pending);
+        return 0;
+    }
+    for (;;) {
+        int read = av_read_frame(file->fmt, file->packet);
+        if (read == AVERROR_EOF) {
+            file->inputEOF = 1;
+            return AVERROR_EOF;
+        }
+        if (read < 0) return read;
+        if (file->packet->stream_index == file->video) return 0;
+        av_packet_unref(file->packet);
+    }
+}
+
+static int feed_decoder(SourceFile *file) {
+    if (file->bsfQueued > 0) {
+        int status = avcodec_send_packet(file->dec, file->bsfQueue[0]);
+        if (status == AVERROR(EAGAIN)) return status;
+        av_packet_free(&file->bsfQueue[0]);
+        for (int i = 1; i < file->bsfQueued; i++) file->bsfQueue[i - 1] = file->bsfQueue[i];
+        file->bsfQueued--;
+        return status;
+    }
+    if (file->inputEOF) {
+        if (file->bsf != NULL) {
+            int status = av_bsf_send_packet(file->bsf, NULL);
+            if (status < 0 && status != AVERROR_EOF) return status;
+            status = bsf_drain(file);
+            if (status < 0) return status;
+            if (file->bsfQueued > 0) return feed_decoder(file);
+        }
+        return avcodec_send_packet(file->dec, NULL);
+    }
+    int status = read_video_packet(file);
+    if (status == AVERROR_EOF) return feed_decoder(file);
+    if (status < 0) return status;
+    int size = file->packet->size;
+    int key = (file->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
+    status = bsf_take(file, file->packet);
+    av_packet_unref(file->packet);
+    if (status < 0) return status;
+    // Packed MPEG-4: the B-frame of a packed pair is only emitted after the
+    // following empty N_VOP reaches the unpack filter. Pull that now so the
+    // decoder sees both pictures together and can output them in display order.
+    if (file->packed && file->bsf != NULL && !key && size > 16) {
+        status = read_video_packet(file);
+        if (status == 0) {
+            if (file->packet->size <= 16 && !(file->packet->flags & AV_PKT_FLAG_KEY)) {
+                status = bsf_take(file, file->packet);
+                av_packet_unref(file->packet);
+                if (status < 0) return status;
+            } else {
+                if (file->pending == NULL) file->pending = av_packet_alloc();
+                if (file->pending == NULL) return AVERROR(ENOMEM);
+                av_packet_unref(file->pending);
+                av_packet_move_ref(file->pending, file->packet);
+            }
+        } else if (status != AVERROR_EOF) {
+            return status;
+        }
+    }
+    if (file->bsf != NULL) return feed_decoder(file);
+    return 0;
+}
+
+static int64_t decoded_stamp(const AVFrame *frame) {
+    if (frame->best_effort_timestamp != AV_NOPTS_VALUE) return frame->best_effort_timestamp;
+    if (frame->pts != AV_NOPTS_VALUE) return frame->pts;
+    return frame->pkt_dts;
+}
+
+// Display index of a decoded picture when the stream stamps pictures with the
+// same ticks as the timeline. Packed MPEG-4 often puts a neighbour's stamp on
+// the frame, so callers must not trust this on a packed file.
+static int display_index(const SourceFile *file, const AVFrame *frame) {
+    int64_t ts = decoded_stamp(frame);
+    if (ts == AV_NOPTS_VALUE) return -1;
+    if (file->pts != NULL && file->count > 0) {
+        if (ts >= 0 && ts < file->count && file->pts[ts] == ts) return (int)ts;
+        int lo = 0, hi = file->count - 1;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (file->pts[mid] == ts) return mid;
+            if (file->pts[mid] < ts) lo = mid + 1;
+            else hi = mid - 1;
+        }
+    }
+    if (ts >= 0 && ts < file->count) return (int)ts;
+    return -1;
+}
+
+static int decode_coded(SourceFile *file, AVFrame *frame) {
     if (file->heldReady && file->held != NULL) {
         av_frame_unref(frame);
         av_frame_move_ref(frame, file->held);
@@ -538,24 +724,8 @@ static int decode_one(SourceFile *file, AVFrame *frame) {
         int got = avcodec_receive_frame(file->dec, frame);
         if (got == 0) return 0;
         if (got != AVERROR(EAGAIN)) return got;
-        if (file->inputEOF) {
-            int sent = avcodec_send_packet(file->dec, NULL);
-            if (sent < 0 && sent != AVERROR_EOF) return sent;
-            continue;
-        }
-        int read = av_read_frame(file->fmt, file->packet);
-        if (read == AVERROR_EOF) {
-            file->inputEOF = 1;
-            continue;
-        }
-        if (read < 0) return read;
-        if (file->packet->stream_index != file->video) {
-            av_packet_unref(file->packet);
-            continue;
-        }
-        int sent = avcodec_send_packet(file->dec, file->packet);
-        av_packet_unref(file->packet);
-        if (sent < 0) return sent;
+        int sent = feed_decoder(file);
+        if (sent < 0 && sent != AVERROR(EAGAIN) && sent != AVERROR_EOF) return sent;
     }
 }
 
@@ -567,12 +737,91 @@ static int reaches(const AVPacket *packet, int64_t target) {
         || (packet->pts != AV_NOPTS_VALUE && packet->pts >= target);
 }
 
+// Recreate the MPEG-4 decoder and unpacker so a GOP we just peeked at
+// cannot leak residuals into an earlier GOP after we step back.
+// Packed MPEG-4 after unpack: the decoder emits I, P, B (coded order).
+// Hold each I/P until the next I/P; a B in between is shown first. That is
+// the same display order as a sequential read from the start of the file.
+static int decode_one(SourceFile *file, AVFrame *frame) {
+    // A frame already in display order, stored by position() or position_fast().
+    if (file->heldReady && file->held != NULL) {
+        av_frame_unref(frame);
+        av_frame_move_ref(frame, file->held);
+        file->heldReady = 0;
+        return 0;
+    }
+    if (!file->packed) return decode_coded(file, frame);
+    for (;;) {
+        int status = decode_coded(file, frame);
+        if (status < 0) {
+            if (file->reorderReady && (status == AVERROR_EOF || status == AVERROR(EPIPE))) {
+                av_frame_unref(frame);
+                av_frame_move_ref(frame, file->reorderHeld);
+                file->reorderReady = 0;
+                return 0;
+            }
+            return status;
+        }
+        if (frame->pict_type == AV_PICTURE_TYPE_B) return 0;
+        if (file->reorderReady) {
+            AVFrame *tmp = av_frame_alloc();
+            if (tmp == NULL) return AVERROR(ENOMEM);
+            av_frame_move_ref(tmp, frame);
+            av_frame_move_ref(frame, file->reorderHeld);
+            av_frame_move_ref(file->reorderHeld, tmp);
+            av_frame_free(&tmp);
+            return 0;
+        }
+        if (file->reorderHeld == NULL) {
+            file->reorderHeld = av_frame_alloc();
+            if (file->reorderHeld == NULL) return AVERROR(ENOMEM);
+        }
+        av_frame_unref(file->reorderHeld);
+        av_frame_move_ref(file->reorderHeld, frame);
+        file->reorderReady = 1;
+    }
+}
+
+static int reset_mpeg_decoder(SourceFile *file) {
+    if (file->fmt == NULL || file->video < 0) return AVERROR(EINVAL);
+    AVStream *stream = file->fmt->streams[file->video];
+    avcodec_free_context(&file->dec);
+    drop_bsf_queue(file);
+    av_bsf_free(&file->bsf);
+    const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
+    if (codec == NULL) return AVERROR_DECODER_NOT_FOUND;
+    file->dec = avcodec_alloc_context3(codec);
+    if (file->dec == NULL) return AVERROR(ENOMEM);
+    int status = avcodec_parameters_to_context(file->dec, stream->codecpar);
+    if (status < 0) return status;
+    file->dec->pkt_timebase = stream->time_base;
+    file->dec->thread_count = 1;
+    if (file->packed) {
+        file->dec->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        file->dec->has_b_frames = 0;
+    }
+    status = avcodec_open2(file->dec, codec, NULL);
+    if (status < 0) return status;
+    if (stream->codecpar->codec_id == AV_CODEC_ID_MPEG4) {
+        const AVBitStreamFilter *filter = av_bsf_get_by_name("mpeg4_unpack_bframes");
+        if (filter != NULL && av_bsf_alloc(filter, &file->bsf) == 0) {
+            int copy = avcodec_parameters_copy(file->bsf->par_in, stream->codecpar);
+            file->bsf->time_base_in = stream->time_base;
+            if (copy < 0 || av_bsf_init(file->bsf) < 0) av_bsf_free(&file->bsf);
+        }
+    }
+    return 0;
+}
+
 static int position(SourceFile *file, int index) {
     int key = index;
     while (key > 0 && file->key[key] == 0) key--;
     int status = av_seek_frame(file->fmt, file->video, file->pts[key], AVSEEK_FLAG_BACKWARD);
     if (status < 0) return status;
+    avformat_flush(file->fmt);
     avcodec_flush_buffers(file->dec);
+    if (file->bsf != NULL) av_bsf_flush(file->bsf);
+    drop_bsf_queue(file);
     file->inputEOF = 0;
     drop_held(file);
     // A backward seek can land on the keyframe before the wanted one, a whole GOP early.
@@ -585,10 +834,75 @@ static int position(SourceFile *file, int index) {
             && reaches(file->packet, file->pts[key])) break;
         av_packet_unref(file->packet);
     }
-    status = avcodec_send_packet(file->dec, file->packet);
+    status = bsf_take(file, file->packet);
     av_packet_unref(file->packet);
     if (status < 0) return status;
-    for (int i = 0; i < index - key; i++) {
+    if (file->bsf != NULL) {
+        status = feed_decoder(file);
+        if (status < 0 && status != AVERROR(EAGAIN)) return status;
+    }
+    status = decode_one(file, file->frame);
+    if (status < 0) return status;
+    int shown = key;
+    if (!file->packed) {
+        int display = display_index(file, file->frame);
+        if (display >= 0) shown = display;
+    }
+    if (shown > index && key > 0) {
+        av_frame_unref(file->frame);
+        int prev = key - 1;
+        while (prev > 0 && file->key[prev] == 0) prev--;
+        if (prev != key) {
+            // The I-frame of this GOP displays after `index`; the picture still
+            // belongs to the previous GOP. Restart from that key.
+            key = prev;
+            status = av_seek_frame(file->fmt, file->video, file->pts[key], AVSEEK_FLAG_BACKWARD);
+            if (status < 0) return status;
+            avformat_flush(file->fmt);
+            status = reset_mpeg_decoder(file);
+            if (status < 0) return status;
+            file->inputEOF = 0;
+            drop_held(file);
+            for (;;) {
+                status = av_read_frame(file->fmt, file->packet);
+                if (status < 0) return status;
+                if (file->packet->stream_index == file->video
+                    && (file->packet->flags & AV_PKT_FLAG_KEY)
+                    && reaches(file->packet, file->pts[key])) break;
+                av_packet_unref(file->packet);
+            }
+            status = bsf_take(file, file->packet);
+            av_packet_unref(file->packet);
+            if (status < 0) return status;
+            if (file->bsf != NULL) {
+                status = feed_decoder(file);
+                if (status < 0 && status != AVERROR(EAGAIN)) return status;
+            }
+            status = decode_one(file, file->frame);
+            if (status < 0) return status;
+            shown = key;
+            if (!file->packed) {
+                int display = display_index(file, file->frame);
+                if (display >= 0) shown = display;
+            }
+        }
+    }
+    if (shown > index) shown = key;
+    if (shown == index) {
+        if (file->held == NULL) file->held = av_frame_alloc();
+        if (file->held == NULL) {
+            av_frame_unref(file->frame);
+            return AVERROR(ENOMEM);
+        }
+        av_frame_unref(file->held);
+        av_frame_move_ref(file->held, file->frame);
+        file->heldReady = 1;
+        file->nextIndex = index;
+        file->positioned = 1;
+        return 0;
+    }
+    av_frame_unref(file->frame);
+    for (int i = 0; i < index - shown - 1; i++) {
         status = decode_one(file, file->frame);
         if (status < 0) return status;
         av_frame_unref(file->frame);
@@ -677,6 +991,8 @@ static int position_fast(SourceFile *file, int index) {
     int status = av_seek_frame(file->fmt, file->video, target, AVSEEK_FLAG_BACKWARD);
     if (status < 0) return status;
     avcodec_flush_buffers(file->dec);
+    if (file->bsf != NULL) av_bsf_flush(file->bsf);
+    drop_bsf_queue(file);
     file->inputEOF = 0;
     drop_held(file);
     AVFrame *prev = av_frame_alloc();
