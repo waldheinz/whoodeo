@@ -18,6 +18,11 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var channels: Int = 64
     var encoderBlocks: [Int] = [2, 4]
     var midBlocks: Int = 12
+    /// U-Net levels of simple, outermost first; empty is the flat net.
+    var levels: [SimpleSR.Level] = []
+    /// Shared per-frame extractor of simple (late fusion); 0 stacks the frames (early fusion).
+    var frameChannels: Int = 0
+    var frameBlocks: Int = 2
     /// Master crop side in pixels. `nil` is the full frame. Must be 0 or a multiple of 32.
     var cropSize: Int? = 384
     var rungs: [String] = ["480", "720"]
@@ -60,6 +65,14 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var spynetLearningRate: Float { learningRate * spynetLrScale }
 
     var isSimple: Bool { arch == SimpleSR.arch }
+
+    /// `12×96`, plus U-Net levels and per-frame extractor when set.
+    var simpleShape: String {
+        var text = "\(midBlocks)×\(channels)"
+        if !levels.isEmpty { text += ", U-Net " + levels.map(\.text).joined(separator: ",") }
+        if frameChannels > 0 { text += ", je Bild \(frameChannels)x\(frameBlocks)" }
+        return text
+    }
 
     var spynetLabel: String {
         trainSpynet ? String(format: "SPyNet: trainiert (%.2g× LR)", spynetLrScale) : "SPyNet: eingefroren"
@@ -150,11 +163,16 @@ nonisolated struct TrainConfig: Equatable, Sendable {
             if !(1...2).contains(copy.outFrames) {
                 throw CLIError("out-frames muss 1 oder 2 sein, nicht \(copy.outFrames)")
             }
+            if copy.frameChannels < 0 || copy.frameBlocks < 0 {
+                throw CLIError("frame-channels und frame-blocks dürfen nicht negativ sein")
+            }
             // No latent: the latent term does not exist for this net.
             copy.latentWeight = 0
         case "latent_up":
             copy.inFrames = 3
             copy.outFrames = 1
+            copy.levels = []
+            copy.frameChannels = 0
         default:
             throw CLIError("arch muss latent_up oder simple sein, nicht \(copy.arch)")
         }

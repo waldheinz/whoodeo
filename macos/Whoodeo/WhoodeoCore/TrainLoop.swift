@@ -118,7 +118,8 @@ enum TrainLoop {
         let spyTrainable = keys.filter { $0.hasPrefix(TrainModel.spynetPrefix) }.count
         fputs("\(keys.count) trainierbare Tensoren, davon \(spyTrainable) SPyNet\n", stderr)
         if config.isSimple {
-            fputs("simple: \(config.inFrames) Bilder, \(config.midBlocks) Blöcke × \(config.channels) Kanäle, ohne VAE und SPyNet\n", stderr)
+            let count = model.p.values.reduce(0) { $0 + $1.size }
+            fputs("simple: \(config.inFrames) Bilder, \(config.simpleShape), \(String(format: "%.2f", Double(count) / 1e6))M Parameter (\(String(format: "%.1f", Double(count * 2) / 1_048_576)) MiB fp16), ohne VAE und SPyNet\n", stderr)
         } else if config.trainSpynet {
             fputs(
                 String(format: "SPyNet wird mittrainiert, lr %.2e (%.2g×)\n", config.spynetLearningRate, config.spynetLrScale),

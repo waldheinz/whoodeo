@@ -73,7 +73,30 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         intList("encoder_blocks", "encoder-blocks", .architecture, .newOnly, "Encoder-Blöcke",
                 "Residual-Blöcke je Encoder-Stufe, z. B. 2,4", \.encoderBlocks, only: "latent_up"),
         int("blocks", "blocks", .architecture, .newOnly, "Residual-Blöcke",
-            "latent_up: Blöcke in der Mitte; simple: alle Blöcke", \.midBlocks, 1...64),
+            "latent_up: Blöcke in der Mitte; simple: Blöcke in voller Größe", \.midBlocks, 1...64),
+        TrainParameterSpec(
+            key: "levels", flag: "levels", section: .architecture, scope: .newOnly, label: "U-Net-Stufen",
+            help: "Kanäle x Blöcke je halbierter Stufe, z. B. 128x4,192x2; leer = flaches Netz", kind: .list,
+            read: { $0.levels.map(\.text).joined(separator: ",") },
+            write: { config, text in
+                let parts = TrainConfig.intList(text)
+                let levels = parts.compactMap(SimpleSR.Level.init(text:))
+                guard levels.count == parts.count else {
+                    throw CLIError("--levels: Liste wie 128x4,192x2 erwartet, nicht „\(text)“")
+                }
+                config.levels = levels
+            },
+            json: { $0.levels.map(\.text) },
+            readJSON: { config, any in
+                if let values = any as? [String] { config.levels = values.compactMap(SimpleSR.Level.init(text:)) }
+            },
+            only: "simple"
+        ),
+        int("frame_channels", "frame-channels", .architecture, .newOnly, "Kanäle je Bild",
+            "Late Fusion: jedes Eingangsbild erst durch einen geteilten Extraktor dieser Breite, 0 = Bilder gestapelt (Early Fusion)",
+            \.frameChannels, 0...256, only: "simple"),
+        int("frame_blocks", "frame-blocks", .architecture, .newOnly, "Blöcke je Bild",
+            "Residual-Blöcke des Extraktors je Bild, nur mit frame-channels", \.frameBlocks, 0...16, only: "simple"),
         choice("dtype", "dtype", .architecture, .newOnly, "Rechen-Datentyp",
                "fp32 oder bf16 im Training", \.dtype, ["fp32", "bf16"]),
 

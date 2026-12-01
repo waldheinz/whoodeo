@@ -29,11 +29,16 @@ nonisolated func loadUpscaleNet(url: URL) throws -> UpscaleNet {
     return try MLXAlignModel(url: url)
 }
 
-/// Plain early-fusion super-resolution: no VAE, no flow. The low frames are stacked in the
-/// channels, a 3×3 stem goes to `channels`, `blocks` residual blocks (conv, ReLU, conv, skip),
+/// Plain pixel super-resolution: no VAE, no flow. The low frames are stacked in the channels
+/// (early fusion), or each first goes through a small shared extractor, `frame_channels` wide
+/// with `frame_blocks` residual blocks, and its features are stacked instead (late fusion). A 3×3
+/// stem goes to `channels`. Optional U-Net `levels`: each halves the size with a stride-2 3×3 conv
+/// and ReLU and runs its residual blocks; on the way back a 1×1 conv and pixel shuffle add it to
+/// the features one level up. Then `blocks` residual blocks (conv, ReLU, conv, skip) at full size,
 /// a 3×3 conv to outFrames·3·2² channels, pixel shuffle to 2× per output picture, plus the
 /// bilinearly upscaled center frame for each. With 2 outputs the net yields both fields of a blend.
-/// The net learns everything about motion from the stacked frames itself.
+/// A size that does not divide by 2^levels is edge-padded and the output cropped back.
+/// Without levels and extractor this is exactly the original early-fusion net.
 nonisolated final class SimpleSR: UpscaleNet {
     struct Config: Codable {
         var arch: String = SimpleSR.arch
@@ -44,6 +49,30 @@ nonisolated final class SimpleSR: UpscaleNet {
         var compute: String?
         /// Missing in packages from before the field split: one output.
         var out_frames: Int?
+        /// U-Net levels below full size, outermost first; missing or empty: none.
+        var levels: [Level]? = nil
+        /// Shared per-frame extractor (late fusion); missing or 0: the frames go stacked into the stem.
+        var frame_channels: Int? = nil
+        var frame_blocks: Int? = nil
+    }
+
+    struct Level: Codable, Equatable, Sendable {
+        var channels: Int
+        var blocks: Int
+
+        /// `128x4`: 128 channels, 4 blocks.
+        var text: String { "\(channels)x\(blocks)" }
+
+        init(channels: Int, blocks: Int) {
+            self.channels = channels
+            self.blocks = blocks
+        }
+
+        init?(text: String) {
+            let parts = text.lowercased().split(separator: "x")
+            guard parts.count == 2, let c = Int(parts[0]), let b = Int(parts[1]), c >= 1, b >= 0 else { return nil }
+            self.init(channels: c, blocks: b)
+        }
     }
 
     static let arch = "simple"
@@ -56,6 +85,8 @@ nonisolated final class SimpleSR: UpscaleNet {
     var inFrames: Int { config.in_frames }
     var outFrames: Int { config.out_frames ?? 1 }
     var conditionSize: Int { 0 }
+    private var levels: [Level] { config.levels ?? [] }
+    private var frameChannels: Int { config.frame_channels ?? 0 }
 
     init(url: URL) throws {
         let data = try Data(contentsOf: url.appendingPathComponent("config.json"))
@@ -78,13 +109,30 @@ nonisolated final class SimpleSR: UpscaleNet {
 
     /// Fresh weights, PyTorch-style uniform init. The second conv of each block and the
     /// output conv start at zero, so the untrained net is exactly the upscaled center frame.
-    static func initialWeights(inFrames: Int, outFrames: Int, channels: Int, blocks: Int) -> [String: MLXArray] {
+    static func initialWeights(_ c: Config) -> [String: MLXArray] {
         var w: [String: MLXArray] = [:]
-        TrainModel.addConv("stem", out: channels, inCh: 3 * inFrames, into: &w)
-        for index in 0..<blocks {
-            TrainModel.addResidual("blocks.\(index)", channels: channels, into: &w)
+        let fc = c.frame_channels ?? 0
+        if fc > 0 {
+            TrainModel.addConv("frame.stem", out: fc, inCh: 3, into: &w)
+            for index in 0..<(c.frame_blocks ?? 0) {
+                TrainModel.addResidual("frame.blocks.\(index)", channels: fc, into: &w)
+            }
         }
-        TrainModel.addConv("tail", out: outFrames * 3 * scale * scale, inCh: channels, into: &w, zero: true)
+        TrainModel.addConv("stem", out: c.channels, inCh: (fc > 0 ? fc : 3) * c.in_frames, into: &w)
+        var width = c.channels
+        for (level, l) in (c.levels ?? []).enumerated() {
+            let name = "levels.\(level)"
+            TrainModel.addConv(name + ".down", out: l.channels, inCh: width, into: &w)
+            for index in 0..<l.blocks {
+                TrainModel.addResidual(name + ".blocks.\(index)", channels: l.channels, into: &w)
+            }
+            TrainModel.addConv(name + ".up", out: 4 * width, inCh: l.channels, into: &w, kernel: 1)
+            width = l.channels
+        }
+        for index in 0..<c.blocks {
+            TrainModel.addResidual("blocks.\(index)", channels: c.channels, into: &w)
+        }
+        TrainModel.addConv("tail", out: (c.out_frames ?? 1) * 3 * scale * scale, inCh: c.channels, into: &w, zero: true)
         return w
     }
 
@@ -92,11 +140,22 @@ nonisolated final class SimpleSR: UpscaleNet {
         p = weights
     }
 
-    private func conv(_ name: String, _ x: MLXArray) -> MLXArray {
+    /// 3×3 or 1×1 conv (size from the weight), same padding.
+    private func conv(_ name: String, _ x: MLXArray, stride: Int = 1) -> MLXArray {
         guard let weight = p[name + ".weight"], let bias = p[name + ".bias"] else {
             fatalError("SimpleSR: \(name) fehlt")
         }
-        return conv2d(x, weight, padding: 1) + bias
+        return conv2d(x, weight, stride: .init(stride), padding: .init(weight.dim(1) / 2)) + bias
+    }
+
+    private func residual(_ name: String, _ x: MLXArray) -> MLXArray {
+        x + conv(name + ".conv2", maximum(conv(name + ".conv1", x), Float(0)))
+    }
+
+    /// (B, H, W, 4·C) -> (B, 2H, 2W, C).
+    private static func shuffleUp(_ x: MLXArray) -> MLXArray {
+        let b = x.dim(0), h = x.dim(1), w = x.dim(2), c = x.dim(3) / 4
+        return x.reshaped([b, h, w, 2, 2, c]).transposed(0, 1, 3, 2, 4, 5).reshaped([b, 2 * h, 2 * w, c])
     }
 
     /// (B, H, W, n·3·s²) -> (B·n, s·H, s·W, 3), the n pictures of a window next to each other.
@@ -108,10 +167,39 @@ nonisolated final class SimpleSR: UpscaleNet {
     /// `low` (B, H, W, 3·inFrames) in [0, 1] -> (B·outFrames, 2H, 2W, 3) in fp32, unclipped.
     func callAsFunction(_ low: MLXArray) -> MLXArray {
         let low = low.asType(.float32)
-        var x = conv("stem", low.asType(dtype))
+        let height = low.dim(1), width = low.dim(2)
+        let multiple = 1 << levels.count
+        let padH = (multiple - height % multiple) % multiple, padW = (multiple - width % multiple) % multiple
+        var x = low.asType(dtype)
+        if padH > 0 || padW > 0 {
+            x = padded(x, widths: [0, .init((0, padH)), .init((0, padW)), 0], mode: .edge)
+        }
+        if frameChannels > 0 {
+            let b = x.dim(0), h = x.dim(1), w = x.dim(2), f = config.in_frames
+            var frames = x.reshaped([b, h, w, f, 3]).transposed(0, 3, 1, 2, 4).reshaped([b * f, h, w, 3])
+            frames = conv("frame.stem", frames)
+            for index in 0..<(config.frame_blocks ?? 0) {
+                frames = residual("frame.blocks.\(index)", frames)
+            }
+            x = frames.reshaped([b, f, h, w, frameChannels]).transposed(0, 2, 3, 1, 4).reshaped([b, h, w, f * frameChannels])
+        }
+        x = conv("stem", x)
+        var skips: [MLXArray] = []
+        for (level, l) in levels.enumerated() {
+            skips.append(x)
+            x = maximum(conv("levels.\(level).down", x, stride: 2), Float(0))
+            for index in 0..<l.blocks {
+                x = residual("levels.\(level).blocks.\(index)", x)
+            }
+        }
+        for level in levels.indices.reversed() {
+            x = skips[level] + Self.shuffleUp(conv("levels.\(level).up", x))
+        }
         for index in 0..<config.blocks {
-            let name = "blocks.\(index)"
-            x = x + conv(name + ".conv2", maximum(conv(name + ".conv1", x), Float(0)))
+            x = residual("blocks.\(index)", x)
+        }
+        if padH > 0 || padW > 0 {
+            x = x[0..., 0 ..< height, 0 ..< width, 0...]
         }
         let n = outFrames
         let residual = Self.pixelShuffle(conv("tail", x), pictures: n).asType(.float32)

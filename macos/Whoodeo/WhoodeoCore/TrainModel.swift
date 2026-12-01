@@ -44,9 +44,10 @@ enum TrainModel {
     static func fromScratch(_ train: TrainConfig) throws -> UpscaleNet {
         seed(train.seed)
         if train.isSimple {
-            let weights = SimpleSR.initialWeights(inFrames: train.inFrames, outFrames: train.outFrames, channels: train.channels, blocks: train.midBlocks)
+            let config = simpleConfig(train, step: 0, compute: "float32")
+            let weights = SimpleSR.initialWeights(config)
             eval(Array(weights.values))
-            return SimpleSR(config: simpleConfig(train, step: 0, compute: "float32"), weights: weights, dtype: train.computeDType)
+            return SimpleSR(config: config, weights: weights, dtype: train.computeDType)
         }
         var weights: [String: MLXArray] = [:]
         try loadFrozen(into: &weights)
@@ -78,7 +79,9 @@ enum TrainModel {
     static func simpleConfig(_ train: TrainConfig, step: Int, compute: String) -> SimpleSR.Config {
         SimpleSR.Config(
             step: step, in_frames: train.inFrames, channels: train.channels, blocks: train.midBlocks, compute: compute,
-            out_frames: train.outFrames
+            out_frames: train.outFrames, levels: train.levels.isEmpty ? nil : train.levels,
+            frame_channels: train.frameChannels > 0 ? train.frameChannels : nil,
+            frame_blocks: train.frameChannels > 0 ? train.frameBlocks : nil
         )
     }
 
@@ -92,8 +95,10 @@ enum TrainModel {
             let config = try JSONDecoder().decode(SimpleSR.Config.self, from: data)
             guard config.arch == SimpleSR.arch, config.channels == train.channels,
                   config.blocks == train.midBlocks, config.in_frames == train.inFrames,
-                  (config.out_frames ?? 1) == train.outFrames else {
-                throw CLIError("Checkpoint passt nicht zum Lauf (simple \(train.inFrames)→\(train.outFrames) Bilder, \(train.midBlocks)×\(train.channels))")
+                  (config.out_frames ?? 1) == train.outFrames, config.levels ?? [] == train.levels,
+                  config.frame_channels ?? 0 == train.frameChannels, (config.frame_channels ?? 0) == 0 || config.frame_blocks ?? 0 == train.frameBlocks
+            else {
+                throw CLIError("Checkpoint passt nicht zum Lauf (simple \(train.inFrames)→\(train.outFrames) Bilder, \(train.simpleShape))")
             }
             return SimpleSR(config: config, weights: weights, dtype: train.computeDType)
         }
@@ -183,15 +188,15 @@ enum TrainModel {
     }
 
     /// Kaiming-uniform as PyTorch Conv2d/Linear, residual conv2 optionally zero.
-    static func addConv(_ name: String, out: Int, inCh: Int, into weights: inout [String: MLXArray], zero: Bool = false) {
+    static func addConv(_ name: String, out: Int, inCh: Int, into weights: inout [String: MLXArray], zero: Bool = false, kernel k: Int = 3) {
         if zero {
-            weights[name + ".weight"] = MLXArray.zeros([out, 3, 3, inCh])
+            weights[name + ".weight"] = MLXArray.zeros([out, k, k, inCh])
             weights[name + ".bias"] = MLXArray.zeros([out])
             return
         }
-        let fan = 3 * 3 * inCh
+        let fan = k * k * inCh
         let bound = 1 / sqrt(Float(fan))
-        weights[name + ".weight"] = uniform(low: -bound, high: bound, [out, 3, 3, inCh])
+        weights[name + ".weight"] = uniform(low: -bound, high: bound, [out, k, k, inCh])
         weights[name + ".bias"] = uniform(low: -bound, high: bound, [out])
     }
 
