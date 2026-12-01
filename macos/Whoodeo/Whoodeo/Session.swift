@@ -851,12 +851,7 @@ final class Session: ObservableObject {
     /// Nil for a package without FiLM on an unprocessed film, so older caches keep their names.
     private func conditionTag() -> String? {
         let condition = conditionSize > 0 ? (activeCodec ?? wantedCodec()).cacheTag : nil
-        return Self.archiveTag(condition, frameMap, fields: fields)
-    }
-
-    private static func archiveTag(_ condition: String?, _ map: FrameMap?, fields: Int) -> String? {
-        let parts = [condition, map?.cacheTag, fields > 1 ? "f\(fields)" : nil].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: "-")
+        return FrameStore.archiveTag(condition, frameMap, fields: fields)
     }
 
     /// Menu: automatic or a fixed codec. Swaps the package or the vector; the frame cache follows.
@@ -1199,7 +1194,7 @@ final class Session: ObservableObject {
         let package = model.url
         guard package != modelURL else { return }
         do {
-            let tag = Self.archiveTag(model.conditionInput ? wantedCodec().cacheTag : nil, frameMap, fields: fields)
+            let tag = FrameStore.archiveTag(model.conditionInput ? wantedCodec().cacheTag : nil, frameMap, fields: fields)
             comparisonStore = try FrameStore.open(filmID: shownFilmID, model: package, count: facts.count, condition: tag)
             comparisonPackage = package
         } catch {

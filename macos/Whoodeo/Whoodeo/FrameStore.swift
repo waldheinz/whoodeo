@@ -154,6 +154,13 @@ nonisolated final class FrameStore: @unchecked Sendable {
         ModelCacheKey.folderName(model: model, condition: condition)
     }
 
+    /// Suffix of a model's archive: FiLM condition, then the preprocessing, then pictures per
+    /// frame. Nil without any of those, so older caches keep their names.
+    static func archiveTag(_ condition: String?, _ map: FrameMap?, fields: Int) -> String? {
+        let parts = [condition, map?.cacheTag, fields > 1 ? "f\(fields)" : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "-")
+    }
+
     static func open(filmID: String, model: URL, count: Int, condition: String? = nil) throws -> FrameStore {
         guard count > 0 else { throw CLIError("der Film hat keine Bilder") }
         let root = try CacheSettings.availableRoot()

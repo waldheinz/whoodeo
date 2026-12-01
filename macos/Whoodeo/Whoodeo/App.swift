@@ -96,10 +96,12 @@ nonisolated enum CLI {
     Whoodeo --decimate video
     Whoodeo --move-cache folder|default
 
-    --upscale scales one frame through the frame cache, as the window does: a latent_up with
+    --upscale scales one picture through the frame cache, as the window does: a latent_up with
     FiLM uses the condition of the given codec (auto: the film's codec; MPEG-2 automatic
-    falls back to unknown). The frame comes from that cache when it is there. --export takes
-    --source-codec too. --decimate is an alias of --timeplan.
+    falls back to unknown). The picture comes from that cache when it is there. A model
+    with two outputs shows the film at twice the source rate; both pictures of a frame go
+    to the cache. --export writes every output picture the same way and takes --source-codec
+    too; --frames N is the number of pictures as shown. --decimate is an alias of --timeplan.
     --move-cache moves the frame cache as Einstellungen › Speicherort › Verschieben does
     (copy, check every file, then delete the old files) and makes the app use the folder;
     quit the app first. A folder with other files gets a "Whoodeo Cache" folder inside.
@@ -289,10 +291,15 @@ nonisolated enum CLI {
         let (paths, _, _) = try flags(rest)
         guard paths.count == 3 || paths.count == 4, let index = Int(paths[2]), index >= 0 else { throw CLIError(usage) }
         let (video, id) = try filmID(for: paths[1])
-        let film = try wait { try await Film.load(video) }
+        let probe = try wait { try await Film.load(video) }
+        let (package, codec) = resolvePackage(paths[0], choice: choice ?? .auto, film: probe.facts)
+        let predictor = try Predictor(url: package)
+        if predictor.info.takesCondition {
+            predictor.setCondition(codec ?? .unknown)
+        }
+        let film = try wait { try await Film.load(video, fields: predictor.info.outFrames) }
         guard index < film.facts.count else { throw CLIError("der Film hat \(film.facts.count) Bilder") }
-        let (package, codec) = resolvePackage(paths[0], choice: choice ?? .auto, film: film.facts)
-        let tag = conditionTag(package: package, codec: codec)
+        let tag = FrameStore.archiveTag(conditionTag(package: package, codec: codec), film.map, fields: film.fields)
         let store = try FrameStore.open(filmID: id, model: package, count: film.facts.count, condition: tag)
         defer { store.flush() }
         fputs("Film-Codec \(film.facts.codecName) → \(film.facts.codec.rawValue)\n", stdout)
@@ -308,17 +315,18 @@ nonisolated enum CLI {
             image = try Pixels.planar(buffer)
             fputs("Bild \(index + 1): aus dem Cache\n", stdout)
         } else {
-            let predictor = try Predictor(url: package)
-            if predictor.info.takesCondition {
-                predictor.setCondition(codec ?? .unknown)
+            let started = CFAbsoluteTimeGetCurrent()
+            let pictures = try wait { try await Export.predictPictures(index, film: film, predictor: predictor) }
+            guard let mine = pictures.first(where: { $0.index == index }) else {
+                throw CLIError("Bild \(index + 1) fehlt in der Ausgabe des Modells")
             }
-            let window = try wait { try await film.window(at: index, frames: predictor.info.inFrames) }
-            let predicted = try predictor.predict(stack: window.stack, width: window.current.width, height: window.current.height, frames: window.frames)
-            _ = try store.put(rgb: predicted.image, width: predicted.width, height: predicted.height, index: index)
-            image = predicted.image
-            width = predicted.width
-            height = predicted.height
-            fputs(String(format: "Bild %d: gerechnet, %.1f ms\n", index + 1, predicted.milliseconds), stdout)
+            for picture in pictures where picture.index == index || !store.contains(picture.index) {
+                _ = try store.put(rgb: picture.rgb, width: picture.width, height: picture.height, index: picture.index)
+            }
+            image = mine.rgb
+            width = mine.width
+            height = mine.height
+            fputs(String(format: "Bild %d: gerechnet, %.1f ms\n", index + 1, (CFAbsoluteTimeGetCurrent() - started) * 1000), stdout)
         }
         if paths.count == 4 {
             try TensorFile.write(URL(fileURLWithPath: paths[3]), shape: [1, 3, height, width], data: image)
@@ -345,11 +353,12 @@ nonisolated enum CLI {
             if list.current.isEmpty { list.current = id }
             return id
         }
-        let film = try wait { try await Film.load(video) }
+        let film = try wait { try await Film.load(video, fields: predictor.info.outFrames) }
         try FilmLibrary.mutate { list in
-            FilmLibrary.remember(id, width: film.facts.width, height: film.facts.height, frames: film.facts.count, in: &list)
+            FilmLibrary.remember(id, width: film.source.width, height: film.source.height, frames: film.source.count, in: &list)
         }
-        let store = try FrameStore.open(filmID: id, model: modelURL, count: film.facts.count, condition: conditionTag(package: modelURL, codec: sourceCodec))
+        let tag = FrameStore.archiveTag(conditionTag(package: modelURL, codec: sourceCodec), film.map, fields: film.fields)
+        let store = try FrameStore.open(filmID: id, model: modelURL, count: film.facts.count, condition: tag)
         let count = frames > 0 ? min(frames, film.facts.count) : film.facts.count
         try Export.write(
             film: film,
