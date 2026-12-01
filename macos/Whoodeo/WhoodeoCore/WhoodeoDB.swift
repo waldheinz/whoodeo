@@ -72,6 +72,19 @@ nonisolated final class WhoodeoDB: Sendable {
                 }
             }
         }
+        // A built-in preset added after the database was made. Existing rows stay as the user left them.
+        let known = try pool.read { db in Set(try String.fetchAll(db, sql: "SELECT name FROM degrade_presets")) }
+        let newPresets = Self.builtInPresets.filter { !known.contains($0.name) }
+        if !newPresets.isEmpty {
+            try pool.write { db in
+                for preset in newPresets {
+                    try Self.upsertPreset(
+                        db, name: preset.name, codec: preset.codec, ffmpegArgs: preset.ffmpegArgs,
+                        notes: preset.notes, frameRatioNum: preset.frameRatioNum, frameRatioDen: preset.frameRatioDen
+                    )
+                }
+            }
+        }
         let sources = try pool.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM sources") ?? 0 }
         if sources == 0, let root = try datasetRoot(),
            FileManager.default.fileExists(atPath: root.appendingPathComponent("catalog.json").path)
@@ -372,7 +385,7 @@ nonisolated final class WhoodeoDB: Sendable {
             arguments += StatementArguments(rungs)
         }
         if !presets.isEmpty {
-            sql += " AND v.preset IN (\(databaseQuestionMarks(count: presets.count)))"
+            sql += Self.presetFilterSQL(count: presets.count)
             arguments += StatementArguments(presets)
         }
         sql += " ORDER BY s.name, m.rung, v.preset"
@@ -438,13 +451,18 @@ nonisolated final class WhoodeoDB: Sendable {
             arguments += StatementArguments(rungs)
         }
         if !presets.isEmpty {
-            sql += " AND v.preset IN (\(databaseQuestionMarks(count: presets.count)))"
+            sql += Self.presetFilterSQL(count: presets.count)
             arguments += StatementArguments(presets)
         }
         try db.execute(sql: sql, arguments: arguments)
     }
 
     /// `rungs` and `presets` from `runs.config_json`. Empty means every rung or preset.
+    /// Preset names may be glob patterns (`blend-mpeg4-*`); a plain name matches only itself.
+    static func presetFilterSQL(count: Int) -> String {
+        " AND (" + Array(repeating: "v.preset GLOB ?", count: count).joined(separator: " OR ") + ")"
+    }
+
     static func trainingFilters(from configJSON: String) -> (rungs: [String], presets: [String]) {
         guard let data = configJSON.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -665,11 +683,24 @@ nonisolated final class WhoodeoDB: Sendable {
     }
 
     /// True 50i → 25p blend: disjoint pairs, one low frame per two master frames.
-    static let blendMpeg4Args = "-vf \"tmix=frames=2:weights='1 1',select='eq(mod(n\\,2)\\,1)'\" -c:v mpeg4 -q:v 5 -bf 2 -b_qfactor 1.5 -b_qoffset 1"
+    static func mpeg4Args(_ q: Int) -> String { "-c:v mpeg4 -q:v \(q) -bf 2 -b_qfactor 1.5 -b_qoffset 1" }
+    static func blendMpeg4Args(_ q: Int) -> String { "-vf \"tmix=frames=2:weights='1 1',select='eq(mod(n\\,2)\\,1)'\" " + mpeg4Args(q) }
     static let blendMpeg4Notes = "Echtes 50i->25p-Blend-Deinterlacing (wie bei echten 50i-Aufnahmen): disjunkte Paare L[k] = 0.5*M[2k] + 0.5*M[2k+1] (tmix 1 1 + select jedes 2. Bild, floor(N/2) Frames, pts von M[2k+1]). frame_ratio = 2/1: Ziel von L[k] ist M[2k], also immer das fruehere Halbbild. Im 3-Frame-Fenster (L[k-1], L[k], L[k+1]) gibt es keine gemeinsame Quelle zwischen Nachbarn (wie im echten Film), die Bewegungsrichtung aus L[k-1]/L[k+1] entscheidet, welcher der beiden Geister M[2k] ist."
 
+    /// Properly deinterlaced 50i → 25p: the 50p master woven into fields (top field M[2k], bottom field
+    /// M[2k+1], top first), then yadif in frame mode (one frame per interlaced frame, the top field kept).
+    static func yadifMpeg4Args(_ q: Int) -> String { "-vf \"tinterlace=mode=interleave_top,setfield=tff,yadif=mode=0:parity=tff\" " + mpeg4Args(q) }
 
-    /// Seed recipes shared by a new database, the v1→v2 migration, and catalog import.
+    /// 50p master woven line by line into 25p (target M[2k]) with 28 % of the next line mixed in: residual comb.
+    static func combMpeg4Args(_ q: Int) -> String {
+        let mix = "'0.72*p(X\\,Y)+0.28*p(X\\,min(Y+1\\,H-1))'"
+        return "-vf \"tinterlace=mode=interleave_top,format=yuv444p,geq=lum=\(mix):cb=\(mix):cr=\(mix)\" " + mpeg4Args(q)
+    }
+    static let combMpeg4Notes = "Restkamm: 50p-Master nach Scale zeilenweise zu 25p verwoben (Ziel M[2k]), 28 % Nachbarzeile beigemischt."
+    static let yadifMpeg4Notes = "50i->25p, ordentlich deinterlaced mit yadif (mode=0, tff), etwa Stand 2006: Treppchen an schraegen Kanten, Flimmern feiner Linien, halbe vertikale Aufloesung in Bewegung. Felder: oben M[2k], unten M[2k+1] (tinterlace interleave_top), yadif behaelt das obere Feld und interpoliert das untere, in ruhigen Bereichen bleibt M[2k+1] eingewoben. floor(N/2) Frames. frame_ratio = 2/1: Ziel von L[k] ist M[2k], mit out_frames 2 beide Halbbilder M[2k] und M[2k+1]."
+
+    /// Seed recipes shared by a new database, the v1→v2 migration, catalog import, and bootstrap
+    /// (which adds a built-in preset that an older database lacks).
     static let builtInPresets: [BuiltInPreset] = [
         .init(name: "x264-crf18", codec: "h264", ffmpegArgs: "-c:v libx264 -crf 18 -preset medium", notes: "H.264 CRF 18"),
         .init(name: "x264-crf20", codec: "h264", ffmpegArgs: "-c:v libx264 -crf 20 -preset medium", notes: "H.264 CRF 20"),
@@ -677,8 +708,11 @@ nonisolated final class WhoodeoDB: Sendable {
         .init(name: "x264-crf24", codec: "h264", ffmpegArgs: "-c:v libx264 -crf 24 -preset medium", notes: "H.264 CRF 24"),
         .init(name: "mpeg4-q04", codec: "mpeg4", ffmpegArgs: "-c:v mpeg4 -q:v 4 -bf 2 -b_qfactor 1.5 -b_qoffset 1", notes: "MPEG-4 q=4"),
         .init(name: "mpeg4-q06", codec: "mpeg4", ffmpegArgs: "-c:v mpeg4 -q:v 6 -bf 2 -b_qfactor 1.5 -b_qoffset 1", notes: "MPEG-4 q=6"),
-        .init(name: "blend-mpeg4-q05", codec: "mpeg4", ffmpegArgs: blendMpeg4Args, notes: blendMpeg4Notes, frameRatioNum: 2, frameRatioDen: 1),
-    ]
+    ] + [4, 5].flatMap { q in [
+        BuiltInPreset(name: "blend-mpeg4-q0\(q)", codec: "mpeg4", ffmpegArgs: blendMpeg4Args(q), notes: blendMpeg4Notes, frameRatioNum: 2, frameRatioDen: 1),
+        BuiltInPreset(name: "yadif-mpeg4-q0\(q)", codec: "mpeg4", ffmpegArgs: yadifMpeg4Args(q), notes: yadifMpeg4Notes, frameRatioNum: 2, frameRatioDen: 1),
+        BuiltInPreset(name: "comb-mpeg4-q0\(q)", codec: "mpeg4", ffmpegArgs: combMpeg4Args(q), notes: combMpeg4Notes, frameRatioNum: 2, frameRatioDen: 1),
+    ] }
 
     static func upsertPreset(
         _ db: Database, name: String, codec: String, ffmpegArgs: String,
@@ -909,7 +943,7 @@ nonisolated final class WhoodeoDB: Sendable {
                 UPDATE degrade_presets
                 SET ffmpeg_args = ?, notes = ?, frame_ratio_num = 2, frame_ratio_den = 1
                 WHERE name = 'blend-mpeg4-q05'
-                """, arguments: [blendMpeg4Args, blendMpeg4Notes])
+                """, arguments: [blendMpeg4Args(5), blendMpeg4Notes])
             if wasOneToOne {
                 try db.execute(sql: "DELETE FROM source_variants WHERE preset = 'blend-mpeg4-q05'")
             }

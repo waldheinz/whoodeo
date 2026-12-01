@@ -123,7 +123,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         stringList("rungs", "rungs", .data, .always, "Stufen",
                    "Eingangs-Auflösungen, z. B. 480,720", \.rungs),
         stringList("presets", "presets", .data, .always, "Presets",
-                   "Codec-Presets, leer = alle", \.presets),
+                   "Codec-Presets, auch mit * (blend-mpeg4-*), leer = alle", \.presets),
         float("codec_unknown", "codec-unknown", .data, .always, "Codec unbekannt",
               "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“", \.codecUnknown, 0...1, only: "latent_up"),
         int("workers", "workers", .data, .always, "Prefetch-Threads",
