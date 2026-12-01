@@ -970,13 +970,11 @@ SourceAudio *source_audio_begin(const char *path, int ordinal, double start, dou
     audio->endSample = (int64_t)llrint(end * audio->rate);
     if (audio->endSample < audio->startSample) audio->endSample = audio->startSample;
     int64_t stamp = av_rescale_q((int64_t)llrint(start * AV_TIME_BASE), AV_TIME_BASE_Q, stream->time_base);
-    status = av_seek_frame(audio->fmt, audio->stream, stamp, AVSEEK_FLAG_BACKWARD);
-    if (status < 0) {
-        set_status(error, errorLength, status, "Ton lässt sich nicht vorspulen");
-        source_audio_close(audio);
-        return NULL;
+    // Containers without an index (e.g. FLV) refuse to seek. The file was just opened, so
+    // decoding then starts at the beginning and the sample trim below skips up to start.
+    if (start > 0 && av_seek_frame(audio->fmt, audio->stream, stamp, AVSEEK_FLAG_BACKWARD) >= 0) {
+        avcodec_flush_buffers(audio->dec);
     }
-    avcodec_flush_buffers(audio->dec);
     return audio;
 }
 
