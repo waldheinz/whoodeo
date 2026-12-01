@@ -78,7 +78,7 @@ struct PipelinePanel: View {
             )) {
                 Text("Kein Upscaler").tag("")
                 ForEach(session.library) { model in
-                    Text(upscalerTitle(model)).tag(WhoodeoDB.relativeModelPath(of: model.url))
+                    Text(model.title).tag(WhoodeoDB.relativeModelPath(of: model.url))
                 }
             }
             .pickerStyle(.menu)
@@ -160,11 +160,6 @@ struct PipelinePanel: View {
             : "\(rate(facts.sourceFps)) → \(rate(facts.fps)) fps · \(frames) Bilder"
         if !session.decimateNote.isEmpty { text += " · \(session.decimateNote)" }
         return text
-    }
-
-    private func upscalerTitle(_ model: LibraryModel) -> String {
-        let step = model.detail.components(separatedBy: " · ").first ?? model.detail
-        return "\(model.title) · \(step)"
     }
 
     /// "Automatisch (h264)" names what automatic picks for the open film.

@@ -5,6 +5,8 @@ import MLX
 /// Form, CLI flags, help and JSON keys come from `TrainParameterSpec`.
 nonisolated struct TrainConfig: Equatable, Sendable {
     var name: String
+    /// Display name for a new run, stored in `runs.label`; nil inherits from the parent run.
+    var label: String? = nil
     var parentCheckpointID: Int? = nil
     /// `latent_up` (VAE latent, SPyNet alignment, FiLM) or `simple` (early-fusion pixel net, see `SimpleSR`).
     var arch: String = "latent_up"

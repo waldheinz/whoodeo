@@ -241,7 +241,7 @@ nonisolated extension CLI {
             let store = try FrameStore.open(filmID: id, model: package, count: film.facts.count, condition: tag.isEmpty ? nil : tag)
             context.store = store
             context.modelPath = package.path
-            context.modelDetail = model.detail
+            context.modelDetail = "\(model.title) · \(model.detail)"
             context.runName = model.runName
             context.step = model.step
             context.cacheTag = tag.isEmpty ? nil : tag

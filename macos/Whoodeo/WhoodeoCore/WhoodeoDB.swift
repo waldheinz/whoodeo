@@ -46,6 +46,10 @@ nonisolated final class WhoodeoDB: Sendable {
         if try pool.read({ try Int.fetchOne($0, sql: "PRAGMA user_version") ?? 0 }) < schemaVersion {
             try pool.write(migrate)
         }
+        // Display names came later: one column, added once.
+        if try !pool.read({ try Row.fetchAll($0, sql: "PRAGMA table_info(runs)").contains { $0["name"] == "label" } }) {
+            try pool.write { try $0.execute(sql: "ALTER TABLE runs ADD COLUMN label TEXT") }
+        }
         return WhoodeoDB(pool: pool)
     }
 
@@ -216,14 +220,60 @@ nonisolated final class WhoodeoDB: Sendable {
         return dead
     }
 
+    // MARK: Display names
+
+    /// The one place that decides what a run is called: `run_id`, `display_name`, `inherited_name`.
+    /// `display_name` is the run's own label, else the label of the nearest run it was derived from
+    /// (`parent_checkpoint_id` → checkpoint → run, recursively), else the technical `name`.
+    /// `inherited_name` is the same without the own label.
+    static let runNamesSQL = """
+        WITH RECURSIVE up(run_id, at_run, label, depth) AS (
+            SELECT id, id, NULLIF(TRIM(label), ''), 0 FROM runs
+            UNION ALL
+            SELECT up.run_id, r.id, NULLIF(TRIM(r.label), ''), up.depth + 1
+            FROM up
+            JOIN runs cur ON cur.id = up.at_run
+            JOIN checkpoints c ON c.id = cur.parent_checkpoint_id
+            JOIN runs r ON r.id = c.run_id
+            WHERE (up.depth = 0 OR up.label IS NULL) AND up.depth < 64
+        )
+        SELECT r.id AS run_id,
+               COALESCE(own.label, anc.label, r.name) AS display_name,
+               COALESCE(anc.label, r.name) AS inherited_name
+        FROM runs r
+        LEFT JOIN up own ON own.run_id = r.id AND own.depth = 0
+        LEFT JOIN (SELECT run_id, label, MIN(depth) FROM up WHERE depth > 0 AND label IS NOT NULL GROUP BY run_id) anc
+            ON anc.run_id = r.id
+        """
+
+    /// Runs with `display_name` and `inherited_name`; `filter` may use the alias `r`.
+    private static func runs(_ db: Database, _ filter: String = "", _ arguments: StatementArguments = []) throws -> [RunRecord] {
+        try RunRecord.fetchAll(db, sql: """
+            SELECT r.*, rn.display_name, rn.inherited_name
+            FROM runs r LEFT JOIN (\(runNamesSQL)) rn ON rn.run_id = r.id
+            \(filter)
+            """, arguments: arguments)
+    }
+
+    /// Sets or clears (nil or blank) the run's display name.
+    func setRunLabel(runID: Int, label: String?) throws {
+        let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        try pool.write {
+            try $0.execute(
+                sql: "UPDATE runs SET label = ? WHERE id = ?",
+                arguments: [trimmed?.isEmpty == false ? trimmed : nil, runID]
+            )
+        }
+    }
+
     // MARK: Reads
 
     func run(id: Int) throws -> RunRecord? {
-        try pool.read { try RunRecord.fetchOne($0, sql: "SELECT * FROM runs WHERE id = ?", arguments: [id]) }
+        try pool.read { try Self.runs($0, "WHERE r.id = ?", [id]).first }
     }
 
     func run(named name: String) throws -> RunRecord? {
-        try pool.read { try RunRecord.fetchOne($0, sql: "SELECT * FROM runs WHERE name = ?", arguments: [name]) }
+        try pool.read { try Self.runs($0, "WHERE r.name = ?", [name]).first }
     }
 
     func run(idOrName text: String) throws -> RunRecord? {
@@ -232,16 +282,16 @@ nonisolated final class WhoodeoDB: Sendable {
     }
 
     func runningRuns() throws -> [RunRecord] {
-        try pool.read { try RunRecord.fetchAll($0, sql: "SELECT * FROM runs WHERE status = 'running'") }
+        try pool.read { try Self.runs($0, "WHERE r.status = 'running'") }
     }
 
     /// Runs whose `parent_checkpoint_id` points at a checkpoint of `id`.
     func childRuns(ofRunID id: Int) throws -> [RunRecord] {
         try pool.read {
-            try RunRecord.fetchAll($0, sql: """
-                SELECT r.* FROM runs r JOIN checkpoints c ON c.id = r.parent_checkpoint_id
-                WHERE c.run_id = ?
-                """, arguments: [id])
+            try Self.runs($0, """
+                JOIN checkpoints pc ON pc.id = r.parent_checkpoint_id
+                WHERE pc.run_id = ?
+                """, [id])
         }
     }
 
@@ -288,7 +338,7 @@ nonisolated final class WhoodeoDB: Sendable {
     func runTree() throws -> [RunTreeNode] {
         let (runs, checkpoints, cacheCounts) = try pool.read { db in
             (
-                try RunRecord.fetchAll(db, sql: "SELECT * FROM runs ORDER BY started_at"),
+                try Self.runs(db, "ORDER BY r.started_at"),
                 try Self.checkpoints(db),
                 try Self.cacheCounts(db)
             )
@@ -404,7 +454,8 @@ nonisolated final class WhoodeoDB: Sendable {
         cropSize: Int?,
         configJSON: String,
         status: String,
-        notes: String?
+        notes: String?,
+        label: String? = nil
     ) throws -> Int {
         try pool.write { db in
             if try Int.fetchOne(db, sql: "SELECT id FROM runs WHERE name = ?", arguments: [name]) != nil {
@@ -413,7 +464,7 @@ nonisolated final class WhoodeoDB: Sendable {
             return try Self.insertRun(
                 db, name: name, parentCheckpointID: parentCheckpointID, channels: channels, blocksJSON: blocksJSON,
                 dtype: dtype, cropSize: cropSize, configJSON: configJSON, status: status,
-                startedAt: Self.timestamp(), notes: notes
+                startedAt: Self.timestamp(), notes: notes, label: label
             )
         }
     }
@@ -422,12 +473,14 @@ nonisolated final class WhoodeoDB: Sendable {
     /// (enabled, with a matching master/variant for the config's rungs and presets).
     static func insertRun(
         _ db: Database, name: String, parentCheckpointID: Int?, channels: Int, blocksJSON: String, dtype: String,
-        cropSize: Int?, configJSON: String, status: String, startedAt: String, notes: String?
+        cropSize: Int?, configJSON: String, status: String, startedAt: String, notes: String?, label: String? = nil
     ) throws -> Int {
+        let label = label?.trimmingCharacters(in: .whitespacesAndNewlines)
         try db.execute(sql: """
-            INSERT INTO runs(name, parent_checkpoint_id, channels, blocks_json, dtype, crop_size, config_json, status, started_at, notes)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, arguments: [name, parentCheckpointID, channels, blocksJSON, dtype, cropSize, configJSON, status, startedAt, notes])
+            INSERT INTO runs(name, parent_checkpoint_id, channels, blocks_json, dtype, crop_size, config_json, status, started_at, notes, label)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, arguments: [name, parentCheckpointID, channels, blocksJSON, dtype, cropSize, configJSON, status, startedAt, notes,
+                              label?.isEmpty == false ? label : nil])
         let id = Int(db.lastInsertedRowID)
         try attachRunSources(db, runID: id, configJSON: configJSON)
         return id

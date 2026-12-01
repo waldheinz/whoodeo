@@ -8,7 +8,9 @@ nonisolated enum LibraryTint: String, Hashable, Sendable {
 
 nonisolated struct LibraryModel: Identifiable, Hashable {
     var url: URL
+    /// What the user sees and picks, e.g. "Yadif, Frame Double · Schritt 18000".
     var title: String
+    /// Secondary line: architecture and the technical run name.
     var detail: String
     var symbol: String
     var tint: LibraryTint
@@ -38,19 +40,20 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
         let step = Int(match.5) ?? 0
         // "-3f" behind the step: a model on 3 frames, previous, current, next.
         let frames = Int(match.6) ?? 3
-        var detail = "Schritt \(step)"
+        var detail = "latent_up \(blocks)×\(channels) · \(frames) Bilder"
         if let day = match.1, let time = match.2 {
             // Run started at, e.g. 22.10. 01:35
             let d = Array(day), t = Array(time)
             detail += " · Lauf \(String(d[6...7])).\(String(d[4...5])). \(String(t[0...1])):\(String(t[2...3]))"
         }
+        let runName = WhoodeoDB.runName(forPackage: url)
         var model = LibraryModel(
             url: url,
-            title: "latent_up \(blocks)×\(channels) · \(frames) Bilder",
+            title: "\(runName) · Schritt \(step)",
             detail: detail,
             symbol: "arrow.up.left.and.arrow.down.right",
             tint: .orange,
-            runName: WhoodeoDB.runName(forPackage: url),
+            runName: runName,
             step: step
         )
         if stem.hasSuffix("-cond") {
@@ -66,14 +69,16 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
         let blocks = config.blocks ?? Self.lastBlock(checkpoint.blocksJSON) ?? 0
         let frames = config.inFrames ?? 3
         let outputs = config.outFrames ?? 1
-        var detail = "Schritt \(checkpoint.step)"
-        if let runDate = Self.runDate(checkpoint.runName) {
-            detail += " · Lauf \(runDate)"
-        } else if !checkpoint.runName.isEmpty {
+        let name = checkpoint.runDisplayName.isEmpty ? checkpoint.runName : checkpoint.runDisplayName
+        var detail = "\(config.arch ?? "latent_up") \(blocks)×\(checkpoint.channels) · \(frames) Bilder"
+            + (outputs > 1 ? " → \(outputs)" : "")
+        if !checkpoint.runName.isEmpty {
             detail += " · \(checkpoint.runName)"
+            if let runDate = Self.runDate(checkpoint.runName) { detail += " (Lauf \(runDate))" }
         }
         if let parent = checkpoint.parentStep {
-            let origin = checkpoint.parentRunName.map { " von \($0), Schritt \(parent)" } ?? " von Schritt \(parent)"
+            let parentName = checkpoint.parentRunDisplayName ?? checkpoint.parentRunName
+            let origin = parentName.map { " von \($0), Schritt \(parent)" } ?? " von Schritt \(parent)"
             detail += " ·\(origin)"
         }
         if (config.conditionSize ?? 0) > 0 {
@@ -81,7 +86,7 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
         }
         return LibraryModel(
             url: url,
-            title: "\(config.arch ?? "latent_up") \(blocks)×\(checkpoint.channels) · \(frames) Bilder" + (outputs > 1 ? " → \(outputs)" : ""),
+            title: "\(name) · Schritt \(checkpoint.step)",
             detail: detail,
             symbol: "arrow.up.left.and.arrow.down.right",
             tint: .orange,

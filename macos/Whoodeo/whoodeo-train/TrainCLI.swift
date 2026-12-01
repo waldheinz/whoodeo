@@ -31,6 +31,7 @@ enum TrainCLI {
 
         start:
           --name <name>      Lauf-Name und Ordner unter Models/, leer = train-YYYYMMDD-HHMMSS
+          --label <text>     Anzeigename in der App, leer = vom Eltern-Lauf geerbt bzw. Lauf-Name
           --from <ckpt-id>   Fine-Tune von diesem Checkpoint (neuer Stammbaum-Ast)
           --spynet-lr <x>    absolute SPyNet-Lernrate statt --spynet-lr-scale
 
@@ -117,6 +118,7 @@ enum TrainCLI {
     static func start(_ args: [String]) throws {
         var flags = FlagParser(args)
         let name = flags.string("name") ?? TrainConfig.automaticName()
+        let label = flags.string("label")
         let parent = flags.string("from")
         let db = try WhoodeoDB.openDefault()
         try db.reapDeadRuns()
@@ -139,6 +141,7 @@ enum TrainCLI {
             config.spynetLrScale = spyLR / config.learningRate
         }
         try flags.finish()
+        config.label = label
         if name.isEmpty || name.contains("/") || name.hasPrefix(".") {
             throw CLIError("ungültiger Lauf-Name: „\(name)“")
         }
@@ -322,6 +325,7 @@ enum TrainCLI {
     static func writeNode(_ node: RunTreeNode, indent: String, db: WhoodeoDB) throws {
         let run = node.run
         var line = "\(indent)\(run.name)  id \(run.id)  [\(run.status)]  \(run.channels) Kanäle  \(run.dtype)"
+        if run.displayName != run.name { line += "  „\(run.displayName)“" }
         if let crop = run.cropSize { line += "  crop \(crop)" }
         if run.parentCheckpointID == nil {
             line += "  from scratch"

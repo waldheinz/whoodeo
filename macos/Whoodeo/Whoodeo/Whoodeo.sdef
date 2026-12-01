@@ -71,7 +71,7 @@
             <property name="filling" code="Wflg" type="integer" access="r" description="Bild, das der Hintergrund gerade rechnet. 0, wenn er steht.">
                 <cocoa key="scriptFilling"/>
             </property>
-            <property name="model" code="Wmod" type="text" access="rw" description="Das Upscale-Modell des offenen Films, zum Beispiel „Schritt 21250 · flexibel“. Leer bedeutet kein Upscaler: Vorschau und Export in Originalgröße. Die Wahl bleibt beim Film. Ohne offenen Film setzt der Wert die Vorgabe für neue Filme.">
+            <property name="model" code="Wmod" type="text" access="rw" description="Das Upscale-Modell des offenen Films, zum Beispiel „flexibel · Schritt 21250“ (Anzeigename · Schritt). Leer bedeutet kein Upscaler: Vorschau und Export in Originalgröße. Die Wahl bleibt beim Film. Ohne offenen Film setzt der Wert die Vorgabe für neue Filme.">
                 <cocoa key="scriptModel"/>
             </property>
             <property name="models" code="Wmds" access="r" description="Die Modelle, die die App kennt.">

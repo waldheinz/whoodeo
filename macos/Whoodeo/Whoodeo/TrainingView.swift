@@ -13,6 +13,8 @@ struct TrainingView: View {
     @State private var stopTarget: RunRecord?
     @State private var deleteRunTarget: RunRecord?
     @State private var startRequest: TrainStartRequest?
+    @State private var renameTarget: RunRecord?
+    @State private var renameText = ""
 
     var body: some View {
         NavigationSplitView {
@@ -102,21 +104,45 @@ struct TrainingView: View {
         } message: {
             Text(deleteRunMessage)
         }
+        .alert(
+            "Lauf umbenennen",
+            isPresented: Binding(
+                get: { renameTarget != nil },
+                set: { if !$0 { renameTarget = nil } }
+            )
+        ) {
+            TextField("Anzeigename", text: $renameText, prompt: Text(renameTarget?.inheritedName ?? ""))
+            Button("Umbenennen") {
+                if let run = renameTarget { browser.rename(run, label: renameText) }
+                renameTarget = nil
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Abbrechen", role: .cancel) { renameTarget = nil }
+        } message: {
+            if let run = renameTarget {
+                Text("Technischer Name: \(run.name). Leer lassen, um „\(run.inheritedName)“ zu übernehmen.")
+            }
+        }
+    }
+
+    private func beginRename(_ run: RunRecord) {
+        renameText = run.label ?? ""
+        renameTarget = run
     }
 
     private var deleteRunTitle: String {
         guard let run = deleteRunTarget else { return "Lauf löschen?" }
         if !browser.childRuns(of: run.id).isEmpty {
-            return "Lauf „\(run.name)“ kann nicht gelöscht werden"
+            return "Lauf „\(run.displayName)“ kann nicht gelöscht werden"
         }
-        return "Lauf „\(run.name)“ löschen?"
+        return "Lauf „\(run.displayName)“ löschen?"
     }
 
     private var deleteRunMessage: String {
         guard let run = deleteRunTarget else { return "" }
         let children = browser.childRuns(of: run.id)
         if !children.isEmpty {
-            let names = children.map(\.name).joined(separator: ", ")
+            let names = children.map(\.displayName).joined(separator: ", ")
             return "Dieser Lauf hat Kind-Läufe (\(names)). Bitte zuerst die Kind-Läufe löschen."
         }
         var text = "Der Lauf, alle seine Checkpoints, Optimizer-Dateien und zugehörigen Caches werden unwiderruflich gelöscht."
@@ -158,7 +184,8 @@ struct TrainingView: View {
             mode: .fineTune(checkpointID: checkpoint.id),
             base: TrainConfig.fineTuneBase(parent: run, checkpointID: checkpoint.id, name: ""),
             title: "Fine-Tune ab Checkpoint #\(checkpoint.id)",
-            subtitle: "\(run.name), Schritt \(checkpoint.step). Die Architektur kommt vom Checkpoint, der Rest ist frei."
+            subtitle: "\(run.displayName), Schritt \(checkpoint.step). Die Architektur kommt vom Checkpoint, der Rest ist frei.",
+            inheritedName: run.displayName
         )
     }
 
@@ -168,7 +195,7 @@ struct TrainingView: View {
             mode: .resume(runName: run.name),
             base: TrainConfig(run: run),
             title: "Lauf fortsetzen",
-            subtitle: "\(run.name)\(step). Die Architektur bleibt, alles andere lässt sich ändern."
+            subtitle: "\(run.displayName)\(step). Die Architektur bleibt, alles andere lässt sich ändern."
         )
     }
 
@@ -283,9 +310,15 @@ struct TrainingView: View {
         let loss = browser.headline(for: run.id)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
-                Text(run.name)
+                Text(run.displayName)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
+                if run.displayName != run.name {
+                    Text(run.name)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 StatusBadge(status: run.status)
             }
             HStack(spacing: 8) {
@@ -304,6 +337,11 @@ struct TrainingView: View {
             .lineLimit(1)
         }
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture(count: 2).onEnded { beginRename(run) })
+        .contextMenu {
+            Button("Umbenennen…") { beginRename(run) }
+        }
     }
 
     private func checkpointRow(_ checkpoint: CheckpointRecord) -> some View {
@@ -357,6 +395,9 @@ struct TrainingView: View {
                     setReference(checkpoint)
                 }
             }
+            if let run = browser.run(id: checkpoint.runID) {
+                Button("Lauf umbenennen…") { beginRename(run) }
+            }
             Divider()
             Button("Löschen…", role: .destructive) {
                 deleteTarget = checkpoint
@@ -386,7 +427,7 @@ struct TrainingView: View {
                 .frame(maxWidth: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle(run.name)
+            .navigationTitle(run.displayName)
         } else {
             ContentUnavailableView(
                 "Einen Lauf wählen",
@@ -399,8 +440,15 @@ struct TrainingView: View {
     private func header(_ run: RunRecord) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(run.name)
+                Text(run.displayName)
                     .font(.title2.weight(.semibold))
+                    .onTapGesture(count: 2) { beginRename(run) }
+                    .help("Doppelklick zum Umbenennen")
+                if run.displayName != run.name {
+                    Text(run.name)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
                 Text("#\(run.id)")
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
@@ -1213,7 +1261,18 @@ final class TrainingBrowser: ObservableObject {
 
     func parentName(of run: RunRecord) -> String? {
         guard let parent = run.parentCheckpointID else { return nil }
-        return findCheckpoint(parent, in: tree)?.runName
+        return findCheckpoint(parent, in: tree)?.runDisplayName
+    }
+
+    func rename(_ run: RunRecord, label: String) {
+        do {
+            guard let db = WhoodeoDB.shared else { throw WhoodeoDBError("Datenbank nicht geöffnet") }
+            try db.setRunLabel(runID: run.id, label: label)
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+        refresh(immediately: true)
     }
 
     // Called when selection changes

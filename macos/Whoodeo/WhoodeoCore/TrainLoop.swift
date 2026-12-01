@@ -68,7 +68,8 @@ enum TrainLoop {
                 cropSize: config.cropSize,
                 configJSON: config.configJSON,
                 status: "running",
-                notes: "Fine-Tune von Checkpoint \(parent) (Schritt \(checkpoint.step))"
+                notes: "Fine-Tune von Checkpoint \(parent) (Schritt \(checkpoint.step))",
+                label: config.label
             )
             fputs("fine-tune von Checkpoint \(parent) → \(config.name)\n", stderr)
         } else {
@@ -82,7 +83,8 @@ enum TrainLoop {
                 cropSize: config.cropSize,
                 configJSON: config.configJSON,
                 status: "running",
-                notes: "from scratch"
+                notes: "from scratch",
+                label: config.label
             )
             fputs("from scratch \(config.name)  \(config.arch)  \(config.channels) Kanäle  crop \(config.cropSize.map(String.init) ?? "voll")\n", stderr)
         }

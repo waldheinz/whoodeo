@@ -315,7 +315,7 @@ final class Session: ObservableObject {
 
     var scriptModelName: String {
         guard let selection, let model = library.first(where: { $0.url == selection }) else { return "" }
-        return model.detail
+        return model.title
     }
 
     /// ID of the film on screen. Empty when none is shown.
@@ -329,9 +329,9 @@ final class Session: ObservableObject {
 
     func scriptFilmRecords() -> [OpenFilm] { films }
 
-    var scriptModelNames: [String] { library.map(\.detail) }
+    var scriptModelNames: [String] { library.map(\.title) }
 
-    /// Match the sidebar line, for example "Schritt 21250 · flexibel", or a package name.
+    /// Match the model name, for example "flexibel · Schritt 21250", the technical line, or a package name.
     /// Returns a message when nothing unique matches.
     func chooseModel(named query: String) -> String? {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -350,14 +350,13 @@ final class Session: ObservableObject {
     /// Sidebar line of the comparison model, empty when there is none.
     var scriptComparisonName: String {
         guard let comparison else { return "" }
-        return library.first { $0.url == comparison }?.detail ?? ""
+        return library.first { $0.url == comparison }?.title ?? ""
     }
 
-    /// Short name of the comparison model for the note over the picture, for example "latent_up 12×128 · Schritt 6500".
+    /// Name of the comparison model for the note over the picture, for example "flexibel · Schritt 6500".
     var comparisonLabel: String {
         guard let comparison, let model = library.first(where: { $0.url == comparison }) else { return "" }
-        let step = model.detail.components(separatedBy: " · ").first ?? model.detail
-        return "\(model.title) · \(step)"
+        return model.title
     }
 
     /// Like `chooseModel`. An empty name clears the comparison.
@@ -384,18 +383,20 @@ final class Session: ObservableObject {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(ModelMismatch(message: "Der Modellname ist leer.")) }
         func exact(_ model: LibraryModel) -> Bool {
-            model.detail.caseInsensitiveCompare(trimmed) == .orderedSame
+            model.title.caseInsensitiveCompare(trimmed) == .orderedSame
+                || model.detail.caseInsensitiveCompare(trimmed) == .orderedSame
                 || model.url.lastPathComponent.caseInsensitiveCompare(trimmed) == .orderedSame
         }
         var hits = library.filter(exact)
         if hits.isEmpty {
             hits = library.filter {
-                $0.detail.localizedCaseInsensitiveContains(trimmed)
+                $0.title.localizedCaseInsensitiveContains(trimmed)
+                    || $0.detail.localizedCaseInsensitiveContains(trimmed)
                     || $0.url.lastPathComponent.localizedCaseInsensitiveContains(trimmed)
             }
         }
         guard hits.count == 1, let model = hits.first else {
-            let names = (hits.isEmpty ? library : hits).map(\.detail).joined(separator: ", ")
+            let names = (hits.isEmpty ? library : hits).map(\.title).joined(separator: ", ")
             if hits.isEmpty { return .failure(ModelMismatch(message: "Kein Modell „\(trimmed)“. Vorhanden: \(names)")) }
             return .failure(ModelMismatch(message: "Mehrere Modelle passen auf „\(trimmed)“: \(names)"))
         }
@@ -1015,7 +1016,7 @@ final class Session: ObservableObject {
             preprocess: preprocess,
             store: store,
             modelPath: modelURL?.path,
-            modelDetail: model?.detail,
+            modelDetail: model.map { "\($0.title) · \($0.detail)" },
             runName: model?.runName,
             step: model?.step,
             cacheTag: conditionTag(),

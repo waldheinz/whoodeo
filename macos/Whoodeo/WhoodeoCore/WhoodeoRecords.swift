@@ -15,6 +15,12 @@ nonisolated struct RunRecord: Equatable, Identifiable, Sendable {
     var startedAt: String
     var finishedAt: String?
     var notes: String?
+    /// Name the user gave the run; nil inherits (see `WhoodeoDB.runNamesSQL`).
+    var label: String? = nil
+    /// Label, else the nearest labelled ancestor, else `name`.
+    var displayName: String = ""
+    /// What `displayName` would be without the own label: placeholder when renaming.
+    var inheritedName: String = ""
 }
 
 /// A checkpoint with the fields of its run and of the checkpoint it was fine-tuned from.
@@ -37,6 +43,9 @@ nonisolated struct CheckpointRecord: Equatable, Identifiable, Sendable {
     var parentStep: Int?
     var parentRunName: String?
     var configJSON: String
+    /// `displayName` of the run and of the parent checkpoint's run.
+    var runDisplayName: String = ""
+    var parentRunDisplayName: String? = nil
 }
 
 nonisolated struct RunTreeNode: Identifiable, Equatable, Sendable {
@@ -100,7 +109,9 @@ nonisolated extension RunRecord: FetchableRecord {
             id: row["id"], name: row["name"], parentCheckpointID: row["parent_checkpoint_id"],
             channels: row["channels"], blocksJSON: row["blocks_json"], dtype: row["dtype"],
             cropSize: row["crop_size"], configJSON: row["config_json"], status: row["status"],
-            startedAt: row["started_at"], finishedAt: row["finished_at"], notes: row["notes"]
+            startedAt: row["started_at"], finishedAt: row["finished_at"], notes: row["notes"],
+            label: row["label"], displayName: row["display_name"] ?? row["name"],
+            inheritedName: row["inherited_name"] ?? row["name"]
         )
     }
 }
@@ -109,11 +120,14 @@ nonisolated extension CheckpointRecord: FetchableRecord {
     /// Columns for `init(row:)`; append a WHERE clause.
     static let selectSQL = """
         SELECT c.*, r.name AS run_name, r.channels, r.blocks_json, r.parent_checkpoint_id, r.config_json,
-               p.step AS parent_step, pr.name AS parent_run_name
+               p.step AS parent_step, pr.name AS parent_run_name,
+               rn.display_name AS run_display_name, prn.display_name AS parent_run_display_name
         FROM checkpoints c
         JOIN runs r ON r.id = c.run_id
         LEFT JOIN checkpoints p ON p.id = r.parent_checkpoint_id
         LEFT JOIN runs pr ON pr.id = p.run_id
+        LEFT JOIN (\(WhoodeoDB.runNamesSQL)) rn ON rn.run_id = r.id
+        LEFT JOIN (\(WhoodeoDB.runNamesSQL)) prn ON prn.run_id = pr.id
         """
 
     init(row: Row) {
@@ -124,7 +138,9 @@ nonisolated extension CheckpointRecord: FetchableRecord {
             visibleInApp: row["visible_in_app"], createdAt: row["created_at"],
             runName: row["run_name"], channels: row["channels"], blocksJSON: row["blocks_json"],
             parentCheckpointID: row["parent_checkpoint_id"], parentStep: row["parent_step"],
-            parentRunName: row["parent_run_name"], configJSON: row["config_json"]
+            parentRunName: row["parent_run_name"], configJSON: row["config_json"],
+            runDisplayName: row["run_display_name"] ?? row["run_name"],
+            parentRunDisplayName: row["parent_run_display_name"] ?? row["parent_run_name"]
         )
     }
 }

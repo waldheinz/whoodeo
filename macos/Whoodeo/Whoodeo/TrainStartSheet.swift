@@ -7,6 +7,8 @@ struct TrainStartRequest: Identifiable {
     var base: TrainConfig
     var title: String
     var subtitle: String
+    /// Display name a new run inherits when its own stays empty (fine-tune: the parent run's).
+    var inheritedName: String? = nil
 }
 
 /// Form built from `TrainParameterSpec`. Architecture is read-only for fine-tune and resume.
@@ -21,6 +23,7 @@ struct TrainStartSheet: View {
     @State private var values: [String: String] = [:]
     @State private var lastWeights: [String: String] = [:]
     @State private var name = ""
+    @State private var label = ""
     @State private var placeholder = TrainConfig.automaticName()
     @State private var launchError: String?
 
@@ -48,11 +51,12 @@ struct TrainStartSheet: View {
                     if isResume {
                         LabeledContent("Lauf", value: request.base.name)
                     } else {
+                        TextField("Anzeigename", text: $label, prompt: Text(inheritedLabel))
                         TextField("Lauf-Name", text: $name, prompt: Text(placeholder))
                     }
                 } footer: {
                     if !isResume {
-                        Text("Leer lassen für einen automatischen Namen. Das Log steht unter Models/<Name>/train.log.")
+                        Text("Anzeigename leer lassen, um „\(inheritedLabel)“ zu übernehmen. Der Lauf-Name ist technisch (Ordner, CLI), leer gibt einen automatischen; das Log steht unter Models/<Lauf-Name>/train.log.")
                     }
                 }
                 ForEach(TrainParameterSection.allCases, id: \.self) { section in
@@ -226,6 +230,8 @@ struct TrainStartSheet: View {
         )
     }
 
+    private var inheritedLabel: String { request.inheritedName ?? runName }
+
     private var runName: String {
         if isResume { return request.base.name }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
@@ -237,6 +243,8 @@ struct TrainStartSheet: View {
         Result {
             var config = request.base
             config.name = runName
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            config.label = isResume || trimmed.isEmpty ? nil : trimmed
             try config.apply(values, scope: request.mode.locksArchitecture ? .always : nil)
             return try config.validated()
         }

@@ -33,9 +33,10 @@ enum TrainLauncher {
     /// Command line from `TrainParameterSpec`. Fine-tune and resume leave out the architecture.
     static func arguments(mode: Mode, config: TrainConfig) -> [String] {
         var args: [String]
+        let label = config.label.map { ["--label", $0] } ?? []
         switch mode {
-        case .new: args = ["start", "--name", config.name]
-        case .fineTune(let id): args = ["start", "--name", config.name, "--from", String(id)]
+        case .new: args = ["start", "--name", config.name] + label
+        case .fineTune(let id): args = ["start", "--name", config.name, "--from", String(id)] + label
         case .resume(let name): args = ["resume", name]
         }
         for spec in TrainParameterSpec.all {
