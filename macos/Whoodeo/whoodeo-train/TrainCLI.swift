@@ -24,7 +24,7 @@ enum TrainCLI {
           checkpoint delete <ckpt-id> --yes Checkpoint und Dateien löschen
           checkpoint now [run-id|name]    Checkpoint im laufenden Training anfordern
           stop [run-id|name]              Lauf nach dem aktuellen Schritt pausieren
-          val-preview <ckpt-id>           4 Val-Beispiele für einen Checkpoint schreiben
+          val-preview <ckpt-id> [--val-count <n>]  Val-Bilder für einen Checkpoint schreiben
           run delete <run-id|name> --yes   Lauf, seine Checkpoints und Dateien löschen
           status                           wie tree
           help                             diese Hilfe
@@ -250,7 +250,11 @@ enum TrainCLI {
     }
 
     static func valPreview(_ args: [String]) throws {
-        guard let text = args.first, let id = Int(text) else {
+        var flags = FlagParser(args)
+        let countOverride = flags.int("val-count")
+        let positionals = flags.positional()
+        try flags.finish()
+        guard let text = positionals.first, let id = Int(text) else {
             throw CLIError("val-preview braucht eine Checkpoint-ID")
         }
         let db = try WhoodeoDB.openDefault()
@@ -273,9 +277,19 @@ enum TrainCLI {
         let model = try TrainModel.load(from: package, train: config)
         let vae = try MLXVAEEncoder()
         let lossFn = try TrainLoss(config: config)
-        let data = try TrainDataset(db: db, split: "val", config: config, seed: config.seed)
-        try ValPreview.write(runName: run.name, step: checkpoint.step, model: model, vae: vae, data: data, lossFn: lossFn)
-        fputs("geschrieben unter Models/\(run.name)/val/step-\(String(format: "%06d", checkpoint.step))\n", stdout)
+        var valConfig = config
+        valConfig.cropSize = nil
+        if let countOverride { valConfig.valCount = countOverride }
+        let data = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
+        let frames = try ValPreview.frames(data: data, count: valConfig.valCount)
+        let scores = try ValPreview.run(
+            runName: run.name, step: checkpoint.step, model: model, vae: vae, frames: frames, lossFn: lossFn
+        )
+        fputs(
+            String(format: "val  loss %.4f  psnr %.2f  ssim %.4f  %d Bilder unter Models/%@/val/step-%06d\n",
+                   scores["total"] ?? 0, scores["psnr"] ?? 0, scores["ssim"] ?? 0, frames.count, run.name, checkpoint.step),
+            stdout
+        )
     }
 
     static func runCommand(_ args: [String]) throws {

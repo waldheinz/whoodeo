@@ -35,6 +35,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var steps: Int = 1000
     var saveEvery: Int = 500
     var valEvery: Int = 500
+    /// Whole frames validated (and written as pictures) per validation, always the same set from the seed.
     var valCount: Int = 64
     var logEvery: Int = 1
     var dtype: String = "fp32"

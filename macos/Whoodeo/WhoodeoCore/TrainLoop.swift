@@ -13,7 +13,9 @@ enum TrainLoop {
         seed(config.seed)
 
         let trainData = try TrainDataset(db: db, split: "train", config: config, seed: config.seed)
-        let valData = try TrainDataset(db: db, split: "val", config: config, seed: config.seed)
+        var valConfig = config
+        valConfig.cropSize = nil
+        let valData = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
         let prefetch: TrainPrefetcher?
         if config.workers > 0 {
             prefetch = trainData.prefetcher(workers: config.workers, batch: config.batch)
@@ -166,6 +168,7 @@ enum TrainLoop {
 
         var lastTrain: [String: Float] = [:]
         var lastVal: [String: Float] = [:]
+        var valFrames: ValPreview.Frames?
         var ran = 0
         // `steps` is the run's total, so resume continues to the same end and the schedule where it was.
         let endStep = config.steps
@@ -272,13 +275,10 @@ enum TrainLoop {
             }
             if doVal {
                 lastVal = try validate(
-                    model: model, vae: vae, lossFn: lossFn, data: valData,
-                    count: config.valCount, batch: config.batch
+                    model: model, vae: vae, lossFn: lossFn, data: valData, frames: &valFrames,
+                    runName: config.name, step: step, count: config.valCount
                 )
                 try db.insertMetrics(runID: runID, step: step, split: "val", values: lastVal.mapValues { Double($0) })
-                try? ValPreview.write(
-                    runName: config.name, step: step, model: model, vae: vae, data: valData, lossFn: lossFn
-                )
                 fputs(
                     String(
                         format: "  val  loss %.4f  psnr %.2f  ssim %.4f\n",
@@ -290,12 +290,9 @@ enum TrainLoop {
             if doSave || TrainSignals.stopRequested || requested {
                 if !doVal && (doSave || TrainSignals.stopRequested) {
                     lastVal = (try? validate(
-                        model: model, vae: vae, lossFn: lossFn, data: valData,
-                        count: config.valCount, batch: config.batch
+                        model: model, vae: vae, lossFn: lossFn, data: valData, frames: &valFrames,
+                        runName: config.name, step: step, count: config.valCount
                     )) ?? lastVal
-                    try? ValPreview.write(
-                        runName: config.name, step: step, model: model, vae: vae, data: valData, lossFn: lossFn
-                    )
                 }
                 try saveCheckpoint(
                     db: db, runID: runID, step: step, model: model, optimizer: optimizer, disc: disc,
@@ -368,36 +365,13 @@ enum TrainLoop {
         return objective / Float(max(slot.accum, 1))
     }
 
+    /// The same `--val-count` whole frames every time: loss, PSNR, SSIM, and a picture of each.
     private static func validate(
         model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss, data: TrainDataset,
-        count: Int, batch: Int
+        frames: inout ValPreview.Frames?, runName: String, step: Int, count: Int
     ) throws -> [String: Float] {
-        // Fresh cursor from the dataset seed, so every validation measures the same samples.
-        let cursor = data.makeCursor()
-        var sums: [String: Float] = [:]
-        var seen = 0
-        var psnrSum: Float = 0
-        var ssimSum: Float = 0
-        while seen < count {
-            let need = min(batch, count - seen)
-            let batchData = try cursor.batch(need)
-            let (z, rgb) = model.forward(batchData.low, condition: batchData.condition, latent: true, pixels: true)
-            let predRGB = rgb!
-            let target = z.map { _ in vae.normalizedCode(batchData.high).asType(.float32) }
-            let (_, values) = lossFn.terms(
-                predZ: z, targetZ: target,
-                predRGB: predRGB, targetRGB: batchData.high, metrics: true
-            )
-            let scalars = lossFn.scalars(values)
-            for (name, value) in scalars { sums[name, default: 0] += value * Float(need) }
-            psnrSum += TrainLoss.psnr(predRGB, batchData.high) * Float(need)
-            if let ms = scalars["ms_ssim"] { ssimSum += (1 - ms) * Float(need) }
-            seen += need
-        }
-        var mean = Dictionary(uniqueKeysWithValues: sums.map { ($0.key, $0.value / Float(seen)) })
-        mean["psnr"] = psnrSum / Float(seen)
-        mean["ssim"] = ssimSum / Float(seen)
-        return mean
+        if frames == nil { frames = try ValPreview.frames(data: data, count: count) }
+        return try ValPreview.run(runName: runName, step: step, model: model, vae: vae, frames: frames!, lossFn: lossFn)
     }
 
     private static func saveCheckpoint(

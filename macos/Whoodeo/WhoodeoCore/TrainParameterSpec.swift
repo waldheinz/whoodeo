@@ -176,7 +176,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         int("val_every", "val-every", .data, .always, "Validierung alle",
             "Schritte zwischen Validierungen mit Vorschau, 0 = aus", \.valEvery, 0...1_000_000),
         int("val_count", "val-count", .data, .always, "Val-Beispiele",
-            "Beispiele pro Validierung, jedes Mal dieselben (aus dem Seed)", \.valCount, 1...1000),
+            "Volle Bilder ohne Crop pro Validierung, jedes Mal dieselben (aus dem Seed): Loss, PSNR, SSIM und ein Bild je Beispiel", \.valCount, 1...1000),
         int("save_every", "save-every", .data, .always, "Checkpoint alle",
             "Schritte zwischen Checkpoints, 0 = nur am Ende", \.saveEvery, 0...1_000_000),
         int("log_every", "log-every", .data, .always, "Log alle",

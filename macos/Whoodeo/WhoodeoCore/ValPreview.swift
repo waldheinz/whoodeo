@@ -4,11 +4,14 @@ import ImageIO
 import MLX
 import UniformTypeIdentifiers
 
-/// On-disk val triples (`low` / `pred` / `orig` PNGs plus `meta.json`) under
-/// `Models/<run>/val/step-XXXXXX/`. Written during validation and by `whoodeo-train val-preview`.
+/// On-disk val pictures under `Models/<run>/val/`, written during validation and by `whoodeo-train val-preview`.
+///
+/// Input and targets live once as `val/sample-NN-{low,orig}.png`; each step's predictions and `meta.json`
+/// go in `val/step-XXXXXX/`. The samples are the same at every step: `--val-count` whole frames, no crop.
+///
+/// With two outputs the second one is stored next to the first as `…-pred-b.png` / `…-orig-b.png` with its
+/// own target.
 enum ValPreview {
-    static let sampleCount = 4
-
     struct Meta: Codable, Equatable, Sendable {
         var step: Int
         var run: String
@@ -18,28 +21,38 @@ enum ValPreview {
     struct Sample: Codable, Equatable, Identifiable, Sendable {
         var index: Int
         var name: String
-        /// Master frame of `orig`.
+        /// Master frame of (the first) `orig`.
         var frame: Int
         /// Center low frame of `low`, when it differs from `frame` (frame ratio not 1/1).
         var lowFrame: Int?
         var rung: String
         var preset: String
+        /// Scores of the first output.
         var psnr: Double?
         var ssim: Double?
+        /// Number of separate outputs (2 for 50p), nil for one picture.
+        var outputs: Int?
+        var psnrB: Double?
+        var ssimB: Double?
 
         var id: Int { index }
+        var outputCount: Int { outputs ?? 1 }
 
-        var caption: String {
+        func psnr(output: Int) -> Double? { output == 0 ? psnr : psnrB }
+        func ssim(output: Int) -> Double? { output == 0 ? ssim : ssimB }
+
+        func caption(output: Int = 0) -> String {
             var parts = [name]
             if !preset.isEmpty { parts.append(preset) }
             if !rung.isEmpty { parts.append("rung \(rung)") }
+            let shown = frame + output
             if let lowFrame, lowFrame != frame {
-                parts.append("Bild \(frame + 1) (low \(lowFrame + 1))")
+                parts.append("Bild \(shown + 1) (low \(lowFrame + 1))")
             } else {
-                parts.append("Bild \(frame + 1)")
+                parts.append("Bild \(shown + 1)")
             }
-            if let psnr { parts.append(String(format: "PSNR %.2f", psnr)) }
-            if let ssim { parts.append(String(format: "SSIM %.3f", ssim)) }
+            if let psnr = psnr(output: output) { parts.append(String(format: "PSNR %.2f", psnr)) }
+            if let ssim = ssim(output: output) { parts.append(String(format: "SSIM %.3f", ssim)) }
             return parts.joined(separator: " · ")
         }
     }
@@ -48,8 +61,13 @@ enum ValPreview {
         var meta: Meta
         var folder: URL
 
-        func url(sample: Int, kind: Kind) -> URL {
-            folder.appendingPathComponent(String(format: "sample-%02d-%@.png", sample, kind.rawValue))
+        /// `output` 0 is A, 1 is B; the input is the same for both.
+        /// Predictions sit in the step folder; input and targets sit once next to it in `val/`.
+        func url(sample: Int, kind: Kind, output: Int = 0) -> URL {
+            var name = String(format: "sample-%02d-%@", sample, kind.rawValue)
+            if output > 0, kind != .low { name += "-b" }
+            let base = kind == .pred ? folder : folder.deletingLastPathComponent()
+            return base.appendingPathComponent(name + ".png")
         }
     }
 
@@ -65,22 +83,24 @@ enum ValPreview {
         }
     }
 
-    static func directory(runName: String, step: Int) -> URL {
+    static func root(runName: String) -> URL {
         WhoodeoPaths.modelsDirectory
             .appendingPathComponent(runName, isDirectory: true)
             .appendingPathComponent("val", isDirectory: true)
+    }
+
+    static func directory(runName: String, step: Int) -> URL {
+        root(runName: runName)
             .appendingPathComponent(String(format: "step-%06d", step), isDirectory: true)
     }
 
     static func steps(forRun name: String) -> [Int] {
-        let root = WhoodeoPaths.modelsDirectory
-            .appendingPathComponent(name, isDirectory: true)
-            .appendingPathComponent("val", isDirectory: true)
-        let items = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        let folder = root(runName: name)
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         var found: [Int] = []
         for item in items {
             guard item.hasPrefix("step-"), let step = Int(item.dropFirst(5)) else { continue }
-            let meta = root.appendingPathComponent(item, isDirectory: true).appendingPathComponent("meta.json")
+            let meta = folder.appendingPathComponent(item, isDirectory: true).appendingPathComponent("meta.json")
             if FileManager.default.fileExists(atPath: meta.path) {
                 found.append(step)
             }
@@ -97,84 +117,167 @@ enum ValPreview {
         return Page(meta: meta, folder: folder)
     }
 
-    /// Writes the first `sampleCount` deterministic val samples as PNG triples.
-    static func write(
-        runName: String, step: Int, model: UpscaleNet, vae: MLXVAEEncoder,
-        data: TrainDataset, lossFn: TrainLoss?
-    ) throws {
-        let samples = try data.previewSamples(Self.sampleCount)
-        let folder = directory(runName: runName, step: step)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var rows: [Sample] = []
-        for (index, sample) in samples.enumerated() {
-            let (pred, psnr, ssim) = try predict(sample, model: model, vae: vae, lossFn: lossFn)
-            let lowH = sample.low.dim(1), lowW = sample.low.dim(2)
-            let highH = sample.high.dim(1), highW = sample.high.dim(2)
-            // Several outputs (both fields) stand one below the other.
-            let pictures = sample.high.dim(0)
-            eval(sample.low, sample.high, pred)
-            let low = sample.low.asArray(Float.self)
-            let high = sample.high.asArray(Float.self)
-            let out = pred.asArray(Float.self)
-            guard let lowImage = upscaledInput(low, channels: sample.low.dim(3), width: lowW, height: lowH, targetWidth: highW, targetHeight: highH),
-                  let predImage = imageNHWC(out, width: highW, height: highH * pictures),
-                  let origImage = imageNHWC(high, width: highW, height: highH * pictures)
-            else {
-                throw CLIError("Val-Bild \(index) lässt sich nicht schreiben")
-            }
-            try PlaygroundImage.savePNG(lowImage, to: folder.appendingPathComponent(String(format: "sample-%02d-low.png", index)))
-            try PlaygroundImage.savePNG(predImage, to: folder.appendingPathComponent(String(format: "sample-%02d-pred.png", index)))
-            try PlaygroundImage.savePNG(origImage, to: folder.appendingPathComponent(String(format: "sample-%02d-orig.png", index)))
-            let info = sample.meta
-            rows.append(Sample(
-                index: index, name: info.name, frame: info.frame,
-                lowFrame: info.lowFrame == info.frame ? nil : info.lowFrame, rung: info.rung, preset: info.preset,
-                psnr: psnr, ssim: ssim
-            ))
-        }
-        let meta = Meta(step: step, run: runName, samples: rows)
-        let dataJSON = try JSONEncoder().encode(meta)
-        try dataJSON.write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
-        fputs("val-bilder \(runName)/val/step-\(String(format: "%06d", step))  \(rows.count) Samples\n", stderr)
+    /// Fixed whole frames, kept between validations as fp16.
+    final class Frames: @unchecked Sendable {
+        fileprivate let samples: [TrainSample]
+        fileprivate init(samples: [TrainSample]) { self.samples = samples }
+        var count: Int { samples.count }
     }
 
-    /// Removes `Models/<run>/val/step-XXXXXX` and a now-empty `val/` folder. Only under the models root.
+    static func frames(data: TrainDataset, count: Int) throws -> Frames {
+        Frames(samples: try data.previewSamples(count) { sample in
+            var small = sample
+            small.low = sample.low.asType(.float16)
+            small.high = sample.high.asType(.float16)
+            eval(small.low, small.high)
+            return small
+        })
+    }
+
+    /// Scores every val frame, writes all of their pictures, and returns the mean loss, PSNR and SSIM.
+    /// Input and targets are written once; predictions of this step go to the step folder. PNG encoding
+    /// runs in the background alongside the next forward, so it does not sit on the training step.
+    static func run(
+        runName: String, step: Int, model: UpscaleNet, vae: MLXVAEEncoder,
+        frames: Frames, lossFn: TrainLoss
+    ) throws -> [String: Float] {
+        let folder = directory(runName: runName, step: step)
+        let shared = folder.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let writer = PNGWriter()
+        var rows: [Sample] = []
+        var sums: [String: Float] = [:]
+        var psnrSum: Float = 0
+        var ssimSum: Float = 0
+        for (index, sample) in frames.samples.enumerated() {
+            let (row, scalars, psnr, ssim) = try evaluate(
+                sample, index: index, model: model, vae: vae, lossFn: lossFn,
+                folder: folder, shared: shared, writer: writer
+            )
+            rows.append(row)
+            for (name, value) in scalars { sums[name, default: 0] += value }
+            psnrSum += psnr
+            ssimSum += ssim
+            Memory.clearCache()
+        }
+        try writer.finish()
+        let seen = Float(max(rows.count, 1))
+        var mean = Dictionary(uniqueKeysWithValues: sums.map { ($0.key, $0.value / seen) })
+        mean["psnr"] = psnrSum / seen
+        mean["ssim"] = ssimSum / seen
+        try JSONEncoder().encode(Meta(step: step, run: runName, samples: rows))
+            .write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
+        fputs("val-bilder \(runName)/val/step-\(String(format: "%06d", step))  \(rows.count) Samples\n", stderr)
+        return mean
+    }
+
+    /// Removes `Models/<run>/val/step-XXXXXX` and a now-empty `val/` folder (including the shared pictures).
     static func remove(runName: String, step: Int) throws {
         try removeIfSafe(directory(runName: runName, step: step))
-        let valRoot = WhoodeoPaths.modelsDirectory
-            .appendingPathComponent(runName, isDirectory: true)
-            .appendingPathComponent("val", isDirectory: true)
+        let valRoot = root(runName: runName)
         let leftover = (try? FileManager.default.contentsOfDirectory(atPath: valRoot.path)) ?? ["."]
-        if leftover.filter({ !$0.hasPrefix(".") }).isEmpty {
+        if leftover.filter({ !$0.hasPrefix(".") && $0.hasPrefix("step-") }).isEmpty {
             try removeIfSafe(valRoot)
         }
     }
 
     static func removeAll(runName: String) throws {
-        let valRoot = WhoodeoPaths.modelsDirectory
-            .appendingPathComponent(runName, isDirectory: true)
-            .appendingPathComponent("val", isDirectory: true)
-        try removeIfSafe(valRoot)
+        try removeIfSafe(root(runName: runName))
     }
 
-    private static func predict(
-        _ sample: TrainSample, model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss?
-    ) throws -> (pred: MLXArray, psnr: Double?, ssim: Double?) {
-        let (z, rgb) = model.forward(sample.low, condition: sample.condition, latent: lossFn != nil, pixels: true)
-        let pred = clip(rgb!, min: Float(0), max: Float(1))
+    /// One sample: loss and scores, then queue the pictures for background PNG encoding.
+    private static func evaluate(
+        _ sample: TrainSample, index: Int, model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss,
+        folder: URL, shared: URL, writer: PNGWriter
+    ) throws -> (Sample, scalars: [String: Float], psnr: Float, ssim: Float) {
+        let lowIn = sample.low.asType(.float32)
+        let high = sample.high.asType(.float32)
+        let (z, rgb) = model.forward(lowIn, condition: sample.condition, latent: true, pixels: true)
+        guard let rgb else { throw CLIError("Val-Bild \(index): kein Ausgabebild") }
+        let pred = clip(rgb, min: Float(0), max: Float(1))
         eval(pred)
-        var psnr: Double? = Double(TrainLoss.psnr(pred, sample.high))
-        var ssim: Double?
-        if let lossFn {
-            let target = z.map { _ in vae.normalizedCode(sample.high).asType(.float32) }
-            let (_, values) = lossFn.terms(
-                predZ: z, targetZ: target,
-                predRGB: pred, targetRGB: sample.high, metrics: true
-            )
-            let scalars = lossFn.scalars(values)
-            if let ms = scalars["ms_ssim"] { ssim = Double(1 - ms) }
+        let targetZ = z.map { _ in vae.normalizedCode(high).asType(.float32) }
+        let (_, values) = lossFn.terms(
+            predZ: z, targetZ: targetZ, predRGB: pred, targetRGB: high, metrics: true
+        )
+        let scalars = lossFn.scalars(values)
+        let psnrAll = TrainLoss.psnr(pred, high)
+        let ssimAll = scalars["ms_ssim"].map { 1 - $0 } ?? 0
+
+        let lowH = lowIn.dim(1), lowW = lowIn.dim(2)
+        let highH = high.dim(1), highW = high.dim(2)
+        let outputs = high.dim(0)
+        let lowName = String(format: "sample-%02d-low.png", index)
+        if !FileManager.default.fileExists(atPath: shared.appendingPathComponent(lowName).path) {
+            eval(lowIn)
+            guard let image = upscaledInput(
+                lowIn.asArray(Float.self), channels: lowIn.dim(3), width: lowW, height: lowH,
+                targetWidth: highW, targetHeight: highH
+            ) else { throw CLIError("Val-Bild \(index) lässt sich nicht schreiben") }
+            writer.save(image, to: shared.appendingPathComponent(lowName))
         }
-        return (pred, psnr, ssim)
+        var psnr: [Double?] = [], ssim: [Double?] = []
+        for output in 0..<outputs {
+            let p = pred[output ..< output + 1, 0..., 0..., 0...]
+            let t = high[output ..< output + 1, 0..., 0..., 0...]
+            psnr.append(Double(TrainLoss.psnr(p, t)))
+            ssim.append(Double(1 - lossFn.msSSIMLoss(lossFn.oklabFull(p), lossFn.oklabFull(t)).item(Float.self)))
+            let tag = output == 0 ? "" : "-b"
+            guard let predImage = imageNHWC(p.asArray(Float.self), width: highW, height: highH) else {
+                throw CLIError("Val-Bild \(index) lässt sich nicht schreiben")
+            }
+            writer.save(predImage, to: folder.appendingPathComponent(String(format: "sample-%02d-pred%@.png", index, tag)))
+            let origURL = shared.appendingPathComponent(String(format: "sample-%02d-orig%@.png", index, tag))
+            if !FileManager.default.fileExists(atPath: origURL.path) {
+                guard let origImage = imageNHWC(t.asArray(Float.self), width: highW, height: highH) else {
+                    throw CLIError("Val-Bild \(index) lässt sich nicht schreiben")
+                }
+                writer.save(origImage, to: origURL)
+            }
+        }
+        let info = sample.meta
+        let row = Sample(
+            index: index, name: info.name, frame: info.frame,
+            lowFrame: info.lowFrame == info.frame ? nil : info.lowFrame, rung: info.rung, preset: info.preset,
+            psnr: psnr[0], ssim: ssim[0], outputs: outputs > 1 ? outputs : nil,
+            psnrB: outputs > 1 ? psnr[1] : nil, ssimB: outputs > 1 ? ssim[1] : nil
+        )
+        return (row, scalars, psnrAll, ssimAll)
+    }
+
+    /// Encodes PNGs on a short background pool so the next forward can start immediately.
+    private final class PNGWriter {
+        private let group = DispatchGroup()
+        private let queue = DispatchQueue(label: "whoodeo.val-png", qos: .utility, attributes: .concurrent)
+        private let tickets = DispatchSemaphore(value: 4)
+        private let lock = NSLock()
+        private var error: Error?
+
+        func save(_ image: CGImage, to url: URL) {
+            group.enter()
+            queue.async {
+                self.tickets.wait()
+                defer {
+                    self.tickets.signal()
+                    self.group.leave()
+                }
+                do {
+                    try PlaygroundImage.savePNG(image, to: url)
+                } catch {
+                    self.lock.lock()
+                    self.error = error
+                    self.lock.unlock()
+                }
+            }
+        }
+
+        func finish() throws {
+            group.wait()
+            lock.lock()
+            let error = self.error
+            lock.unlock()
+            if let error { throw error }
+        }
     }
 
     /// Middle low frame of the stack, drawn to the master size.

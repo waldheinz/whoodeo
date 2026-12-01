@@ -92,9 +92,9 @@ final class TrainDataset {
         return try syncCursor!.batch(size)
     }
 
-    /// First `count` val (or train) samples from a fresh cursor, so the set is deterministic.
-    func previewSamples(_ count: Int) throws -> [TrainSample] {
-        try makeCursor().previewSamples(count)
+    /// First `count` samples from a fresh cursor, so the set is deterministic. `compact` runs as each is read.
+    func previewSamples(_ count: Int, map: (TrainSample) -> TrainSample = { $0 }) throws -> [TrainSample] {
+        try makeCursor().previewSamples(count, map: map)
     }
 
     /// The queue holds two batches per worker, so a few slow reads from the share (a cold seek
@@ -174,17 +174,17 @@ final class TrainCursor {
         return (concatenated(lows, axis: 0), concatenated(highs, axis: 0), concatenated(conds, axis: 0))
     }
 
-    func previewSamples(_ count: Int) throws -> [TrainSample] {
+    func previewSamples(_ count: Int, map: (TrainSample) -> TrainSample = { $0 }) throws -> [TrainSample] {
         let want = max(count, 0)
         var out: [TrainSample] = []
         var attempts = 0
         while out.count < want {
             attempts += 1
             if attempts > max(want, 1) * 20 {
-                throw CLIError("keine gültigen \(split)-Crops für die Val-Vorschau")
+                throw CLIError("keine gültigen \(split)-Bilder für die Validierung")
             }
             guard let sample = try nextSample() else { continue }
-            out.append(sample)
+            out.append(map(sample))
         }
         return out
     }
