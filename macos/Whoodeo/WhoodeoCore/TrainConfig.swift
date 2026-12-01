@@ -28,7 +28,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var steps: Int = 1000
     var saveEvery: Int = 500
     var valEvery: Int = 500
-    var valCount: Int = 8
+    var valCount: Int = 64
     var logEvery: Int = 1
     var dtype: String = "fp32"
     var seed: UInt64 = 42

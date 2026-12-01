@@ -224,7 +224,7 @@ enum TrainLoop {
                 if !doVal && (doSave || TrainSignals.stopRequested) {
                     lastVal = (try? validate(
                         model: model, vae: vae, lossFn: lossFn, data: valData,
-                        count: min(config.valCount, 4), batch: config.batch
+                        count: config.valCount, batch: config.batch
                     )) ?? lastVal
                     try? ValPreview.write(
                         runName: config.name, step: step, model: model, vae: vae, data: valData, lossFn: lossFn
@@ -294,13 +294,15 @@ enum TrainLoop {
         model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss, data: TrainDataset,
         count: Int, batch: Int
     ) throws -> [String: Float] {
+        // Fresh cursor from the dataset seed, so every validation measures the same samples.
+        let cursor = data.makeCursor()
         var sums: [String: Float] = [:]
         var seen = 0
         var psnrSum: Float = 0
         var ssimSum: Float = 0
         while seen < count {
             let need = min(batch, count - seen)
-            let batchData = try data.batch(need)
+            let batchData = try cursor.batch(need)
             let (z, rgb) = model.forward(batchData.low, condition: batchData.condition, latent: true, pixels: true)
             let predRGB = rgb!
             let target = z.map { _ in vae.normalizedCode(batchData.high).asType(.float32) }
