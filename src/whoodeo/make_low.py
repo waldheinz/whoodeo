@@ -16,8 +16,10 @@ variant encodes its own copy of those frames.
 The plain command writes the missing variants of masters already in the
 database. With no filenames it also encodes any rung the stored origin
 file can still supply, and degrades that master before the next one.
-Variant directories live under the low root. `--dry-run` prints each encode
-or remux the command would start and writes nothing.
+Variant directories live under the low root. An existing low file is kept
+without probing. `--verify` checks the frame count and re-encodes a file
+that does not match the preset ratio. `--dry-run` prints each encode or
+remux the command would start and writes nothing.
 
 `whoodeo-make-low stats` prints one row per master size. A film is a master
 that already has a low file. Pairs count finished files from the enabled
@@ -516,13 +518,14 @@ def has_audio(path):
     return bool(text)
 
 
-def encode_variants(src, low_dir, jobs, scale, scale_flags, pix_fmt, force, strict, verbose=True):
+def encode_variants(src, low_dir, jobs, scale, scale_flags, pix_fmt, force, strict, verbose=True, verify=False):
     """Write several low variants of one master from a single decode.
 
     jobs is a list of (variant, ffmpeg_args). The master is decoded and scaled
     once, split, and each copy is encoded to its own file. A variant may
     include -vf, which runs after the shared scale. Return a dict from
-    variant to its frame count, -1 when ignored, None on failure.
+    variant to its frame count, -1 when ignored or kept without probing,
+    None on failure.
     """
     name = src.name
     results = {}
@@ -546,6 +549,10 @@ def encode_variants(src, low_dir, jobs, scale, scale_flags, pix_fmt, force, stri
             continue
         out = low_dir / variant / name
         if out.exists() and not force:
+            if not verify:
+                say(f"keep {label}", verbose)
+                results[variant] = -1
+                continue
             try:
                 kept = header_frame_count(out)
                 if kept is None:
@@ -1389,7 +1396,7 @@ def planned_geometry(item, probed):
     )
 
 
-def list_low_encodes(src, low_dir, selected, scale, force, strict, geometry, master_frames=None):
+def list_low_encodes(src, low_dir, selected, scale, force, strict, geometry, master_frames=None, verify=False):
     """Print each low encode that would be started. Write nothing.
 
     `geometry` is None to measure an existing master, or the size a missing
@@ -1415,7 +1422,7 @@ def list_low_encodes(src, low_dir, selected, scale, force, strict, geometry, mas
                 failed = True
             continue
         low_path = low_dir / variant / name
-        if low_path.is_file() and not force and not low_is_stale(low_path, src, variant, master_frames=master_frames):
+        if low_path.is_file() and not force and not low_is_stale(low_path, src, variant, master_frames=master_frames, verify=verify):
             continue
         if measured is None:
             if geometry is None:
@@ -1450,13 +1457,14 @@ def list_low_encodes(src, low_dir, selected, scale, force, strict, geometry, mas
     return not failed
 
 
-def low_is_stale(low_path, master_path, variant, master_frames=None):
+def low_is_stale(low_path, master_path, variant, master_frames=None, verify=False):
     """True when an existing low file does not match the preset frame ratio.
 
-    Uses the container header (and optional known master frame count) so a
+    Without verify, an existing file is trusted and not probed. With verify,
+    uses the container header (and optional known master frame count) so a
     plan or dry-run does not have to read every packet on a network disk.
     """
-    if frame_ratio(variant) == (1, 1):
+    if not verify or frame_ratio(variant) == (1, 1):
         return False
     if not low_path.is_file():
         return True
@@ -1470,19 +1478,19 @@ def low_is_stale(low_path, master_path, variant, master_frames=None):
     return kept != expected_low_frames(variant, master_frames)
 
 
-def pending_jobs(src, low_dir, selected, force, master_frames=None):
+def pending_jobs(src, low_dir, selected, force, master_frames=None, verify=False):
     """Variant encodes still needed for this master."""
     jobs = []
     for variant, ffmpeg_args in selected:
         out = low_dir / variant / src.name
-        if force or not out.is_file() or low_is_stale(out, src, variant, master_frames=master_frames):
+        if force or not out.is_file() or low_is_stale(out, src, variant, master_frames=master_frames, verify=verify):
             jobs.append((variant, ffmpeg_args))
     return jobs
 
 
 def degrade_master(
     src, low_dir, selected, scale, flags, pix_fmt, force, strict, conn,
-    dry_run=False, geometry=None, unlisted=False, verbose=True,
+    dry_run=False, geometry=None, unlisted=False, verbose=True, verify=False,
 ):
     """Write the selected lows of one master and record them. Return False on failure.
 
@@ -1511,14 +1519,14 @@ def degrade_master(
         master_frames = source["frames"] if source is not None else None
         return list_low_encodes(
             src, low_dir, selected, scale, force, strict, geometry,
-            master_frames=master_frames,
+            master_frames=master_frames, verify=verify,
         )
     failed = False
     jobs = []
     for variant, ffmpeg_args in selected:
         low_path = low_dir / variant / src.name
         master_frames = source["frames"] if source is not None else None
-        if low_path.is_file() and not force and not low_is_stale(low_path, src, variant, master_frames=master_frames):
+        if low_path.is_file() and not force and not low_is_stale(low_path, src, variant, master_frames=master_frames, verify=verify):
             say(f"keep {variant}/{src.name}", verbose)
             try:
                 db_remember_variant(conn, title, rung, variant, src.name)
@@ -1528,6 +1536,7 @@ def degrade_master(
         jobs.append((variant, ffmpeg_args))
     encoded = encode_variants(
         src, low_dir, jobs, scale, flags, pix_fmt, force, strict, verbose=verbose,
+        verify=verify,
     ) if jobs else {}
     source = source_record(conn, title)
     if master is None and source is not None:
@@ -1582,7 +1591,7 @@ def degrade_master(
     return not failed
 
 
-def plan_title(conn, title, orig_dir, rungs, low_dir, selected, force):
+def plan_title(conn, title, orig_dir, rungs, low_dir, selected, force, verify=False):
     """Work still needed for one title.
 
     Returns (steps, skipped, warnings, failed, record). `steps` need encoding
@@ -1618,7 +1627,7 @@ def plan_title(conn, title, orig_dir, rungs, low_dir, selected, force):
     def job_count(path, assume_all=False):
         if assume_all or not path.is_file():
             return len(selected)
-        return len(pending_jobs(path, low_dir, selected, force, master_frames=source["frames"]))
+        return len(pending_jobs(path, low_dir, selected, force, master_frames=source["frames"], verify=verify))
 
     for item in planned:
         rung = item[0]
@@ -1691,6 +1700,7 @@ def plan_title(conn, title, orig_dir, rungs, low_dir, selected, force):
 def execute_title(
     conn, title, plan, orig_dir, low_dir, selected,
     scale, flags, pix_fmt, force, strict, dry_run=False, verbose=True, progress=None,
+    verify=False,
 ):
     """Run a plan from plan_title. Return False when a step fails."""
     steps, _skipped, warnings, failed, record = plan
@@ -1729,7 +1739,7 @@ def execute_title(
             path, low_dir, selected, scale, flags, pix_fmt,
             force, strict, conn,
             dry_run=dry_run, geometry=geometry, unlisted=step["unlisted"],
-            verbose=verbose,
+            verbose=verbose, verify=verify,
         )
         failed = failed or not ok
         if progress is not None:
@@ -1885,6 +1895,10 @@ def parse_args(argv):
         help="list each encode or remux that would be written, and write nothing",
     )
     parser.add_argument(
+        "--verify", action="store_true",
+        help="probe existing low files and re-encode those whose frame count does not match the preset ratio",
+    )
+    parser.add_argument(
         "videos", nargs="*",
         help="filenames in orig; default also encodes each missing rung from origin and degrades that master before the next",
     )
@@ -1935,11 +1949,15 @@ def parse_import_args(argv):
         "-n", "--dry-run", action="store_true",
         help="list each encode or remux that would be written, and write nothing",
     )
+    parser.add_argument(
+        "--verify", action="store_true",
+        help="probe existing low files and re-encode those whose frame count does not match the preset ratio",
+    )
     parser.add_argument("videos", nargs="+", help="source videos to write into orig")
     return parser.parse_args(argv)
 
 
-def _import_work_items(orig_dir, low_dir, selected, prepared_list, force, no_degrade):
+def _import_work_items(orig_dir, low_dir, selected, prepared_list, force, no_degrade, verify=False):
     """Masters that still need a write or low variants. Also a skip count."""
     items = []
     skipped = 0
@@ -1950,7 +1968,7 @@ def _import_work_items(orig_dir, low_dir, selected, prepared_list, force, no_deg
             jobs = 0
             if not no_degrade and selected is not None:
                 if path.is_file() and not force:
-                    jobs = len(pending_jobs(path, low_dir, selected, force))
+                    jobs = len(pending_jobs(path, low_dir, selected, force, verify=verify))
                 else:
                     jobs = len(selected)
             if needs_write or jobs:
@@ -1993,6 +2011,7 @@ def import_main(argv):
         if not args.dry_run:
             work, skipped = _import_work_items(
                 orig_dir, low_dir, selected, prepared_list, args.force, args.no_degrade,
+                verify=args.verify,
             )
             begin_progress(len(work), skipped)
         try:
@@ -2002,7 +2021,7 @@ def import_main(argv):
                     jobs = 0
                     if not args.no_degrade and selected is not None:
                         if path.is_file() and not args.force:
-                            jobs = len(pending_jobs(path, low_dir, selected, args.force))
+                            jobs = len(pending_jobs(path, low_dir, selected, args.force, verify=args.verify))
                         else:
                             jobs = len(selected)
                     needs = args.force or not path.is_file() or jobs
@@ -2026,6 +2045,7 @@ def import_main(argv):
                             master_path, low_dir, selected,
                             scale, flags, pix_fmt, args.force, True, conn,
                             dry_run=args.dry_run, geometry=geometry, verbose=verbose,
+                            verify=args.verify,
                         )
                         failed = failed or not ok
                     if not args.dry_run and needs and _ACTIVE_PROGRESS is not None:
@@ -2083,6 +2103,7 @@ def main(argv=None):
                 for title in titles:
                     plan = plan_title(
                         conn, title, orig_dir, rungs, low_dir, selected, args.force,
+                        verify=args.verify,
                     )
                     plans.append((title, plan))
                     total += len(plan[0])
@@ -2094,7 +2115,7 @@ def main(argv=None):
                         conn, title, plan, orig_dir, low_dir, selected,
                         scale, scale_flags, pix_fmt, args.force, False,
                         dry_run=args.dry_run, verbose=verbose,
-                        progress=_ACTIVE_PROGRESS,
+                        progress=_ACTIVE_PROGRESS, verify=args.verify,
                     )
                     failed = failed or not ok
             else:
@@ -2104,13 +2125,14 @@ def main(argv=None):
                         ok = degrade_master(
                             src, low_dir, selected, scale, scale_flags, pix_fmt,
                             args.force, strict, conn, dry_run=True, verbose=True,
+                            verify=args.verify,
                         )
                         failed = failed or not ok
                 else:
                     pending = []
                     skipped = 0
                     for src in sources:
-                        jobs = pending_jobs(src, low_dir, selected, args.force)
+                        jobs = pending_jobs(src, low_dir, selected, args.force, verify=args.verify)
                         if jobs:
                             pending.append((src, jobs))
                         else:
@@ -2118,6 +2140,7 @@ def main(argv=None):
                             ok = degrade_master(
                                 src, low_dir, selected, scale, scale_flags, pix_fmt,
                                 args.force, strict, conn, verbose=False,
+                                verify=args.verify,
                             )
                             failed = failed or not ok
                     begin_progress(len(pending), skipped)
@@ -2126,6 +2149,7 @@ def main(argv=None):
                         ok = degrade_master(
                             src, low_dir, selected, scale, scale_flags, pix_fmt,
                             args.force, strict, conn, verbose=False,
+                            verify=args.verify,
                         )
                         failed = failed or not ok
                         _ACTIVE_PROGRESS.advance()
