@@ -126,6 +126,11 @@ nonisolated final class FrameStore: @unchecked Sendable {
     private var metaDirty = false
     private var extensionsDirty = false
     private let publishLock = NSLock()
+    /// No more pictures are taken. Under `lock`.
+    private var closed = false
+    /// The files are closed and the index is final. Under `publishLock`, and `readLock` for the read handle.
+    private var released = false
+    private var readReleased = false
     private let readLock = NSLock()
     private let decodeLock = NSLock()
     private var slots: [Slot]
@@ -150,8 +155,10 @@ nonisolated final class FrameStore: @unchecked Sendable {
 
     /// Cache gate, taken after the film-list lock. Held only around directory claims, not while a large folder is deleted.
     private static let gate = NSLock()
-    /// Archives that are open. Deleting a folder first lets their writers finish. Under `gate`.
+    /// Archives that are open. Deleting a folder closes them first. Under `gate`.
     private static let live = NSHashTable<FrameStore>.weakObjects()
+    /// Folders currently being deleted (standardized paths). `open` refuses archives under these. Under `gate`.
+    private static var removing: Set<String> = []
 
     /// The configured cache folder (Einstellungen), the default under Application Support otherwise.
     static var cacheRoot: URL { CacheSettings.root }
@@ -187,6 +194,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
             .appendingPathComponent(folderName(model: model, condition: condition), isDirectory: true)
         gate.lock()
         defer { gate.unlock() }
+        guard !isBlocked(root) else { throw CLIError("Dieser Cache wird gerade gelöscht") }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = try FrameStore(directory: root, count: count)
         live.add(store)
@@ -197,28 +205,57 @@ nonisolated final class FrameStore: @unchecked Sendable {
     }
 
     /// Deletes one film directory and every model archive in it.
+    /// The folder is marked first, so no archive under it can be opened meanwhile. Every open archive below it is
+    /// closed: its queue is written, its index published, its files released. Only then the folder goes.
     static func removeCache(id: String) throws {
         guard CacheSettings.isAvailable else { return }
         let directory = cacheRoot.appendingPathComponent(id, isDirectory: true)
-        drainWriters(under: directory)
-        gate.lock()
-        defer { gate.unlock() }
-        var directoryFlag: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &directoryFlag),
-              directoryFlag.boolValue else { return }
-        try FileManager.default.removeItem(at: directory)
+        try evict(directory) {
+            var directoryFlag: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &directoryFlag),
+                  directoryFlag.boolValue else { return }
+            try FileManager.default.removeItem(at: directory)
+        }
     }
 
-    /// Wait until every open archive below `folder` has written what it holds, before the folder is moved or deleted.
-    /// Call this without `gate`.
-    private static func drainWriters(under folder: URL) {
+    /// Whether `url` is inside a folder being deleted. Call this under `gate`.
+    private static func isBlocked(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        return removing.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
+
+    /// Mark `folder` so `open` cannot create an archive under it, close every live archive below it, then run `body`.
+    /// The mark is cleared afterwards. Call this without `gate`.
+    private static func evict(_ folder: URL, then body: () throws -> Void) rethrows {
+        let path = folder.standardizedFileURL.path
+        let prefix = path + "/"
         gate.lock()
-        let stores = live.allObjects
-        gate.unlock()
-        let prefix = folder.standardizedFileURL.path + "/"
-        for store in stores where (store.directory.standardizedFileURL.path + "/").hasPrefix(prefix) {
-            store.drain()
+        removing.insert(path)
+        let stores = live.allObjects.filter { store in
+            let dir = store.directory.standardizedFileURL.path
+            return dir == path || (dir + "/").hasPrefix(prefix)
         }
+        gate.unlock()
+        defer {
+            gate.lock()
+            removing.remove(path)
+            gate.unlock()
+        }
+        for store in stores { store.close() }
+        try body()
+    }
+
+    /// Close archives under `folder`, rename it aside under the gate, then delete the renamed folder.
+    private static func evictAndMoveAway(_ folder: URL, to dest: URL) -> Bool {
+        var claimed = false
+        evict(folder) {
+            gate.lock()
+            try? FileManager.default.removeItem(at: dest)
+            claimed = (try? FileManager.default.moveItem(at: folder, to: dest)) != nil
+            gate.unlock()
+        }
+        if claimed { try? FileManager.default.removeItem(at: dest) }
+        return claimed
     }
 
     /// Folders whose name is not a film id are renamed aside and then deleted.
@@ -241,20 +278,10 @@ nonisolated final class FrameStore: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: url)
                 continue
             }
-            if !isKept(name) { drainWriters(under: url) }
-            gate.lock()
-            var doomed: URL?
-            if !isKept(name) {
-                let dest = root.appendingPathComponent(name + ".deleting")
-                try? FileManager.default.removeItem(at: dest)
-                if (try? FileManager.default.moveItem(at: url, to: dest)) != nil {
-                    doomed = dest
-                }
+            if isKept(name) { continue }
+            if evictAndMoveAway(url, to: root.appendingPathComponent(name + ".deleting")) {
+                Log.fill.info("Cache ohne Film entfernt")
             }
-            gate.unlock()
-            guard let doomed else { continue }
-            try? FileManager.default.removeItem(at: doomed)
-            Log.fill.info("Cache ohne Film entfernt")
         }
     }
 
@@ -290,15 +317,9 @@ nonisolated final class FrameStore: @unchecked Sendable {
                 guard (try? archive.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
                 // `{digest}-gpu` or `{digest}-gpu-{codec}`: keep every archive of a library package.
                 if keep.contains(where: { name.hasPrefix($0 + "-") }) { continue }
-                drainWriters(under: archive)
-                gate.lock()
-                let dest = film.appendingPathComponent(name + ".deleting")
-                try? FileManager.default.removeItem(at: dest)
-                let claimed = (try? FileManager.default.moveItem(at: archive, to: dest)) != nil
-                gate.unlock()
-                guard claimed else { continue }
-                try? FileManager.default.removeItem(at: dest)
-                removed += 1
+                if evictAndMoveAway(archive, to: film.appendingPathComponent(name + ".deleting")) {
+                    removed += 1
+                }
             }
         }
         if removed > 0 { Log.fill.info("Cache ohne Modell entfernt: \(removed)") }
@@ -345,6 +366,28 @@ nonisolated final class FrameStore: @unchecked Sendable {
     func flush() {
         drain()
         publish(force: true)
+    }
+
+    /// The end of this archive: the queue is written, the index published, the files closed.
+    /// A later `put` throws, and nothing of this archive touches the folder again.
+    func close() {
+        lock.lock()
+        closed = true
+        lock.broadcast()
+        lock.unlock()
+        drain()
+        publish(force: true)
+        publishLock.lock()
+        defer { publishLock.unlock() }
+        guard !released else { return }
+        released = true
+        try? syncHandle.close()
+        try? dataHandle.close()
+        try? slotHandle.close()
+        readLock.lock()
+        readReleased = true
+        try? readHandle.close()
+        readLock.unlock()
     }
 
     /// Returns when every picture put so far has been appended to `frames`.
@@ -500,10 +543,12 @@ nonisolated final class FrameStore: @unchecked Sendable {
         if let decoder { VTDecompressionSessionInvalidate(decoder) }
         decoder = nil
         decodeLock.unlock()
-        try? syncHandle.close()
-        try? dataHandle.close()
-        try? readHandle.close()
-        try? slotHandle.close()
+        if !released {
+            try? syncHandle.close()
+            try? dataHandle.close()
+            try? readHandle.close()
+            try? slotHandle.close()
+        }
     }
 
     /// Playback and export. Frames are append-only, so the bytes at `slot.offset` stay put.
@@ -511,6 +556,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
     private func read(_ slot: Slot) throws -> Data {
         readLock.lock()
         defer { readLock.unlock() }
+        guard !readReleased else { throw CLIError("Der Cache ist geschlossen") }
         let data = try autoreleasepool {
             try readHandle.seek(toOffset: slot.offset)
             return try readHandle.read(upToCount: Int(slot.length))
@@ -550,6 +596,10 @@ nonisolated final class FrameStore: @unchecked Sendable {
         let waitStarted = ProcessInfo.processInfo.systemUptime
         lock.lock()
         while true {
+            if closed {
+                lock.unlock()
+                throw CLIError("Der Cache ist geschlossen")
+            }
             if let waiting = pending[index] {
                 lock.unlock()
                 return waiting
@@ -650,6 +700,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
     private func publish(force: Bool) {
         publishLock.lock()
         defer { publishLock.unlock() }
+        guard !released else { return }
         do {
             try foldOrDiscard()
             let runs = copySnapshot(force: force)

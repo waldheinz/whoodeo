@@ -470,6 +470,16 @@ final class Session: ObservableObject {
         return nil
     }
 
+    /// Forget the archives in these engines and return once each has finished the work that held one.
+    /// The comparison engine counts too: its archive is flushed on its own queue after the film is dropped.
+    private func settle(_ engines: [Engine]) {
+        for engine in engines {
+            let gate = DispatchSemaphore(value: 0)
+            engine.settle { gate.signal() }
+            gate.wait()
+        }
+    }
+
     /// Drop one film and delete its cache. The movie file stays. A message means it is still in the list.
     func removeFilm(id: String) -> String? {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -478,10 +488,9 @@ final class Session: ObservableObject {
         }
         if exporting && shownFilmID == trimmed { return "Ein Export läuft schon." }
         if shownFilmID == trimmed {
+            let engines = [engine] + (comparisonEngine.map { [$0] } ?? [])
             closeShownFilm()
-            let gate = DispatchSemaphore(value: 0)
-            engine.settle { gate.signal() }
-            gate.wait()
+            settle(engines)
         }
         do {
             try FrameStore.removeCache(id: trimmed)
@@ -1961,15 +1970,10 @@ final class Session: ObservableObject {
         let shown = shownFilmID == filmID
         if shown, exporting { return "Ein Export läuft gerade." }
         if shown {
-            store?.flush()
             let engines = [engine] + (comparisonEngine.map { [$0] } ?? [])
             cancelTimeScan()
             releaseArchive()
-            for engine in engines {
-                let gate = DispatchSemaphore(value: 0)
-                engine.settle { gate.signal() }
-                gate.wait()
-            }
+            settle(engines)
         }
         defer { if shown { showCurrent() } }
         do {
