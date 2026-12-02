@@ -15,7 +15,10 @@ nonisolated struct Reel: Sendable {
     let originals: Originals?
     /// The archive of the comparison model. The session computes a missing frame into it before showing it.
     let comparison: FrameStore?
+    /// Mean rate; only sizes the clock's observer period. Frame times are `starts`.
     let fps: Double
+    /// Start of every frame on the film clock, from zero, and the end of the last: `count + 1` entries.
+    let starts: [CMTime]
     let count: Int
 
     func has(_ frame: Int, source: ScreenSource) -> Bool {
@@ -28,8 +31,8 @@ nonisolated struct Reel: Sendable {
     }
 
     func sample(_ frame: Int, source: ScreenSource) throws -> CMSampleBuffer {
-        let time = Self.time(frame, fps: fps)
-        let duration = Self.time(1, fps: fps)
+        let time = Self.time(frame, starts: starts)
+        let duration = CMTimeSubtract(Self.time(frame + 1, starts: starts), time)
         switch source {
         case .original:
             guard let originals else { throw CLIError("Original fehlt") }
@@ -43,9 +46,22 @@ nonisolated struct Reel: Sendable {
         }
     }
 
-    static func time(_ frame: Int, fps: Double) -> CMTime {
-        let ticks = (Double(frame) * 600 / max(fps, 1)).rounded()
-        return CMTime(value: CMTimeValue(ticks), timescale: 600)
+    /// Where a frame starts. A frame past the end starts at the end.
+    static func time(_ frame: Int, starts: [CMTime]) -> CMTime {
+        guard !starts.isEmpty else { return .zero }
+        return starts[min(max(frame, 0), starts.count - 1)]
+    }
+
+    /// The frame on screen at `time`: the last one that has started. Within `count`.
+    static func frame(at time: CMTime, starts: [CMTime], count: Int, tolerance: Double) -> Int {
+        let seconds = time.seconds + tolerance
+        var low = 0
+        var high = min(count, starts.count)
+        while low < high {
+            let middle = (low + high) / 2
+            if starts[middle].seconds <= seconds { low = middle + 1 } else { high = middle }
+        }
+        return min(max(low - 1, 0), max(count - 1, 0))
     }
 }
 
@@ -140,6 +156,7 @@ final class FrameScreen {
     private var awaitingAnchor = false
     private var holding = false
     private var fps = 25.0
+    private var starts: [CMTime] = []
     private var count = 0
     private var startIndex = 0
     private var enqueued = 0
@@ -262,12 +279,13 @@ final class FrameScreen {
         shutdownFeed()
         self.reel = reel
         fps = max(reel.fps, 1)
+        starts = reel.starts
         count = reel.count
         frame = index
         guard reel.has(index, source: source), let receiver else { return }
         let token = invalidate()
         let source = source
-        synchronizer.setRate(0, time: Reel.time(index, fps: fps))
+        synchronizer.setRate(0, time: mediaTime(index))
         let previous = feed
         feed = Task.detached {
             await previous?.value
@@ -328,6 +346,7 @@ final class FrameScreen {
             return
         }
         fps = max(reel.fps, 1)
+        starts = reel.starts
         count = reel.count
         frame = index
         startIndex = index
@@ -476,13 +495,12 @@ final class FrameScreen {
     }
 
     private func mediaTime(_ frame: Int) -> CMTime {
-        Reel.time(frame, fps: fps)
+        Reel.time(frame, starts: starts)
     }
 
     private func frameIndex(_ time: CMTime) -> Int {
-        guard time.isValid, fps > 0 else { return startIndex }
-        let frame = Int((time.seconds * fps + 0.001).rounded(.down))
-        return min(max(frame, 0), max(count - 1, 0))
+        guard time.isValid, !starts.isEmpty else { return startIndex }
+        return Reel.frame(at: time, starts: starts, count: count, tolerance: 0.001 / fps)
     }
 
     private func fail(_ message: String, token: Int) {

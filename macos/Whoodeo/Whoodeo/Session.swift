@@ -1802,7 +1802,7 @@ final class Session: ObservableObject {
             guard originals != nil else { return nil }
         }
         adoptComparison()
-        return Reel(store: store, originals: originals, comparison: comparisonStore, fps: max(facts.fps, 1), count: frameCount)
+        return Reel(store: store, originals: originals, comparison: comparisonStore, fps: max(facts.fps, 1), starts: facts.starts, count: frameCount)
     }
 
     private func resetFillHolds() {

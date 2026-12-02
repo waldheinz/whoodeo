@@ -373,9 +373,11 @@ SourceFile *source_open(const char *path, char *error, int errorLength) {
         source_close(file);
         return NULL;
     }
-    if (file->count >= 2 && file->pts[1] > file->pts[0]) {
-        double seconds = (double)(file->pts[1] - file->pts[0]) * av_q2d(file->timeBase);
-        file->fps = seconds > 0 ? 1.0 / seconds : 25;
+    // The rate is a summary for display. Frame times are the stamps in `pts`, so a gap or a
+    // variable rate never bends them: mean rate = intervals / time from first to last picture.
+    int64_t span = file->count >= 2 ? file->pts[file->count - 1] - file->pts[0] : 0;
+    if (span > 0) {
+        file->fps = (double)(file->count - 1) / ((double)span * av_q2d(file->timeBase));
     } else {
         AVRational rate = av_guess_frame_rate(file->fmt, stream, NULL);
         file->fps = av_q2d(rate);

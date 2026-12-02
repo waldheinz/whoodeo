@@ -6,6 +6,7 @@ nonisolated struct FilmFacts: Sendable {
     var width: Int
     var height: Int
     var count: Int
+    /// Mean rate, for display. Playback and export follow `starts`, not this number.
     var fps: Double
     var bits: Int
     /// FFmpeg's name of the picture codec, empty when unknown.
@@ -20,6 +21,9 @@ nonisolated struct FilmFacts: Sendable {
     /// Pictures the file header claims and whether the file ends before them.
     var declaredCount: Int = 0
     var clipped: Bool = false
+    /// Start time of every picture the app sees, from zero, plus the end of the last one.
+    /// So `count + 1` entries; a gap or a varying rate in the file shows up here as it is.
+    var starts: [CMTime] = []
 
     /// What the codec condition of a latent_up with FiLM calls this film.
     var codec: SourceCodec { SourceCodec.detect(ffmpegName: codecName) }
@@ -49,19 +53,23 @@ nonisolated final class Film {
     private var plain: FilmFacts
     /// Output pictures per source frame: 2 when the model splits a blend into both fields.
     /// Then index `i` is picture `i % fields` of frame `i / fields`, at twice the rate.
-    private(set) var fields = 1
+    private(set) var fields = 1 { didSet { clockCache = nil } }
+    private var clockCache: [CMTime]?
     /// What the app sees: `plain` with `fields` pictures per frame.
     var facts: FilmFacts {
-        guard fields > 1 else { return plain }
-        var doubled = plain
-        doubled.count *= fields
-        doubled.fps *= Double(fields)
-        return doubled
+        var shown = plain
+        if fields > 1 {
+            shown.count *= fields
+            shown.fps *= Double(fields)
+        }
+        shown.starts = clock()
+        return shown
     }
     /// The file as it is.
     let source: FilmFacts
     let audio: [AudioFacts]
-    /// Length of one source frame.
+    /// Mean length of one source frame: first to last stamp over the intervals. It stands in only
+    /// where a frame has no stamp of its own, after the last one and between the even steps of a time map.
     let sourceDuration: CMTime
     private(set) var map: FrameMap?
     private let reader: OpaquePointer
@@ -136,11 +144,15 @@ nonisolated final class Film {
 
     private static func interval(_ file: OpaquePointer, count: Int, fps: Double) -> CMTime {
         if count >= 2 {
-            let delta = CMTimeSubtract(stamp(1, file), stamp(0, file))
-            if delta.seconds > 0 { return delta }
+            let span = CMTimeSubtract(stamp(count - 1, file), stamp(0, file))
+            let steps = Int64(count - 1)
+            let scale = Int64(span.timescale) * steps
+            if span.seconds > 0, scale <= Int64(Int32.max) {
+                return CMTime(value: span.value, timescale: Int32(scale))
+            }
+            if span.seconds > 0 { return CMTime(seconds: span.seconds / Double(steps), preferredTimescale: 600_000) }
         }
-        let scale = Int32(max(1, (fps > 0 ? fps : 25).rounded()))
-        return CMTime(value: 1, timescale: scale)
+        return CMTime(seconds: 1 / (fps > 0 ? fps : 25), preferredTimescale: 600_000)
     }
 
     private static func stamp(_ index: Int, _ file: OpaquePointer) -> CMTime {
@@ -194,6 +206,19 @@ nonisolated final class Film {
         return CMTimeAdd(start, Film.scaled(plainDuration(at: frame), by: Int64(part), over: Int64(fields)))
     }
 
+    /// Start of every picture from zero, and the end of the last: the film clock of the screen.
+    /// Built from the stamps once per map and field setting.
+    private func clock() -> [CMTime] {
+        if let clockCache { return clockCache }
+        let total = max(plain.count * fields, 0)
+        let origin = time(for: 0)
+        var starts: [CMTime] = []
+        starts.reserveCapacity(total + 1)
+        for index in 0...total { starts.append(CMTimeSubtract(time(for: index), origin)) }
+        clockCache = starts
+        return starts
+    }
+
     func duration(at index: Int) -> CMTime {
         guard fields > 1 else { return plainDuration(at: index) }
         return Film.scaled(plainDuration(at: frameIndex(index)), by: 1, over: Int64(fields))
@@ -227,6 +252,7 @@ nonisolated final class Film {
 
     /// Switch the preprocessing. Nil shows every source frame again.
     func apply(_ next: FrameMap?) {
+        clockCache = nil
         virtualHeld = [:]
         virtualOrder = []
         pairHeld = [:]
