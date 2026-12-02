@@ -120,6 +120,7 @@ nonisolated final class WhoodeoDB: Sendable {
 
     static func checkpointRequestKey(_ runID: Int) -> String { "checkpoint_request.\(runID)" }
     static func stopRequestKey(_ runID: Int) -> String { "stop_request.\(runID)" }
+    static func decayRequestKey(_ runID: Int) -> String { "decay_request.\(runID)" }
 
     func requestCheckpoint(runID: Int) throws {
         try setSetting("1", forKey: Self.checkpointRequestKey(runID))
@@ -143,6 +144,23 @@ nonisolated final class WhoodeoDB: Sendable {
 
     func clearStopRequest(runID: Int) throws {
         try deleteSetting(Self.stopRequestKey(runID))
+    }
+
+    /// `steps` 0 means the trainer should use its default (15 % or `--decay-steps` already in the config).
+    func requestDecay(runID: Int, steps: Int = 0) throws {
+        try setSetting(String(steps), forKey: Self.decayRequestKey(runID))
+    }
+
+    func hasDecayRequest(runID: Int) throws -> Bool {
+        try setting(Self.decayRequestKey(runID)) != nil
+    }
+
+    /// Pending request, if any: the `--decay-steps` override, or 0 for the automatic length.
+    func consumeDecayRequest(runID: Int) throws -> Int? {
+        let key = Self.decayRequestKey(runID)
+        guard let value = try setting(key) else { return nil }
+        try deleteSetting(key)
+        return Int(value)
     }
 
     private func flag(_ key: String) throws -> Bool {
@@ -528,6 +546,13 @@ nonisolated final class WhoodeoDB: Sendable {
             arguments += StatementArguments(presets)
         }
         try db.execute(sql: sql, arguments: arguments)
+    }
+
+    /// Grows `run_sources` with sources that now match the run's filters (`INSERT OR IGNORE`).
+    func attachRunSources(runID: Int, configJSON: String) throws {
+        try pool.write { db in
+            try Self.attachRunSources(db, runID: runID, configJSON: configJSON)
+        }
     }
 
     /// `rungs` and `presets` from `runs.config_json`. Empty means every rung or preset.

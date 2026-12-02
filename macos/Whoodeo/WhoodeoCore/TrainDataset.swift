@@ -35,7 +35,7 @@ final class TrainDataset {
 
     var count: Int { groups.reduce(0) { $0 + $1.pairs.count } }
 
-    init(db: WhoodeoDB, split: String, config: TrainConfig, seed: UInt64) throws {
+    init(db: WhoodeoDB, split: String, config: TrainConfig, seed: UInt64, log: Bool = true) throws {
         guard let root = try db.datasetRoot() else {
             throw CLIError("kein dataset_root in der Datenbank")
         }
@@ -78,7 +78,9 @@ final class TrainDataset {
         self.groups = Dictionary(grouping: kept, by: \.preset).keys.sorted().map { name in
             PresetGroup(pairs: kept.filter { $0.preset == name })
         }
-        fputs("dataset \(split): \(kept.count) Clips in \(groups.count) Presets, \(skipped) übersprungen\n", stderr)
+        if log {
+            fputs("dataset \(split): \(kept.count) Clips in \(groups.count) Presets, \(skipped) übersprungen\n", stderr)
+        }
     }
 
     func makeCursor(seed: UInt64? = nil) -> TrainCursor {
@@ -227,17 +229,22 @@ final class TrainCursor {
         let lx = ox / 2, ly = oy / 2, lw = cropW / 2, lh = cropH / 2
         if low.width < lx + lw || low.height < ly + lh { return nil }
         // Sequential frames on the same low handle: one seek, then decode forward.
+        let tLow = Date()
         let lowPlanes = try window.map { try low.crop(frame: $0, x: lx, y: ly, width: lw, height: lh) }
+        ValClock.decodeLow += Date().timeIntervalSince(tLow)
         let targets = (0..<config.outFrames).map { target + $0 }
+        let tMaster = Date()
         let highNHWC = try targets.flatMap {
             TrainDataset.planarToNHWC(try orig.crop(frame: $0, x: ox, y: oy, width: cropW, height: cropH), width: cropW, height: cropH)
         }
+        ValClock.decodeMaster += Date().timeIntervalSince(tMaster)
+        let tPrep = Date()
         let lowNHWC = TrainDataset.packLow(lowPlanes, width: lw, height: lh)
         let detected = SourceCodec.detect(ffmpegName: pair.codec)
         let unknown = unknownChance > 0 && rng.unit() < unknownChance
         let codec: SourceCodec = unknown ? .unknown : detected
         let vector = codec.vector(size: config.conditionSize)
-        return TrainSample(
+        let sample = TrainSample(
             low: MLXArray(lowNHWC, [1, lh, lw, 3 * window.count]),
             high: MLXArray(highNHWC, [targets.count, cropH, cropW, 3]),
             condition: MLXArray(vector, [1, config.conditionSize]),
@@ -246,6 +253,8 @@ final class TrainCursor {
                 name: pair.name, frame: target, lowFrame: t, rung: pair.rung, preset: pair.preset, codec: pair.codec
             )
         )
+        ValClock.preprocess += Date().timeIntervalSince(tPrep)
+        return sample
     }
 
     private func randomOrigin(width: Int, height: Int, crop: Int, rng: inout SplitMix64) -> (x: Int, y: Int)? {

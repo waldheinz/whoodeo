@@ -4,6 +4,50 @@ import ImageIO
 import MLX
 import UniformTypeIdentifiers
 
+
+/// Wall-clock breakdown of one validation, in seconds. Decode is filled while the frames are loaded.
+enum ValClock {
+    nonisolated(unsafe) static var decodeMaster = 0.0
+    nonisolated(unsafe) static var decodeLow = 0.0
+    nonisolated(unsafe) static var preprocess = 0.0
+    nonisolated(unsafe) static var loadWall = 0.0
+    nonisolated(unsafe) static var forward = 0.0
+    nonisolated(unsafe) static var loss = 0.0
+    nonisolated(unsafe) static var oklab = 0.0
+    nonisolated(unsafe) static var vgg = 0.0
+    nonisolated(unsafe) static var images = 0.0
+    nonisolated(unsafe) static var cache = 0.0
+
+    static func reset() {
+        decodeMaster = 0
+        decodeLow = 0
+        preprocess = 0
+        loadWall = 0
+        resetCompute()
+    }
+
+    static func resetCompute() {
+        forward = 0
+        loss = 0
+        oklab = 0
+        vgg = 0
+        images = 0
+        cache = 0
+    }
+
+    static func log(samples: Int, wall: Double) {
+        func t(_ value: Double) -> String { String(format: "%.2f", value) }
+        var line = "val zeit \(t(wall))s  \(samples) Samples"
+        if loadWall > 0 || decodeMaster + decodeLow + preprocess > 0 {
+            line += "  laden \(t(loadWall))s (master \(t(decodeMaster)) low \(t(decodeLow)) vorverarb \(t(preprocess)))"
+        }
+        line += "  forward \(t(forward))s  loss \(t(loss))s (oklab/ms-ssim \(t(oklab)) vgg \(t(vgg)))  bilder \(t(images))s"
+        if cache > 0 { line += "  cache \(t(cache))s" }
+        fputs(line + "\n", stderr)
+    }
+}
+
+
 /// On-disk val pictures under `Models/<run>/val/`, written during validation and by `whoodeo-train val-preview`.
 ///
 /// Input and targets live once as `val/sample-NN-{low,orig}.png`; each step's predictions and `meta.json`
@@ -125,13 +169,17 @@ enum ValPreview {
     }
 
     static func frames(data: TrainDataset, count: Int) throws -> Frames {
-        Frames(samples: try data.previewSamples(count) { sample in
+        ValClock.reset()
+        let t0 = Date()
+        let loaded = try data.previewSamples(count) { sample in
             var small = sample
             small.low = sample.low.asType(.float16)
             small.high = sample.high.asType(.float16)
             eval(small.low, small.high)
             return small
-        })
+        }
+        ValClock.loadWall = Date().timeIntervalSince(t0)
+        return Frames(samples: loaded)
     }
 
     /// Scores every val frame, writes all of their pictures, and returns the mean loss, PSNR and SSIM.
@@ -144,6 +192,8 @@ enum ValPreview {
         let folder = directory(runName: runName, step: step)
         let shared = folder.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        ValClock.resetCompute()
+        let wall0 = Date()
         let writer = PNGWriter()
         var rows: [Sample] = []
         var sums: [String: Float] = [:]
@@ -158,9 +208,14 @@ enum ValPreview {
             for (name, value) in scalars { sums[name, default: 0] += value }
             psnrSum += psnr
             ssimSum += ssim
-            Memory.clearCache()
         }
+        let tImages = Date()
         try writer.finish()
+        ValClock.images += Date().timeIntervalSince(tImages)
+        let tCache = Date()
+        Memory.clearCache()
+        ValClock.cache += Date().timeIntervalSince(tCache)
+        let wall = Date().timeIntervalSince(wall0)
         let seen = Float(max(rows.count, 1))
         var mean = Dictionary(uniqueKeysWithValues: sums.map { ($0.key, $0.value / seen) })
         mean["psnr"] = psnrSum / seen
@@ -168,6 +223,8 @@ enum ValPreview {
         try JSONEncoder().encode(Meta(step: step, run: runName, samples: rows))
             .write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
         fputs("val-bilder \(runName)/val/step-\(String(format: "%06d", step))  \(rows.count) Samples\n", stderr)
+        ValClock.log(samples: rows.count, wall: wall)
+        ValClock.reset()
         return mean
     }
 
@@ -185,17 +242,21 @@ enum ValPreview {
         try removeIfSafe(root(runName: runName))
     }
 
+
     /// One sample: loss and scores, then queue the pictures for background PNG encoding.
     private static func evaluate(
         _ sample: TrainSample, index: Int, model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss,
         folder: URL, shared: URL, writer: PNGWriter
     ) throws -> (Sample, scalars: [String: Float], psnr: Float, ssim: Float) {
+        let t0 = Date()
         let lowIn = sample.low.asType(.float32)
         let high = sample.high.asType(.float32)
         let (z, rgb) = model.forward(lowIn, condition: sample.condition, latent: true, pixels: true)
         guard let rgb else { throw CLIError("Val-Bild \(index): kein Ausgabebild") }
         let pred = clip(rgb, min: Float(0), max: Float(1))
         eval(pred)
+        ValClock.forward += Date().timeIntervalSince(t0)
+        let t1 = Date()
         let targetZ = z.map { _ in vae.normalizedCode(high).asType(.float32) }
         let (_, values) = lossFn.terms(
             predZ: z, targetZ: targetZ, predRGB: pred, targetRGB: high, metrics: true
@@ -203,7 +264,9 @@ enum ValPreview {
         let scalars = lossFn.scalars(values)
         let psnrAll = TrainLoss.psnr(pred, high)
         let ssimAll = scalars["ms_ssim"].map { 1 - $0 } ?? 0
+        ValClock.loss += Date().timeIntervalSince(t1)
 
+        let t2 = Date()
         let lowH = lowIn.dim(1), lowW = lowIn.dim(2)
         let highH = high.dim(1), highW = high.dim(2)
         let outputs = high.dim(0)
@@ -242,6 +305,7 @@ enum ValPreview {
             psnr: psnr[0], ssim: ssim[0], outputs: outputs > 1 ? outputs : nil,
             psnrB: outputs > 1 ? psnr[1] : nil, ssimB: outputs > 1 ? ssim[1] : nil
         )
+        ValClock.images += Date().timeIntervalSince(t2)
         return (row, scalars, psnrAll, ssimAll)
     }
 

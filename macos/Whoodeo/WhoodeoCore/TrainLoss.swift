@@ -77,6 +77,7 @@ nonisolated final class TrainLoss {
         if let predRGB {
             let wantLab = config.oklabWeight > 0 || config.msSSIMWeight > 0 || metrics
             if wantLab {
+                let tLab = Date()
                 let predLab = oklabFull(predRGB)
                 let highLab = oklabFull(targetRGB)
                 if config.oklabWeight > 0 || metrics {
@@ -89,10 +90,16 @@ nonisolated final class TrainLoss {
                     values["ms_ssim"] = ms
                     add(ms, config.msSSIMWeight)
                 }
+                if metrics {
+                    eval(Array(values.values))
+                    ValClock.oklab += Date().timeIntervalSince(tLab)
+                }
             }
             if vgg != nil, config.vggWeight > 0 {
+                let tVgg = Date()
                 var vggSum: MLXArray?
-                for (name, raw) in vggLayers(predRGB, targetRGB) {
+                let layers = metrics ? vggLayersVal(predRGB, targetRGB) : vggLayers(predRGB, targetRGB)
+                for (name, raw) in layers {
                     values["vgg_\(name)"] = raw
                     let part = raw * (config.vggLayers[name] ?? 0)
                     vggSum = vggSum.map { $0 + part } ?? part
@@ -100,6 +107,10 @@ nonisolated final class TrainLoss {
                 if let vggSum {
                     values["vgg"] = vggSum
                     add(vggSum, config.vggWeight)
+                }
+                if metrics {
+                    eval(Array(values.values))
+                    ValClock.vgg += Date().timeIntervalSince(tVgg)
                 }
             }
         }
@@ -231,9 +242,21 @@ nonisolated final class TrainLoss {
 
     // MARK: VGG19
 
-    func vggConv(_ index: Int, _ x: MLXArray) -> MLXArray {
-        var y = conv2d(x, vgg!["features.\(index).weight"]!, padding: IntOrPair(integerLiteral: 1))
-        if let bias = vgg?["features.\(index).bias"] { y = y + bias }
+    private var vggFP16: [String: MLXArray]?
+
+    private func vggWeights(fp16: Bool) -> [String: MLXArray] {
+        let source = vgg!
+        guard fp16 else { return source }
+        if let vggFP16 { return vggFP16 }
+        let converted = Dictionary(uniqueKeysWithValues: source.map { ($0.key, $0.value.asType(.float16)) })
+        vggFP16 = converted
+        return converted
+    }
+
+    func vggConv(_ index: Int, _ x: MLXArray, fp16: Bool = false) -> MLXArray {
+        let weights = vggWeights(fp16: fp16)
+        var y = conv2d(x, weights["features.\(index).weight"]!, padding: IntOrPair(integerLiteral: 1))
+        if let bias = weights["features.\(index).bias"] { y = y + bias }
         return y
     }
 
@@ -242,10 +265,11 @@ nonisolated final class TrainLoss {
         return x.reshaped([s[0], s[1] / 2, 2, s[2] / 2, 2, s[3]]).max(axes: [2, 4])
     }
 
-    func vggMaps(_ image: MLXArray) -> [String: MLXArray] {
-        let mean = MLXArray(Self.vggMean, [1, 1, 1, 3])
-        let std = MLXArray(Self.vggStd, [1, 1, 1, 3])
-        var hidden = (clip(image, min: Float(0), max: Float(1)) - mean) / std
+    func vggMaps(_ image: MLXArray, fp16: Bool = false) -> [String: MLXArray] {
+        let dtype: DType = fp16 ? .float16 : .float32
+        let mean = MLXArray(Self.vggMean, [1, 1, 1, 3]).asType(dtype)
+        let std = MLXArray(Self.vggStd, [1, 1, 1, 3]).asType(dtype)
+        var hidden = (clip(image, min: Float(0), max: Float(1)).asType(dtype) - mean) / std
         var found: [String: MLXArray] = [:]
         let wanted = Set(config.vggLayers.keys.compactMap { Self.vggIndexes[$0] })
         // VGG19 features 0..17: conv, relu, pool as in torchvision.
@@ -257,7 +281,7 @@ nonisolated final class TrainLoss {
         ]
         for (index, kind) in layers {
             switch kind {
-            case "conv": hidden = vggConv(index, hidden)
+            case "conv": hidden = vggConv(index, hidden, fp16: fp16)
             case "relu": hidden = maximum(hidden, Float(0))
             default: hidden = maxPool2(hidden)
             }
@@ -276,6 +300,21 @@ nonisolated final class TrainLoss {
             if let a = predMaps[name], let b = highMaps[name] {
                 found[name] = mean(abs(a - b))
             }
+        }
+        return found
+    }
+
+    /// Eager val VGG: pred and target in one fp16 pass.
+    func vggLayersVal(_ pred: MLXArray, _ high: MLXArray) -> [String: MLXArray] {
+        let packed = concatenated([pred, high], axis: 0)
+        let maps = vggMaps(packed, fp16: true)
+        let half = pred.dim(0)
+        var found: [String: MLXArray] = [:]
+        for name in config.vggLayers.keys {
+            guard let all = maps[name] else { continue }
+            let a = all[0 ..< half, 0..., 0..., 0...]
+            let b = all[half..., 0..., 0..., 0...]
+            found[name] = mean(abs(a.asType(.float32) - b.asType(.float32)))
         }
         return found
     }

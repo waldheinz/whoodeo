@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MLX
 
@@ -28,13 +29,19 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var rungs: [String] = ["480", "720"]
     /// Training presets by name (glob patterns allowed). Empty means every preset.
     var presets: [String] = []
-    /// Validation presets: a fixed list, so val numbers of different runs compare.
-    var valPresets: [String] = ["mpeg4-q04", "mpeg4-q06", "x264-crf18", "x264-crf20", "x264-crf22", "x264-crf24"]
+    /// Validation presets by name (glob patterns allowed). Empty means the training presets.
+    var valPresets: [String] = []
+    /// Presets used for validation: `valPresets` when set, otherwise the training presets.
+    var resolvedValPresets: [String] { valPresets.isEmpty ? presets : valPresets }
     var batch: Int = 2
     var gradAccum: Int = 4
     var learningRate: Float = 1e-4
     var schedule: String = "constant"
     var steps: Int = 1000
+    /// WSD decay length in steps. 0 means 15 % of the steps already taken, resolved when decay starts.
+    var decaySteps: Int = 0
+    /// Step after which the WSD cosine decay began. 0 means the decay has not started.
+    var decayStart: Int = 0
     var saveEvery: Int = 500
     var valEvery: Int = 500
     /// Whole frames validated (and written as pictures) per validation, always the same set from the seed.
@@ -66,6 +73,36 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var dWarmup: Int = 200
 
     var spynetLearningRate: Float { learningRate * spynetLrScale }
+
+    static func defaultDecaySteps(afterSteps completed: Int) -> Int {
+        max(1, completed * 15 / 100)
+    }
+
+    /// Starts the cosine decay after `completed` steps. `requested` > 0 wins, else `decaySteps` if set, else 15 %.
+    /// If `steps` is a limit, the length is clamped so the decay ends there.
+    mutating func beginDecay(after completed: Int, requested: Int = 0) {
+        var length = requested > 0 ? requested
+            : (decaySteps > 0 ? decaySteps : Self.defaultDecaySteps(afterSteps: completed))
+        if steps > 0 {
+            length = min(length, max(1, steps - completed))
+        }
+        decayStart = completed
+        decaySteps = max(1, length)
+    }
+
+    /// Learning rate used for this optimizer step.
+    func learningRate(at step: Int) -> Float {
+        switch schedule {
+        case "cosine":
+            let t = Float(step) / Float(max(steps, 1))
+            return learningRate * 0.5 * (1 + cos(Float.pi * min(t, 1)))
+        case "wsd" where decayStart > 0 && decaySteps > 0 && step > decayStart:
+            let t = Float(step - decayStart) / Float(decaySteps)
+            return learningRate * 0.5 * (1 + cos(Float.pi * min(max(t, 0), 1)))
+        default:
+            return learningRate
+        }
+    }
 
     var isSimple: Bool { arch == SimpleSR.arch }
 
@@ -131,6 +168,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
             object[spec.key] = spec.json(self)
         }
         if let parentCheckpointID { object["parent_checkpoint_id"] = parentCheckpointID }
+        object["decay_start"] = decayStart
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
            let text = String(data: data, encoding: .utf8)
         {
@@ -185,7 +223,12 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         if copy.batch < 1 || copy.gradAccum < 1 {
             throw CLIError("batch und grad-accum müssen mindestens 1 sein")
         }
-        if copy.steps < 1 { throw CLIError("steps muss positiv sein") }
+        if copy.schedule == "wsd" {
+            if copy.steps < 0 { throw CLIError("steps darf nicht negativ sein") }
+        } else if copy.steps < 1 {
+            throw CLIError("steps muss positiv sein")
+        }
+        if copy.decaySteps < 0 { throw CLIError("decay-steps darf nicht negativ sein") }
         if copy.learningRate <= 0 { throw CLIError("lr muss positiv sein") }
         if let crop = copy.cropSize {
             if crop == 0 {
@@ -202,8 +245,11 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         case "bf16", "bfloat16": copy.dtype = "bf16"
         default: throw CLIError("dtype muss fp32 oder bf16 sein, nicht \(copy.dtype)")
         }
-        if copy.schedule != "constant" && copy.schedule != "cosine" {
-            throw CLIError("schedule muss constant oder cosine sein")
+        switch copy.schedule.lowercased() {
+        case "constant", "cosine", "wsd":
+            copy.schedule = copy.schedule.lowercased()
+        default:
+            throw CLIError("schedule muss constant, cosine oder wsd sein")
         }
         if copy.spynetLrScale <= 0 {
             throw CLIError("spynet-lr-scale muss positiv sein")

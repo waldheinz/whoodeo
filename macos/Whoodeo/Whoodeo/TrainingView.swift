@@ -11,6 +11,7 @@ struct TrainingView: View {
     @AppStorage("trainingLogScale") private var logScale = false
     @State private var deleteTarget: CheckpointRecord?
     @State private var stopTarget: RunRecord?
+    @State private var decayTarget: RunRecord?
     @State private var deleteRunTarget: RunRecord?
     @State private var startRequest: TrainStartRequest?
     @State private var renameTarget: RunRecord?
@@ -86,6 +87,21 @@ struct TrainingView: View {
                 stopTarget = nil
             }
             Button("Abbrechen", role: .cancel) { stopTarget = nil }
+        }
+        .alert(
+            "Lernrate ausklingen lassen und den Lauf danach beenden?",
+            isPresented: Binding(
+                get: { decayTarget != nil },
+                set: { if !$0 { decayTarget = nil } }
+            )
+        ) {
+            Button("Ausklingen lassen") {
+                if let run = decayTarget {
+                    browser.requestDecay(run)
+                }
+                decayTarget = nil
+            }
+            Button("Abbrechen", role: .cancel) { decayTarget = nil }
         }
         .alert(
             deleteRunTitle,
@@ -467,6 +483,18 @@ struct TrainingView: View {
                     }
                     .disabled(browser.stopPending)
                     .help("Pausiert nach dem aktuellen Schritt und schreibt einen Checkpoint")
+                    let train = TrainConfig(run: run)
+                    if train.schedule == "wsd" {
+                        Button(browser.decayPending ? "Ausklingen angefordert…" : "Ausklingen lassen") {
+                            decayTarget = run
+                        }
+                        .disabled(browser.decayPending || train.decayStart > 0)
+                        .help(
+                            train.decayStart > 0
+                                ? "Der Lauf klingt bereits aus"
+                                : "Senkt die Lernrate per Kosinus auf 0 und beendet den Lauf danach"
+                        )
+                    }
                 } else {
                     if run.status != "imported", browser.lastCheckpointStep(of: run.id) != nil {
                         Button("Fortsetzen…") { startRequest = resumeRequest(run) }
@@ -585,39 +613,14 @@ struct TrainingView: View {
             if series.train.isEmpty && series.val.isEmpty {
                 emptyChart
             } else {
-                Chart {
-                    ForEach(series.train) { point in
-                        LineMark(
-                            x: .value("Schritt", point.step),
-                            y: .value("Loss", point.value),
-                            series: .value("Kurve", series.trainLabel)
-                        )
-                        .foregroundStyle(by: .value("Kurve", series.trainLabel))
-                        .interpolationMethod(.monotone)
-                    }
-                    ForEach(series.val) { point in
-                        LineMark(
-                            x: .value("Schritt", point.step),
-                            y: .value("Loss", point.value),
-                            series: .value("Kurve", "Val")
-                        )
-                        .foregroundStyle(by: .value("Kurve", "Val"))
-                        .interpolationMethod(.monotone)
-                        PointMark(
-                            x: .value("Schritt", point.step),
-                            y: .value("Loss", point.value)
-                        )
-                        .foregroundStyle(by: .value("Kurve", "Val"))
-                        .symbolSize(24)
-                    }
-                }
-                .chartForegroundStyleScale([
-                    series.trainLabel: Color.accentColor,
-                    "Val": Color.orange,
-                ])
-                .chartXAxisLabel("Schritt")
-                .chartYScale(domain: .automatic, type: logScale ? .log : .linear)
-                .frame(height: 280)
+                MetricChart(
+                    series: series,
+                    logScale: logScale,
+                    height: 280,
+                    yName: "Loss",
+                    compareTrainAndVal: true,
+                    resetKey: "\(run.id)-\(metric)-\(logScale)"
+                )
                 .padding(.top, 4)
             }
         }
@@ -665,24 +668,13 @@ struct TrainingView: View {
                         FlowFacts(items: tiles)
                     }
                     if !extra.train.isEmpty || !extra.val.isEmpty {
-                        Chart {
-                            ForEach(extra.val.isEmpty ? extra.train : extra.val) { point in
-                                LineMark(
-                                    x: .value("Schritt", point.step),
-                                    y: .value("Wert", point.value)
-                                )
-                                .foregroundStyle(Color.secondary)
-                                .interpolationMethod(.monotone)
-                                PointMark(
-                                    x: .value("Schritt", point.step),
-                                    y: .value("Wert", point.value)
-                                )
-                                .foregroundStyle(Color.secondary)
-                                .symbolSize(20)
-                            }
-                        }
-                        .chartXAxisLabel("Schritt")
-                        .frame(height: 140)
+                        MetricChart(
+                            series: extra,
+                            height: 140,
+                            yName: "Wert",
+                            compareTrainAndVal: false,
+                            resetKey: "\(run.id)-\(browser.secondaryMetric)"
+                        )
                     }
                 }
             }
@@ -761,6 +753,13 @@ struct TrainingView: View {
             bits.append(String(format: "lr %.1e", lr))
         } else if let lr = object["lr"] as? Int {
             bits.append("lr \(lr)")
+        }
+        if let schedule = object["schedule"] as? String, !schedule.isEmpty, schedule != "constant" {
+            if schedule == "wsd", let start = object["decay_start"] as? Int, start > 0 {
+                bits.append("wsd, klingt aus")
+            } else {
+                bits.append(schedule)
+            }
         }
         if let seed = object["seed"] as? Int {
             bits.append("Seed \(seed)")
@@ -864,10 +863,430 @@ struct ChartPoint: Identifiable, Hashable {
     var id: Int { step }
 }
 
+/// Vertical range that only grows in jumps, so a new sample does not make the whole curve twitch up or down.
+struct ChartAxisSpan: Equatable {
+    var yStart: Double = 0
+    var yEnd: Double = 1
+    var log = false
+    /// False until the first fit; the defaults above are only placeholders.
+    var fitted = false
+
+    /// Always valid for the scale it was fitted for: a log axis never sees zero or negative bounds.
+    var yDomain: ClosedRange<Double> {
+        let lo = log ? max(yStart, 1e-12) : yStart
+        let hi = yEnd > lo ? yEnd : (log ? lo * 10 : lo + 1)
+        return lo...hi
+    }
+
+    mutating func fit(values: [Double], log: Bool) {
+        if self.log != log { self = ChartAxisSpan(log: log) }
+        let finite = values.filter { $0.isFinite && (!log || $0 > 0) }
+        guard let dataMin = finite.min(), let dataMax = finite.max() else { return }
+        defer { fitted = true }
+        if log {
+            let logLo = log10(dataMin)
+            let logHi = log10(max(dataMax, dataMin))
+            let pad = max((logHi - logLo) * 0.1, 0.05)
+            let lo = pow(10, logLo - pad)
+            let hi = pow(10, logHi + pad)
+            if !fitted || lo < yStart || hi > yEnd {
+                yStart = Self.niceFloor(lo)
+                if yStart <= 0 { yStart = lo }
+                yEnd = Self.niceCeil(hi)
+                if yEnd <= yStart { yEnd = yStart * 10 }
+            }
+        } else {
+            var lo = dataMin
+            var hi = dataMax
+            if lo == hi {
+                let pad = max(abs(lo) * 0.1, 0.01)
+                lo -= pad
+                hi += pad
+            } else {
+                let pad = (hi - lo) * 0.1
+                lo -= pad
+                hi += pad
+            }
+            if !fitted || lo < yStart || hi > yEnd {
+                yStart = Self.niceFloor(lo)
+                yEnd = Self.niceCeil(hi)
+                if yEnd <= yStart { yEnd = yStart + max(abs(yStart) * 0.1, 1) }
+            }
+        }
+    }
+
+    /// 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10 times a power of ten.
+    static func niceCeil(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return 1 }
+        let exp = floor(log10(value))
+        let base = pow(10, exp)
+        let mantissa = value / base
+        let nice = Self.niceSteps.first { $0 >= mantissa - 1e-12 } ?? 10
+        return nice * base
+    }
+
+    static func niceFloor(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        if value < 0 { return -niceCeil(-value) }
+        if value == 0 { return 0 }
+        let exp = floor(log10(value))
+        let base = pow(10, exp)
+        let mantissa = value / base
+        var nice = 1.0
+        for step in Self.niceSteps where step <= mantissa + 1e-12 {
+            nice = step
+        }
+        return nice * base
+    }
+
+    private static let niceSteps = [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+
+    /// About 3–6 labels inside `domain`. Starts with 1-2-5 per decade and gets finer when the range is tight.
+    static func logTicks(in domain: ClosedRange<Double>) -> [Double] {
+        let lo = domain.lowerBound, hi = domain.upperBound
+        guard lo > 0, hi > lo, lo.isFinite, hi.isFinite else { return [] }
+        let series: [[Double]] = [
+            [1],
+            [1, 5],
+            [1, 2, 5],
+            [1, 2, 3, 4, 5, 6, 8],
+            [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8],
+        ]
+        var best: [Double] = []
+        for mantissas in series {
+            let ticks = logCandidates(mantissas, from: lo, to: hi)
+            if ticks.count >= 3 { return ticks }
+            if ticks.count > best.count { best = ticks }
+        }
+        if best.count >= 2 { return best }
+        return [lo, sqrt(lo * hi), hi]
+    }
+
+    private static func logCandidates(_ mantissas: [Double], from lo: Double, to hi: Double) -> [Double] {
+        let minExp = Int(floor(log10(lo))) - 1
+        let maxExp = Int(ceil(log10(hi))) + 1
+        var ticks: [Double] = []
+        if minExp <= maxExp {
+            for exp in minExp...maxExp {
+                let base = pow(10, Double(exp))
+                for m in mantissas {
+                    let value = m * base
+                    if value >= lo * (1 - 1e-9), value <= hi * (1 + 1e-9) {
+                        ticks.append(value)
+                    }
+                }
+            }
+        }
+        var unique: [Double] = []
+        for value in ticks {
+            if let last = unique.last, abs(last - value) / value < 1e-9 { continue }
+            unique.append(value)
+        }
+        return unique
+    }
+}
+
+/// Soft density cloud of a raw training curve: one y-histogram per step column, plus the column median.
+/// Columns are anchored to multiples of `width` steps, so finished columns never change.
+struct DensityCloud {
+    var image: CGImage
+    var columns: Int
+    /// Step of the first and last column centre, where the image's outer pixel centres sit.
+    var x0: Double
+    var x1: Double
+    var medians: [ChartPoint]
+}
+
+/// Histograms of finished columns, kept between updates. Only columns whose point count changed are recomputed.
+final class DensityCache {
+    struct Column {
+        var count: Int
+        var bins: [Float]
+        var median: Double?
+    }
+
+    var key = ""
+    var columns: [Int: Column] = [:]
+
+    static let bins = 96
+    static let columnTarget = 300.0
+    private static let kernel: [Float] = {
+        let sigma: Float = 1.5
+        let raw = (-4...4).map { exp(-Float($0 * $0) / (2 * sigma * sigma)) }
+        let sum = raw.reduce(0, +)
+        return raw.map { $0 / sum }
+    }()
+
+    func cloud(raw: [ChartPoint], domain: ClosedRange<Double>, log: Bool, key: String, color: NSColor) -> DensityCloud? {
+        guard let last = raw.last, raw.count > 1 else { return nil }
+        let width = max(1, Int(ChartAxisSpan.niceCeil(Double(max(last.step, 1)) / Self.columnTarget)))
+        let fullKey = "\(key)|\(width)|\(domain.lowerBound)|\(domain.upperBound)"
+        if self.key != fullKey {
+            self.key = fullKey
+            columns = [:]
+        }
+        let lo = log ? log10(domain.lowerBound) : domain.lowerBound
+        let hi = log ? log10(domain.upperBound) : domain.upperBound
+        guard hi > lo, lo.isFinite, hi.isFinite else { return nil }
+
+        var present: [Int] = []
+        var i = 0
+        while i < raw.count {
+            let column = raw[i].step / width
+            var j = i
+            while j < raw.count, raw[j].step / width == column { j += 1 }
+            if columns[column]?.count != j - i {
+                columns[column] = makeColumn(raw[i..<j], lo: lo, hi: hi, log: log)
+            }
+            present.append(column)
+            i = j
+        }
+        guard let first = present.first, let lastColumn = present.last, lastColumn > first else { return nil }
+
+        let nb = Self.bins
+        let count = lastColumn - first + 1
+        var pixels = [UInt8](repeating: 0, count: count * nb * 4)
+        let rgb = color.usingColorSpace(.sRGB) ?? color
+        let (r, g, b) = (Float(rgb.redComponent), Float(rgb.greenComponent), Float(rgb.blueComponent))
+        let empty = [Float](repeating: 0, count: nb)
+        for c in 0..<count {
+            let left = columns[first + c - 1]?.bins ?? empty
+            let mid = columns[first + c]?.bins ?? empty
+            let right = columns[first + c + 1]?.bins ?? empty
+            for bin in 0..<nb {
+                let density = 0.25 * left[bin] + 0.5 * mid[bin] + 0.25 * right[bin]
+                let alpha = 0.6 * density.squareRoot()
+                let row = nb - 1 - bin
+                let at = (row * count + c) * 4
+                pixels[at] = UInt8(min(255, r * alpha * 255))
+                pixels[at + 1] = UInt8(min(255, g * alpha * 255))
+                pixels[at + 2] = UInt8(min(255, b * alpha * 255))
+                pixels[at + 3] = UInt8(min(255, alpha * 255))
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(
+                width: count, height: nb, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: count * 4,
+                space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              )
+        else { return nil }
+
+        let medians = present.compactMap { column in
+            columns[column]?.median.map { ChartPoint(step: column * width + width / 2, value: $0) }
+        }
+        return DensityCloud(
+            image: image, columns: count,
+            x0: Double(first * width + width / 2), x1: Double(lastColumn * width + width / 2),
+            medians: medians
+        )
+    }
+
+    /// Histogram in the plotted scale (log10 for a log axis), blurred in y and scaled to peak 1.
+    private func makeColumn(_ points: ArraySlice<ChartPoint>, lo: Double, hi: Double, log: Bool) -> Column {
+        let nb = Self.bins
+        var counts = [Float](repeating: 0, count: nb)
+        var values: [Double] = []
+        values.reserveCapacity(points.count)
+        for point in points where point.value.isFinite && (!log || point.value > 0) {
+            values.append(point.value)
+            let v = log ? log10(point.value) : point.value
+            guard v >= lo, v <= hi else { continue }
+            counts[min(nb - 1, Int((v - lo) / (hi - lo) * Double(nb)))] += 1
+        }
+        values.sort()
+        let median = values.isEmpty ? nil : values[values.count / 2]
+        var blurred = [Float](repeating: 0, count: nb)
+        for bin in 0..<nb where counts[bin] > 0 {
+            for (k, weight) in Self.kernel.enumerated() {
+                let to = bin + k - 4
+                if to >= 0, to < nb { blurred[to] += counts[bin] * weight }
+            }
+        }
+        if let peak = blurred.max(), peak > 0 {
+            blurred = blurred.map { $0 / peak }
+        }
+        return Column(count: points.count, bins: blurred, median: median)
+    }
+}
+
+/// Live metric plot that does not animate older points when a new sample arrives.
+private struct MetricChart: View {
+    let series: ChartSeries
+    var logScale = false
+    var height: CGFloat
+    var yName: String
+    var compareTrainAndVal = true
+    var resetKey: String
+
+    @State private var axis = ChartAxisSpan()
+    @State private var cache = DensityCache()
+    @State private var cloud: DensityCloud?
+
+    /// What the y range is fitted to. With the cloud, rare spikes stay outside it (0.5 % to 99.5 %), so the bulk gets the room.
+    private var fitValues: [Double] {
+        guard compareTrainAndVal else { return plotted.map(\.value) }
+        let sorted = series.raw.map(\.value).filter(\.isFinite).sorted()
+        var values = series.val.map(\.value)
+        if !sorted.isEmpty {
+            values.append(sorted[Int(Double(sorted.count - 1) * 0.005)])
+            values.append(sorted[Int(Double(sorted.count - 1) * 0.995)])
+        }
+        return values
+    }
+
+    private var plotted: [ChartPoint] {
+        if compareTrainAndVal { return series.raw + series.val }
+        return series.val.isEmpty ? series.train : series.val
+    }
+
+    /// Cheap change marker: new points, new val, other scale.
+    private var plotSignature: String {
+        let last = compareTrainAndVal ? series.raw.last : plotted.last
+        let count = compareTrainAndVal ? series.raw.count + series.val.count : plotted.count
+        return "\(count)-\(last?.step ?? 0)-\(last?.value ?? 0)-\(series.val.last?.value ?? 0)-\(logScale)"
+    }
+
+    /// The fitted range, or a fresh one while a scale switch has not reached `axis` yet.
+    private var span: ChartAxisSpan {
+        if axis.log == logScale { return axis }
+        var fresh = ChartAxisSpan()
+        fresh.fit(values: fitValues, log: logScale)
+        return fresh
+    }
+
+    private func drawable(_ points: [ChartPoint]) -> [ChartPoint] {
+        logScale ? points.filter { $0.value > 0 } : points
+    }
+
+    var body: some View {
+        let domain = span.yDomain
+        let val = drawable(series.val)
+        let trainLine: [ChartPoint] = {
+            guard let medians = cloud?.medians else { return drawable(series.train) }
+            return drawable(series.smooth && medians.count >= 3 ? TrainingBrowser.ema(medians, alpha: 0.2) : medians)
+        }()
+        let chart = Chart {
+            if compareTrainAndVal {
+                ForEach(trainLine) { point in
+                    LineMark(
+                        x: .value("Schritt", point.step),
+                        y: .value(yName, point.value),
+                        series: .value("Kurve", series.trainLabel)
+                    )
+                    .foregroundStyle(by: .value("Kurve", series.trainLabel))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5))
+                    .interpolationMethod(.monotone)
+                }
+                ForEach(val) { point in
+                    LineMark(
+                        x: .value("Schritt", point.step),
+                        y: .value(yName, point.value),
+                        series: .value("Kurve", "Val")
+                    )
+                    .foregroundStyle(by: .value("Kurve", "Val"))
+                    .interpolationMethod(.monotone)
+                }
+                if val.count <= 48 {
+                    ForEach(val) { point in
+                        PointMark(
+                            x: .value("Schritt", point.step),
+                            y: .value(yName, point.value)
+                        )
+                        .foregroundStyle(by: .value("Kurve", "Val"))
+                        .symbolSize(24)
+                    }
+                }
+            } else {
+                ForEach(drawable(plotted)) { point in
+                    LineMark(
+                        x: .value("Schritt", point.step),
+                        y: .value(yName, point.value)
+                    )
+                    .foregroundStyle(Color.secondary)
+                    .interpolationMethod(.monotone)
+                }
+                if plotted.count <= 48 {
+                    ForEach(drawable(plotted)) { point in
+                        PointMark(
+                            x: .value("Schritt", point.step),
+                            y: .value(yName, point.value)
+                        )
+                        .foregroundStyle(Color.secondary)
+                        .symbolSize(20)
+                    }
+                }
+            }
+        }
+        .chartXAxisLabel("Schritt")
+        .chartYScale(domain: domain, type: logScale ? .log : .linear)
+        .chartYAxis {
+            if logScale {
+                AxisMarks(values: ChartAxisSpan.logTicks(in: domain)) { _ in
+                    AxisGridLine()
+                    AxisTick()
+                    AxisValueLabel()
+                }
+            } else {
+                AxisMarks()
+            }
+        }
+        .chartBackground { proxy in cloudLayer(proxy, domain: domain) }
+        .frame(height: height)
+        .transaction { $0.animation = nil }
+        .onAppear { refit(reset: true) }
+        .onChange(of: resetKey) { _, _ in refit(reset: true) }
+        .onChange(of: plotSignature) { _, _ in refit(reset: false) }
+        if compareTrainAndVal {
+            chart.chartForegroundStyleScale([
+                series.trainLabel: Color.accentColor,
+                "Val": Color.orange,
+            ])
+        } else {
+            chart
+        }
+    }
+
+    /// The cloud image, stretched between the first and last column centre inside the plot area.
+    @ViewBuilder
+    private func cloudLayer(_ proxy: ChartProxy, domain: ClosedRange<Double>) -> some View {
+        GeometryReader { geo in
+            if let cloud, let frame = proxy.plotFrame,
+               let left = proxy.position(forX: cloud.x0), let right = proxy.position(forX: cloud.x1),
+               let top = proxy.position(forY: domain.upperBound), let bottom = proxy.position(forY: domain.lowerBound),
+               cloud.columns > 1
+            {
+                let plot = geo[frame]
+                let half = (right - left) / Double(cloud.columns - 1) / 2
+                Image(decorative: cloud.image, scale: 1)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: right - left + 2 * half, height: bottom - top)
+                    .position(x: plot.minX + (left + right) / 2, y: plot.minY + (top + bottom) / 2)
+            }
+        }
+    }
+
+    private func refit(reset: Bool) {
+        var next = reset ? ChartAxisSpan() : axis
+        next.fit(values: fitValues, log: logScale)
+        axis = next
+        guard compareTrainAndVal else { return }
+        cloud = cache.cloud(
+            raw: series.raw, domain: next.yDomain, log: logScale,
+            key: "\(resetKey)|\(logScale)", color: NSColor(Color.accentColor)
+        )
+    }
+}
+
 struct ChartSeries {
     var train: [ChartPoint]
     var val: [ChartPoint]
     var trainLabel: String
+    /// Every train point, unsmoothed and not thinned out.
+    var raw: [ChartPoint] = []
+    var smooth = false
 }
 
 @MainActor
@@ -889,6 +1308,7 @@ final class TrainingBrowser: ObservableObject {
     @Published var expanded: Set<Int> = []
     @Published var checkpointPending = false
     @Published var stopPending = false
+    @Published var decayPending = false
     /// Exit note of a training the app started, shown under the tree.
     @Published var launchNote: String?
     /// Selected once the run shows up after a start from the app.
@@ -970,10 +1390,12 @@ final class TrainingBrowser: ObservableObject {
                     valSteps[run.name] = ValPreview.steps(forRun: run.name)
                 }
                 var stopPending = false
+                var decayPending = false
                 if let current, tree.containsRun(current) {
                     let status = Self.status(of: current, in: tree)
                     if status == "running" {
                         stopPending = try db.hasStopRequest(runID: current)
+                        decayPending = try db.hasDecayRequest(runID: current)
                     }
                 }
                 // Show the tree before walking cache folders on the external volume.
@@ -981,7 +1403,8 @@ final class TrainingBrowser: ObservableObject {
                     guard let self else { return }
                     self.applyTree(
                         tree, headlines: headlines, keepExpanded: keepExpanded,
-                        previousRunID: current, valSteps: valSteps, stopPending: stopPending
+                        previousRunID: current, valSteps: valSteps, stopPending: stopPending,
+                        decayPending: decayPending
                     )
                 }
 
@@ -1021,7 +1444,8 @@ final class TrainingBrowser: ObservableObject {
         keepExpanded: Set<Int>,
         previousRunID: Int?,
         valSteps: [String: [Int]],
-        stopPending: Bool
+        stopPending: Bool,
+        decayPending: Bool
     ) {
         set(\.error, nil)
         set(\.tree, tree)
@@ -1044,6 +1468,7 @@ final class TrainingBrowser: ObservableObject {
         set(\.loading, false)
         set(\.valSteps, valSteps)
         set(\.stopPending, stopPending)
+        set(\.decayPending, decayPending)
         clearCheckpointPendingIfReady()
         let selected = runID(of: selection)
         // A selection change is handled by `onSelectionChange`. Same run: pull new points.
@@ -1069,10 +1494,10 @@ final class TrainingBrowser: ObservableObject {
                     sources = (counts.train, counts.val)
                 }
                 DispatchQueue.main.async {
-                    guard self?.selectedRunID == runID else { return }
-                    self?.metrics = metrics
-                    self?.sourceCounts = sources
-                    if let self, !self.secondaryNames.contains(self.secondaryMetric) {
+                    guard let self, self.selectedRunID == runID else { return }
+                    self.set(\.metrics, metrics)
+                    if self.sourceCounts != sources { self.sourceCounts = sources }
+                    if !self.secondaryNames.contains(self.secondaryMetric) {
                         self.secondaryMetric = self.secondaryNames.first ?? "psnr"
                     }
                 }
@@ -1160,6 +1585,17 @@ final class TrainingBrowser: ObservableObject {
         }
     }
 
+    func requestDecay(_ run: RunRecord) {
+        do {
+            let db = try WhoodeoDB.openDefault()
+            try db.requestDecay(runID: run.id)
+            decayPending = true
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     func deleteRun(_ run: RunRecord) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             do {
@@ -1221,6 +1657,7 @@ final class TrainingBrowser: ObservableObject {
         var train = metrics.filter { $0.split == "train" && $0.name == metric }
             .map { ChartPoint(step: $0.step, value: $0.value) }
             .sorted { $0.step < $1.step }
+        let raw = train
         let val = metrics.filter { $0.split == "val" && $0.name == metric }
             .map { ChartPoint(step: $0.step, value: $0.value) }
             .sorted { $0.step < $1.step }
@@ -1228,7 +1665,7 @@ final class TrainingBrowser: ObservableObject {
             train = Self.ema(train, alpha: 0.2)
         }
         train = Self.downsample(train)
-        return ChartSeries(train: train, val: val, trainLabel: smooth ? "Train (EMA)" : "Train")
+        return ChartSeries(train: train, val: val, trainLabel: smooth ? "Median (EMA)" : "Median", raw: raw, smooth: smooth)
     }
 
     func statTiles() -> [String] {
@@ -1349,22 +1786,28 @@ final class TrainingBrowser: ObservableObject {
     }
 
     /// Caps a train curve at `limit` points so Swift Charts stays fluid. Each bucket keeps
-    /// its minimum and maximum, so spikes remain visible.
+    /// its minimum and maximum, so spikes remain visible. Bucket edges follow a sticky
+    /// step width so a new point does not shift the whole line.
     static func downsample(_ points: [ChartPoint], limit: Int = 800) -> [ChartPoint] {
         let count = points.count
         guard count > limit, limit >= 2 else { return points }
         let buckets = limit / 2
+        let maxStep = max(points[count - 1].step, 1)
+        let rawWidth = max(1, (maxStep + buckets - 1) / buckets)
+        let width = max(1, Int(ChartAxisSpan.niceCeil(Double(rawWidth))))
         var result: [ChartPoint] = []
         result.reserveCapacity(limit)
-        for bucket in 0..<buckets {
-            let start = bucket * count / buckets
-            let end = (bucket + 1) * count / buckets
-            guard start < end else { continue }
-            var lo = points[start], hi = points[start]
-            for i in start..<end {
-                let point = points[i]
+        var i = 0
+        while i < count {
+            let edge = (points[i].step / width) * width
+            let endEdge = edge + width
+            var lo = points[i], hi = points[i]
+            var j = i
+            while j < count, points[j].step < endEdge {
+                let point = points[j]
                 if point.value < lo.value || (point.value == lo.value && point.step < lo.step) { lo = point }
                 if point.value > hi.value || (point.value == hi.value && point.step > hi.step) { hi = point }
+                j += 1
             }
             if lo.step <= hi.step {
                 result.append(lo)
@@ -1373,11 +1816,15 @@ final class TrainingBrowser: ObservableObject {
                 result.append(hi)
                 result.append(lo)
             }
+            i = j
+        }
+        if let last = points.last, result.last?.step != last.step {
+            result.append(last)
         }
         return result
     }
 
-    private static func ema(_ points: [ChartPoint], alpha: Double) -> [ChartPoint] {
+    static func ema(_ points: [ChartPoint], alpha: Double) -> [ChartPoint] {
         var value = points[0].value
         return points.map { point in
             value = alpha * point.value + (1 - alpha) * value

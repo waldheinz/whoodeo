@@ -6,18 +6,19 @@ import MLX
 enum TrainLoop {
     @discardableResult
     static func run(db: WhoodeoDB, config raw: TrainConfig, resumeID: Int? = nil) throws -> TrainResult {
-        let config = try raw.validated()
+        var config = try raw.validated()
+        var storedJSON = config.configJSON
         // Freed buffers held for reuse, not the training working set.
         // Default 32 GB; the CLI may already have changed `trainLimit` via --cache-gb.
         MLXCache.useTrainLimit()
         seed(config.seed)
 
-        let trainData = try TrainDataset(db: db, split: "train", config: config, seed: config.seed)
+        var trainData = try TrainDataset(db: db, split: "train", config: config, seed: config.seed)
         var valConfig = config
         valConfig.cropSize = nil
-        valConfig.presets = config.valPresets
+        valConfig.presets = config.resolvedValPresets
         let valData = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
-        let prefetch: TrainPrefetcher?
+        var prefetch: TrainPrefetcher?
         if config.workers > 0 {
             prefetch = trainData.prefetcher(workers: config.workers, batch: config.batch)
             fputs("prefetch \(config.workers) Worker, Fast-Seek\n", stderr)
@@ -53,10 +54,14 @@ enum TrainLoop {
                 }
             }
             startStep = last.step
-            if config.steps <= startStep {
+            if config.decayStart > 0, startStep >= config.decayStart + max(config.decaySteps, 1) {
+                throw CLIError("Lauf \(run.name) hat den Decay bereits beendet (Schritt \(startStep))")
+            }
+            if config.steps > 0, config.steps <= startStep {
                 throw CLIError("Lauf \(run.name) steht schon bei Schritt \(startStep); steps ist die Gesamtzahl des Laufs und muss größer sein")
             }
-            try db.updateRunConfig(runID, configJSON: config.configJSON(mergingInto: run.configJSON), cropSize: config.cropSize)
+            storedJSON = config.configJSON(mergingInto: run.configJSON)
+            try db.updateRunConfig(runID, configJSON: storedJSON, cropSize: config.cropSize)
             try db.updateRunStatus(runID, status: "running", finished: false)
             fputs("resume \(run.name) ab Schritt \(startStep)\n", stderr)
         } else if let parent = config.parentCheckpointID {
@@ -162,23 +167,40 @@ enum TrainLoop {
         var lastTrain: [String: Float] = [:]
         var lastVal: [String: Float] = [:]
         var valFrames: ValPreview.Frames?
-        var ran = 0
-        // `steps` is the run's total, so resume continues to the same end and the schedule where it was.
-        let endStep = config.steps
+        var ran = startStep
         var status = "finished"
 
+        let bound: String
+        if config.schedule == "wsd" {
+            bound = config.steps > 0 ? "bis Schritt \(config.steps) (wsd, Decay endet dort)" : "ohne festes Ende (wsd)"
+        } else {
+            bound = "bis Schritt \(config.steps)"
+        }
         fputs(
-            "train bis Schritt \(endStep)  batch \(config.batch) × accum \(config.gradAccum)  lr \(config.learningRate)  dtype \(config.dtype)  compile \(compileSteps ? "an" : "aus")\n",
+            "train \(bound)  batch \(config.batch) × accum \(config.gradAccum)  lr \(config.learningRate)  dtype \(config.dtype)  compile \(compileSteps ? "an" : "aus")\n",
             stderr
         )
+        if config.schedule == "wsd", config.decayStart > 0 {
+            fputs("decay läuft: ab Schritt \(config.decayStart + 1), \(config.decaySteps) Schritte\n", stderr)
+        }
 
-        step: for step in (startStep + 1)...endStep {
+        var step = startStep
+        step: while true {
+            if config.schedule == "wsd" {
+                if config.decayStart > 0, step >= config.decayStart + config.decaySteps { break }
+                if config.steps > 0, step >= config.steps { break }
+            } else if step >= config.steps {
+                break
+            }
+            step += 1
             let t0 = Date()
+            if config.schedule == "wsd", config.decayStart == 0 {
+                try startWSDDecayIfNeeded(db: db, runID: runID, config: &config, json: &storedJSON, completed: step - 1)
+            }
             // The GAN term reaches the model once the discriminator has had its warm-up steps.
             let ganWeight = disc.map { $0.optimizer.step >= config.dWarmup ? config.ganWeight : 0 } ?? 0
-            if config.schedule == "cosine" {
-                let t = Float(step) / Float(max(config.steps, 1))
-                optimizer.learningRate = config.learningRate * 0.5 * (1 + cos(Float.pi * min(t, 1)))
+            if config.schedule == "cosine" || config.schedule == "wsd" {
+                optimizer.learningRate = config.learningRate(at: step)
             }
             var batches: [MLXArray] = []
             for _ in 0..<config.gradAccum {
@@ -237,8 +259,12 @@ enum TrainLoop {
                 fputs(line, stderr)
             }
 
+            let decayDone = config.schedule == "wsd" && config.decayStart > 0 && step >= config.decayStart + config.decaySteps
+            let atEnd = config.schedule == "wsd"
+                ? (decayDone || (config.steps > 0 && step >= config.steps))
+                : step >= config.steps
             let doVal = config.valEvery > 0 && step % config.valEvery == 0
-            let doSave = config.saveEvery > 0 && step % config.saveEvery == 0
+            let doSave = (config.saveEvery > 0 && step % config.saveEvery == 0) || decayDone
             let requested = try TrainSignals.takeCheckpoint() || db.consumeCheckpointRequest(runID: runID)
             if !TrainSignals.stopRequested, try db.hasStopRequest(runID: runID) {
                 TrainSignals.requestStopFromDB()
@@ -257,8 +283,8 @@ enum TrainLoop {
                     stderr
                 )
             }
-            if doSave || TrainSignals.stopRequested || requested {
-                if !doVal && (doSave || TrainSignals.stopRequested) {
+            if doSave || TrainSignals.stopRequested || requested || atEnd {
+                if !doVal && (doSave || TrainSignals.stopRequested || atEnd) {
                     lastVal = (try? validate(
                         model: model, vae: vae, lossFn: lossFn, data: valData, frames: &valFrames,
                         runName: config.name, step: step, count: config.valCount
@@ -267,11 +293,25 @@ enum TrainLoop {
                 try saveCheckpoint(
                     db: db, runID: runID, step: step, model: model, optimizer: optimizer, disc: disc,
                     config: config, val: lastVal,
-                    pause: TrainSignals.stopRequested && step < endStep && !requested,
+                    pause: TrainSignals.stopRequested && !atEnd && !requested,
                     visible: requested ? true : nil
                 )
+                // Regular and requested checkpoints: pick up clips make-low has added. Val stays fixed.
+                if !atEnd, !TrainSignals.stopRequested, doSave || requested {
+                    refreshTrainingData(
+                        db: db, runID: runID, config: config, step: step,
+                        trainData: &trainData, prefetch: &prefetch
+                    )
+                }
             }
             ran = step
+            if atEnd {
+                status = "finished"
+                if decayDone {
+                    fputs("decay fertig nach Schritt \(step)\n", stderr)
+                }
+                break step
+            }
             if TrainSignals.stopRequested {
                 status = "paused"
                 try db.updateRunStatus(runID, status: "paused", finished: false)
@@ -282,12 +322,6 @@ enum TrainLoop {
         }
 
         if status == "finished" {
-            if ran > startStep, config.saveEvery == 0 || ran % max(config.saveEvery, 1) != 0 {
-                try saveCheckpoint(
-                    db: db, runID: runID, step: ran, model: model, optimizer: optimizer, disc: disc,
-                    config: config, val: lastVal, pause: false
-                )
-            }
             try db.updateRunStatus(runID, status: "finished", finished: true)
         }
         let spyDelta = TrainModel.spynetL2Delta(before: spyBefore, after: model.p)
@@ -414,6 +448,53 @@ enum TrainLoop {
 
     static func memoryText(_ values: [String: Float]) -> String {
         String(format: "mem %.1f/%.1f/%.1f GB", values["mem_active"] ?? 0, values["mem_cache"] ?? 0, values["mem_peak"] ?? 0)
+    }
+
+    /// Reloads the training catalog after a checkpoint. A failure keeps the previous data and does not stop the run.
+    /// The new sampler starts from `seed + step` so the first clips are not immediately repeated; resume still
+    /// opens with the original seed, as before.
+    private static func refreshTrainingData(
+        db: WhoodeoDB, runID: Int, config: TrainConfig, step: Int,
+        trainData: inout TrainDataset, prefetch: inout TrainPrefetcher?
+    ) {
+        do {
+            try db.attachRunSources(runID: runID, configJSON: config.configJSON)
+            let previous = trainData.count
+            let fresh = try TrainDataset(
+                db: db, split: "train", config: config, seed: config.seed &+ UInt64(step), log: false
+            )
+            let next = config.workers > 0
+                ? fresh.prefetcher(workers: config.workers, batch: config.batch)
+                : nil
+            let old = prefetch
+            trainData = fresh
+            prefetch = next
+            old?.cancel()
+            if fresh.count != previous {
+                fputs("Daten neu: \(previous) → \(fresh.count) Schnipsel\n", stderr)
+            }
+        } catch {
+            fputs("Warnung: Trainingsdaten nicht aktualisiert: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    /// Starts the WSD decay when requested or when a step limit is close enough that the decay ends there.
+    private static func startWSDDecayIfNeeded(
+        db: WhoodeoDB, runID: Int, config: inout TrainConfig, json: inout String, completed: Int
+    ) throws {
+        let requested = try db.consumeDecayRequest(runID: runID)
+        if requested == nil, config.steps <= 0 { return }
+        if requested == nil {
+            let want = config.decaySteps > 0 ? config.decaySteps : TrainConfig.defaultDecaySteps(afterSteps: completed)
+            if config.steps - completed > want { return }
+        }
+        config.beginDecay(after: completed, requested: requested ?? 0)
+        json = config.configJSON(mergingInto: json)
+        try db.updateRunConfig(runID, configJSON: json, cropSize: config.cropSize)
+        fputs(
+            "decay ab Schritt \(config.decayStart + 1), \(config.decaySteps) Schritte, lr \(TrainParameterSpec.floatText(config.learningRate)) → 0\n",
+            stderr
+        )
     }
 
     private static func saveCheckpoint(

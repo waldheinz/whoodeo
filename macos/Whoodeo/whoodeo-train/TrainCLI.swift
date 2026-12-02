@@ -19,6 +19,7 @@ enum TrainCLI {
         Befehle:
           start [--name <name>] [Optionen]  neuer Lauf, from scratch oder Fine-Tune mit --from <ckpt-id>
           resume <run-id|name> [Optionen]   Lauf ab dem letzten Checkpoint fortsetzen
+          decay [run-id|name] [--decay-steps n]  WSD-Decay im laufenden Training starten
           tree                             Stammbaum der Läufe und Checkpoints
           models                           Modelle, die die App anzeigt
           presets                          Degradations-Presets mit Beschreibung und vorhandener Menge
@@ -52,6 +53,12 @@ enum TrainCLI {
           Bias-Korrektur); Abbruch bei NaN oder geglättet > 4× Minimum.
           Schreibt CSV und ein PNG. Nennt den Divergenzpunkt (erste LR, ab der der
           geglättete Loss dauerhaft über dem frühen Median liegt) und Vorschlag lr/5.
+
+        Bei --schedule wsd bleibt die Lernrate konstant, bis ein Decay startet (halbe Kosinuswelle
+        auf 0). --steps 0 oder weggelassen heißt ohne Ende; ein gesetztes --steps ist die Obergrenze,
+        an der der Decay so beginnt, dass er genau dort endet. Länge: --decay-steps, sonst 15 % der
+        bisher gelaufenen Schritte. whoodeo-train decay (laufender Trainer) oder resume --decay
+        (pausierter Lauf) löst den Decay aus; danach schreibt der Trainer einen Checkpoint und endet.
 
         Architektur-Optionen gelten nur für einen neuen Lauf. Bei --from und resume kommen
         sie aus dem Eltern-Checkpoint bzw. dem Lauf. Alle anderen Optionen gehen auch bei resume.
@@ -146,6 +153,8 @@ enum TrainCLI {
             try checkpoint(rest)
         case "stop":
             try stopCommand(rest)
+        case "decay":
+            try decayCommand(rest)
         case "val-preview":
             try valPreview(rest)
         case "lr-find":
@@ -181,6 +190,9 @@ enum TrainCLI {
         } else {
             config = TrainConfig(name: name)
             try applyParameters(&flags, to: &config, locked: nil)
+            if config.schedule == "wsd", !flags.wasSet("steps") {
+                config.steps = 0
+            }
         }
         if let spyLR = flags.float("spynet-lr") {
             config.spynetLrScale = spyLR / config.learningRate
@@ -246,12 +258,25 @@ enum TrainCLI {
             throw CLIError("Lauf nicht gefunden: \(name)")
         }
         var config = TrainConfig(run: run)
+        let startDecay = flags.flag("decay")
         try applyParameters(&flags, to: &config, locked: "aus dem Lauf \(run.name)")
         if let spyLR = flags.float("spynet-lr") {
             config.spynetLrScale = spyLR / config.learningRate
         }
         try flags.finish()
         config = try config.validated()
+        if startDecay {
+            if config.schedule != "wsd" {
+                throw CLIError("resume --decay gibt es nur bei --schedule wsd")
+            }
+            if config.decayStart > 0 {
+                throw CLIError("Lauf \(run.name) klingt bereits aus")
+            }
+            guard let last = try db.latestCheckpoint(runID: run.id) else {
+                throw CLIError("Lauf \(run.name) hat keinen Checkpoint zum Fortsetzen")
+            }
+            config.beginDecay(after: last.step, requested: config.decaySteps)
+        }
         let result = try TrainLoop.run(db: db, config: config, resumeID: run.id)
         fputs("fertig  run \(result.runID)  status \(result.status)  Schritt \(result.lastStep)\n", stderr)
     }
@@ -305,6 +330,31 @@ enum TrainCLI {
         let run = try runningRun(from: args, db: db)
         try db.requestStop(runID: run.id)
         fputs("Stop angefordert für \(run.name) (id \(run.id))\n", stdout)
+    }
+
+    static func decayCommand(_ args: [String]) throws {
+        var flags = FlagParser(args)
+        let decaySteps = flags.int("decay-steps")
+        let positionals = flags.positional()
+        try flags.finish()
+        if let decaySteps, decaySteps < 0 {
+            throw CLIError("--decay-steps darf nicht negativ sein")
+        }
+        let db = try WhoodeoDB.openDefault()
+        let run = try runningRun(from: positionals, db: db)
+        let config = TrainConfig(run: run)
+        if config.schedule != "wsd" {
+            throw CLIError("decay gibt es nur bei --schedule wsd")
+        }
+        if config.decayStart > 0 {
+            throw CLIError("Lauf \(run.name) klingt bereits aus")
+        }
+        try db.requestDecay(runID: run.id, steps: decaySteps ?? 0)
+        if let decaySteps, decaySteps > 0 {
+            fputs("Decay angefordert für \(run.name) (id \(run.id)), \(decaySteps) Schritte\n", stdout)
+        } else {
+            fputs("Decay angefordert für \(run.name) (id \(run.id))\n", stdout)
+        }
     }
 
     private static func runningRun(from args: [String], db: WhoodeoDB) throws -> RunRecord {
@@ -361,7 +411,7 @@ enum TrainCLI {
         let lossFn = try TrainLoss(config: config)
         var valConfig = config
         valConfig.cropSize = nil
-        valConfig.presets = config.valPresets
+        valConfig.presets = config.resolvedValPresets
         if let countOverride { valConfig.valCount = countOverride }
         let data = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
         let frames = try ValPreview.frames(data: data, count: valConfig.valCount)

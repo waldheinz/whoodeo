@@ -102,11 +102,13 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
 
         // Optimierer & Schedule
         int("steps", "steps", .optimizer, .always, "Schritte",
-            "Gesamtzahl der Optimierer-Schritte des Laufs; Fortsetzen trainiert bis dahin weiter", \.steps, 1...10_000_000),
+            "Gesamtzahl der Schritte; bei wsd: 0 oder weggelassen = ohne Ende, sonst Obergrenze, an der der Decay endet", \.steps, 0...10_000_000),
         float("lr", "lr", .optimizer, .always, "Lernrate",
               "Start-Lernrate (AdamW)", \.learningRate, 1e-8...1),
         choice("schedule", "schedule", .optimizer, .always, "LR-Verlauf",
-               "constant oder cosine (fällt über die Schritte auf 0)", \.schedule, ["constant", "cosine"]),
+               "constant, cosine (fällt über die Schritte auf 0) oder wsd (konstant, dann Decay per Kosinus auf 0)", \.schedule, ["constant", "cosine", "wsd"]),
+        int("decay_steps", "decay-steps", .optimizer, .always, "Decay-Schritte",
+            "Länge des wsd-Decay, 0 = 15 % der bisher gelaufenen Schritte; nur wsd", \.decaySteps, 0...1_000_000),
         int("batch", "batch", .optimizer, .always, "Batch",
             "Beispiele pro Mikro-Batch", \.batch, 1...64),
         int("grad_accum", "grad-accum", .optimizer, .always, "Gradient-Akkumulation",
@@ -155,7 +157,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         stringList("presets", "presets", .data, .always, "Presets",
                    "Degradations-Presets nach Name (auch mit *), leer = alle; whoodeo-train presets listet sie", \.presets),
         stringList("val_presets", "val-presets", .data, .always, "Val-Presets",
-                   "feste Preset-Liste der Validierung, damit Läufe vergleichbar bleiben", \.valPresets),
+                   "Degradations-Presets der Validierung (auch mit *), leer = die Trainings-Presets", \.valPresets),
         float("codec_unknown", "codec-unknown", .data, .always, "Codec unbekannt",
               "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“", \.codecUnknown, 0...1, only: "latent_up"),
         int("workers", "workers", .data, .always, "Prefetch-Threads",
@@ -369,6 +371,9 @@ nonisolated extension TrainConfig {
         {
             for spec in TrainParameterSpec.all {
                 if let value = object[spec.key] { spec.readJSON(&self, value) }
+            }
+            if let value = object["decay_start"], let start = TrainParameterSpec.intValue(value) {
+                decayStart = start
             }
         }
     }
