@@ -56,6 +56,7 @@ nonisolated final class Engine: @unchecked Sendable {
 
     func openModel(_ url: URL, condition: SourceCodec? = nil, done: @escaping (Result<PackageInfo, Error>) -> Void) {
         queue.async(qos: .userInitiated, flags: .enforceQoS) {
+            defer { MLXCache.releaseNow() }
             do {
                 let predictor = try Predictor(url: url)
                 if let condition { predictor.setCondition(condition) }
@@ -78,6 +79,7 @@ nonisolated final class Engine: @unchecked Sendable {
     func dropModel() {
         queue.async(qos: .userInitiated, flags: .enforceQoS) {
             self.predictor = nil
+            MLXCache.releaseNow()
         }
     }
 
@@ -130,7 +132,9 @@ nonisolated final class Engine: @unchecked Sendable {
             self.hold = true
             self.cancelExport = false
             self.lock.unlock()
+            MLXCache.beginWork()
             defer {
+                MLXCache.endWork()
                 self.lock.lock()
                 self.hold = false
                 let resume = self.wanted != nil && !self.busy
@@ -181,7 +185,9 @@ nonisolated final class Engine: @unchecked Sendable {
             self.hold = true
             self.cancelExport = false
             self.lock.unlock()
+            MLXCache.beginWork()
             defer {
+                MLXCache.endWork()
                 self.lock.lock()
                 self.hold = false
                 let resume = self.wanted != nil && !self.busy
@@ -261,6 +267,8 @@ nonisolated final class Engine: @unchecked Sendable {
     }
 
     private func drain() {
+        MLXCache.beginWork()
+        defer { MLXCache.endWork() }
         while true {
             lock.lock()
             if closing {

@@ -97,7 +97,6 @@ nonisolated final class SimpleSR: UpscaleNet {
         let stored = try loadArrays(url: url.appendingPathComponent("model.safetensors"))
         p = stored.mapValues { $0.asType(dtype) }
         eval(Array(p.values))
-        Memory.cacheLimit = 12 << 30
     }
 
     init(config: Config, weights: [String: MLXArray], dtype: DType) {

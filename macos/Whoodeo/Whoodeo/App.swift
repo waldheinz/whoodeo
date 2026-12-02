@@ -7,6 +7,7 @@ import SwiftUI
 @main
 struct Main {
     static func main() {
+        MLXCache.useAppLimit()
         let args = Array(CommandLine.arguments.dropFirst())
         if let command = args.first, command.hasPrefix("--") {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -219,6 +220,7 @@ nonisolated enum CLI {
                 index, decode, model, draw, total, 1000 / total, active, cache, peak
             ), stdout)
         }
+        MLXCache.releaseNow()
     }
 
     /// The newest playground pair on one picture (a video's middle frame), filled to each latent size.
@@ -332,6 +334,7 @@ nonisolated enum CLI {
             try TensorFile.write(URL(fileURLWithPath: paths[3]), shape: [1, 3, height, width], data: image)
             fputs("\(width)x\(height) → \(paths[3])\n", stdout)
         }
+        MLXCache.releaseNow()
     }
 
     private static func export(_ args: [String]) throws {
@@ -372,6 +375,7 @@ nonisolated enum CLI {
             cancelled: { false }
         )
         fputs("\nwrote \(count) \(paths[2])\n", stdout)
+        MLXCache.releaseNow()
     }
 
     /// Listed films keep the id they already have. Anything else uses the digest it would get when added.

@@ -78,9 +78,6 @@ nonisolated final class MLXAlignModel {
             throw CLIError("das MLX-Modell braucht 3 Bilder mit Feature-Ausrichtung (align.spynet, align.inner)")
         }
         eval(Array(p.values))
-        // MLX keeps freed GPU buffers for reuse, by default up to the memory limit. A 720p
-        // film left about 37 GB there. 12 GB costs a few percent at 720p and nothing below.
-        Memory.cacheLimit = 12 << 30
     }
 
     /// In-memory model for training or export, already in `dtype` except SPyNet (fp32).

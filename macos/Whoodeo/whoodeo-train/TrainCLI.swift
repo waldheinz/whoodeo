@@ -3,6 +3,7 @@ import Foundation
 @main
 enum TrainCLI {
     static func main() {
+        MLXCache.useTrainLimit()
         let args = Array(CommandLine.arguments.dropFirst())
         do {
             try run(args)

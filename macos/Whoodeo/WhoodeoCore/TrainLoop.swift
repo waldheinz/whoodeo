@@ -9,7 +9,10 @@ enum TrainLoop {
     @discardableResult
     static func run(db: WhoodeoDB, config raw: TrainConfig, resumeID: Int? = nil) throws -> TrainResult {
         let config = try raw.validated()
-        Memory.cacheLimit = 48 << 30
+        // Freed buffers held for reuse, not the training working set. 8 GB is
+        // enough to reuse allocations; a larger cache leaves too little Metal
+        // working set for a second MLX process on the same GPU.
+        MLXCache.useTrainLimit()
         seed(config.seed)
 
         let trainData = try TrainDataset(db: db, split: "train", config: config, seed: config.seed)
