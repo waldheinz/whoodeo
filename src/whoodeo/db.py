@@ -82,58 +82,6 @@ def load_rungs(conn):
     return rungs_of(data, "settings.rungs")
 
 
-def frame_ratio_columns(conn):
-    """True when degrade_presets has frame_ratio_num / frame_ratio_den (schema v3)."""
-    names = {row[1] for row in conn.execute("PRAGMA table_info(degrade_presets)")}
-    return "frame_ratio_num" in names and "frame_ratio_den" in names
-
-
-def load_degrade(conn, enabled_only=True):
-    """Shared scale / flags / pix_fmt and an ordered {name: ffmpeg_args} map."""
-    scale, flags, pix_fmt, variants, _ = load_degrade_ratios(conn, enabled_only)
-    return scale, flags, pix_fmt, variants
-
-
-def load_degrade_ratios(conn, enabled_only=True):
-    """Like load_degrade, plus {name: (frame_ratio_num, frame_ratio_den)}.
-
-    master_idx = (low_idx * num + den // 2) // den, and a low file has
-    expected_low_frames(master_frames, num, den) frames. A database without
-    the columns (schema v2) reads 1/1 for every preset.
-    """
-    ratio_sql = (
-        "frame_ratio_num, frame_ratio_den" if frame_ratio_columns(conn)
-        else "1 AS frame_ratio_num, 1 AS frame_ratio_den"
-    )
-    sql = (
-        f"SELECT name, ffmpeg_args, scale, scale_flags, pix_fmt, enabled, {ratio_sql} "
-        "FROM degrade_presets ORDER BY name"
-    )
-    rows = conn.execute(sql).fetchall()
-    if enabled_only:
-        rows = [row for row in rows if row["enabled"]]
-    if not rows:
-        raise SystemExit("no degrade presets in the database")
-    variants = {}
-    ratios = {}
-    metas = []
-    for row in rows:
-        num, den = row["frame_ratio_num"], row["frame_ratio_den"]
-        if not isinstance(num, int) or not isinstance(den, int) or num < 1 or den < 1:
-            raise SystemExit(f"degrade preset {row['name']}: bad frame_ratio {num!r}/{den!r}")
-        variants[row["name"]] = row["ffmpeg_args"]
-        ratios[row["name"]] = (num, den)
-        metas.append((row["scale"], row["scale_flags"], row["pix_fmt"]))
-    unique = set(metas)
-    if len(unique) != 1:
-        names = ", ".join(variants)
-        raise SystemExit(
-            f"selected degrade presets do not share scale/flags/pix_fmt: {names}"
-        )
-    scale, flags, pix_fmt = metas[0]
-    return scale, flags, pix_fmt, variants, ratios
-
-
 def expected_low_frames(master_frames, num=1, den=1):
     """Frames a low file must have for a master of master_frames frames."""
     return (master_frames * den) // num
@@ -186,23 +134,6 @@ def remember_master(conn, title, rung, rel_path, width, height, frames=None, ori
     ).fetchone()[0]
 
 
-def remember_variant(conn, title, rung, preset, rel_path):
-    row = conn.execute(
-        "SELECT m.id FROM source_masters m "
-        "JOIN sources s ON s.id = m.source_id "
-        "WHERE s.name = ? AND m.rung = ?",
-        (title, rung),
-    ).fetchone()
-    if row is None:
-        raise RuntimeError(f"{title}.{rung}: not in the database")
-    conn.execute(
-        "INSERT INTO source_variants(master_id, preset, rel_path, enabled) "
-        "VALUES(?, ?, ?, 1) "
-        "ON CONFLICT(master_id, preset) DO UPDATE SET rel_path = excluded.rel_path",
-        (row["id"], preset, rel_path),
-    )
-
-
 def list_masters(conn):
     """All masters with their source fields, for stats and encode planning."""
     return conn.execute(
@@ -214,15 +145,3 @@ def list_masters(conn):
         ORDER BY s.name, m.rung
         """
     ).fetchall()
-
-
-def listed_variants(conn, master_id):
-    return [
-        row["preset"]
-        for row in conn.execute(
-            "SELECT preset FROM source_variants WHERE master_id = ? ORDER BY preset",
-            (master_id,),
-        )
-    ]
-
-

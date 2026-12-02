@@ -21,18 +21,19 @@ struct TrainSample {
     var meta: TrainSampleMeta
 }
 
-/// Reads orig/low pairs from the catalog database, cuts 3-frame crops, and
-/// builds batches in the same [0, 1] NHWC layout as inference.
+/// Reads orig/low clip pairs from the catalog database, cuts 3-frame crops, and
+/// builds batches in the same [0, 1] NHWC layout as inference. A sample picks a
+/// preset uniformly, then a clip of that preset weighted by its frames.
 final class TrainDataset {
     let split: String
     let config: TrainConfig
     private let root: URL
-    private let pairs: [TrainingPair]
+    private let groups: [PresetGroup]
     private let seed: UInt64
     private let unknownChance: Float
     private var syncCursor: TrainCursor?
 
-    var count: Int { pairs.count }
+    var count: Int { groups.reduce(0) { $0 + $1.pairs.count } }
 
     init(db: WhoodeoDB, split: String, config: TrainConfig, seed: UInt64) throws {
         guard let root = try db.datasetRoot() else {
@@ -47,17 +48,12 @@ final class TrainDataset {
         var kept: [TrainingPair] = []
         var skipped = 0
         for pair in catalog {
-            let orig = root.appendingPathComponent(pair.origRelPath)
-            let low = root.appendingPathComponent(pair.lowRelPath)
-            if !FileManager.default.fileExists(atPath: orig.path) || !FileManager.default.fileExists(atPath: low.path) {
-                skipped += 1
-                continue
-            }
+            // Rows exist only for finished files (make-low records after the rename), so no file check here.
             if let crop = config.cropSize, pair.width < crop || pair.height < crop {
                 skipped += 1
                 continue
             }
-            if pair.frames < 1 || pair.frameRatioNum < 1 || pair.frameRatioDen < 1 {
+            if pair.frames < 1 || pair.frameCount < 1 || pair.frameRatioNum < 1 || pair.frameRatioDen < 1 {
                 skipped += 1
                 continue
             }
@@ -67,22 +63,27 @@ final class TrainDataset {
                         + "\(pair.preset) hat \(pair.frameRatioNum)/\(pair.frameRatioDen)"
                 )
             }
-            if (pair.frameRatioNum, pair.frameRatioDen) != (1, 1), pair.lowFrames(masterFrames: pair.frames) < config.inFrames {
+            if pair.lowFrames < config.inFrames {
                 skipped += 1
                 continue
             }
             kept.append(pair)
         }
+        for pattern in config.presets where !kept.contains(where: { fnmatch(pattern, $0.preset, 0) == 0 }) {
+            throw CLIError("Preset \(pattern) hat keine \(split)-Clips (whoodeo-train presets listet alle)")
+        }
         if kept.isEmpty {
             throw CLIError("keine \(split)-Paare für rungs \(config.rungs.joined(separator: ","))")
         }
-        self.pairs = kept
-        fputs("dataset \(split): \(kept.count) Paare, \(skipped) übersprungen\n", stderr)
+        self.groups = Dictionary(grouping: kept, by: \.preset).keys.sorted().map { name in
+            PresetGroup(pairs: kept.filter { $0.preset == name })
+        }
+        fputs("dataset \(split): \(kept.count) Clips in \(groups.count) Presets, \(skipped) übersprungen\n", stderr)
     }
 
     func makeCursor(seed: UInt64? = nil) -> TrainCursor {
         TrainCursor(
-            root: root, pairs: pairs, config: config,
+            root: root, groups: groups, config: config,
             unknownChance: unknownChance, split: split, seed: seed ?? self.seed
         )
     }
@@ -140,16 +141,16 @@ final class TrainDataset {
 /// One independent reader: own RNG and own FFmpeg handles (contexts are not thread-safe).
 final class TrainCursor {
     private let root: URL
-    private let pairs: [TrainingPair]
+    private let groups: [PresetGroup]
     private let config: TrainConfig
     private let unknownChance: Float
     private let split: String
     private var rng: SplitMix64
     private var handles = LRUHandleCache(limit: 8)
 
-    init(root: URL, pairs: [TrainingPair], config: TrainConfig, unknownChance: Float, split: String, seed: UInt64) {
+    init(root: URL, groups: [PresetGroup], config: TrainConfig, unknownChance: Float, split: String, seed: UInt64) {
         self.root = root
-        self.pairs = pairs
+        self.groups = groups
         self.config = config
         self.unknownChance = unknownChance
         self.split = split
@@ -190,35 +191,26 @@ final class TrainCursor {
     }
 
     private func nextSample() throws -> TrainSample? {
-        let pair = pairs[Int(rng.next() % UInt64(pairs.count))]
+        let group = groups[Int(rng.next() % UInt64(groups.count))]
+        let pair = group.pick(rng.next())
         let origURL = root.appendingPathComponent(pair.origRelPath)
         let lowURL = root.appendingPathComponent(pair.lowRelPath)
         let orig = try handles.open(origURL, frames: pair.frames)
-        // A low file of a non-1/1 preset has its own frame count (e.g. 2/1: floor(N / 2)).
-        let low = try handles.open(lowURL, frames: pair.lowFrames(masterFrames: pair.frames))
+        let low = try handles.open(lowURL, frames: pair.lowFrames)
+        // Interior low frames only, so all neighbours L[t±radius] are real, and every target
+        // M[target ..< target + outFrames] exists in the master. Low frame k of the clip
+        // trains against master frame startFrame + k·num/den (2 outputs on 2/1: M[2k], M[2k+1]).
         let radius = config.inFrames / 2
-        let t: Int      // center low frame
-        let target: Int // (first) master frame trained against L[t]
-        let window: [Int]
-        if (pair.frameRatioNum, pair.frameRatioDen) == (1, 1) {
-            let frames = min(orig.count, low.count, pair.frames)
-            if frames < 1 { return nil }
-            t = Int(rng.next() % UInt64(frames))
-            target = t
-            window = (-radius...radius).map { min(max(t + $0, 0), frames - 1) }
-        } else {
-            // Interior low frames only, so all neighbours L[t±radius] are real,
-            // and every target M[target ..< target + outFrames] must exist in the master.
-            // With 2 outputs on a 2/1 preset: L[k] = mix(M[2k], M[2k+1]) (tmix of n-1 and n, select odd n).
-            let masterCount = min(orig.count, pair.frames)
-            let first: (Int) -> Int = { [config] t in config.outFrames > 1 ? t * pair.frameRatioNum : pair.masterIndex(lowIndex: t) }
-            var lastLow = low.count - 1 - radius
-            while lastLow >= radius, first(lastLow) + config.outFrames - 1 > masterCount - 1 { lastLow -= 1 }
-            if lastLow < radius { return nil }
-            t = radius + Int(rng.next() % UInt64(lastLow - radius + 1))
-            target = first(t)
-            window = (-radius...radius).map { t + $0 }
+        let masterCount = min(orig.count, pair.frames)
+        let first: (Int) -> Int = { [config] t in
+            config.outFrames > 1 ? pair.startFrame + t * pair.frameRatioNum : pair.masterIndex(lowIndex: t)
         }
+        var lastLow = min(low.count, pair.lowFrames) - 1 - radius
+        while lastLow >= radius, first(lastLow) + config.outFrames - 1 > masterCount - 1 { lastLow -= 1 }
+        if lastLow < radius { return nil }
+        let t = radius + Int(rng.next() % UInt64(lastLow - radius + 1))
+        let target = first(t)
+        let window = (-radius...radius).map { t + $0 }
         var ox = 0, oy = 0, cropW = orig.width, cropH = orig.height
         if let crop = config.cropSize {
             guard let origin = randomOrigin(width: orig.width, height: orig.height, crop: crop, rng: &rng) else {
@@ -263,6 +255,28 @@ final class TrainCursor {
         let x = Int(rng.next() % UInt64(maxX + 1)) * 2
         let y = Int(rng.next() % UInt64(maxY + 1)) * 2
         return (x, y)
+    }
+}
+
+/// The clips of one preset; `pick` draws one weighted by its frame count.
+struct PresetGroup {
+    let pairs: [TrainingPair]
+    private let ends: [Int]
+
+    init(pairs: [TrainingPair]) {
+        self.pairs = pairs
+        var sum = 0
+        ends = pairs.map { sum += $0.frameCount; return sum }
+    }
+
+    func pick(_ random: UInt64) -> TrainingPair {
+        let r = Int(random % UInt64(ends.last!))
+        var lo = 0, hi = ends.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if ends[mid] > r { hi = mid } else { lo = mid + 1 }
+        }
+        return pairs[lo]
     }
 }
 

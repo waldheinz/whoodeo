@@ -3,9 +3,9 @@ import Foundation
 @main
 enum TrainCLI {
     static func main() {
-        MLXCache.useTrainLimit()
-        let args = Array(CommandLine.arguments.dropFirst())
+        var args = Array(CommandLine.arguments.dropFirst())
         do {
+            try applyProcessFlags(&args)
             try run(args)
         } catch {
             fputs("whoodeo-train: \(error.localizedDescription)\n", stderr)
@@ -21,6 +21,7 @@ enum TrainCLI {
           resume <run-id|name> [Optionen]   Lauf ab dem letzten Checkpoint fortsetzen
           tree                             Stammbaum der Läufe und Checkpoints
           models                           Modelle, die die App anzeigt
+          presets                          Degradations-Presets mit Beschreibung und vorhandener Menge
           checkpoint show|hide <ckpt-id>   Sichtbarkeit in der App umschalten
           checkpoint delete <ckpt-id> --yes Checkpoint und Dateien löschen
           checkpoint now [run-id|name]    Checkpoint im laufenden Training anfordern
@@ -35,6 +36,8 @@ enum TrainCLI {
           --label <text>     Anzeigename in der App, leer = vom Eltern-Lauf geerbt bzw. Lauf-Name
           --from <ckpt-id>   Fine-Tune von diesem Checkpoint (neuer Stammbaum-Ast)
           --spynet-lr <x>    absolute SPyNet-Lernrate statt --spynet-lr-scale
+          --cache-gb <n>     MLX-Puffercache in GiB [32]; Prozessoption, auch bei resume
+          --no-compile       Trainingsschritt ohne MLX-compile (Debugging); Prozessoption
 
         Architektur-Optionen gelten nur für einen neuen Lauf. Bei --from und resume kommen
         sie aus dem Eltern-Checkpoint bzw. dem Lauf. Alle anderen Optionen gehen auch bei resume.
@@ -84,6 +87,29 @@ enum TrainCLI {
         }
     }
 
+    /// `--cache-gb` and `--no-compile` are process options, not run parameters. Applied and
+    /// stripped here so start, resume and val-preview do not see an unknown flag.
+    private static func applyProcessFlags(_ args: inout [String]) throws {
+        if let index = args.firstIndex(of: "--no-compile") {
+            args.remove(at: index)
+            TrainLoop.compileSteps = false
+        }
+        guard let index = args.firstIndex(of: "--cache-gb") else {
+            MLXCache.useTrainLimit()
+            return
+        }
+        guard index + 1 < args.count else {
+            throw CLIError("--cache-gb braucht eine ganze Zahl ≥ 1")
+        }
+        let text = args[index + 1]
+        guard let gb = Int(text), gb >= 1 else {
+            throw CLIError("--cache-gb braucht eine ganze Zahl ≥ 1")
+        }
+        args.removeSubrange(index...index + 1)
+        MLXCache.trainLimit = gb << 30
+        MLXCache.useTrainLimit()
+    }
+
     static func run(_ args: [String]) throws {
         let command = args.first ?? "tree"
         let rest = Array(args.dropFirst())
@@ -100,6 +126,8 @@ enum TrainCLI {
             try printTree()
         case "models":
             try printModels()
+        case "presets":
+            try printPresets()
         case "checkpoint":
             try checkpoint(rest)
         case "stop":
@@ -280,6 +308,7 @@ enum TrainCLI {
         let lossFn = try TrainLoss(config: config)
         var valConfig = config
         valConfig.cropSize = nil
+        valConfig.presets = config.valPresets
         if let countOverride { valConfig.valCount = countOverride }
         let data = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
         let frames = try ValPreview.frames(data: data, count: valConfig.valCount)
@@ -375,6 +404,22 @@ enum TrainCLI {
         for child in node.children {
             try writeNode(child, indent: indent + "  ", db: db)
         }
+    }
+
+    static func printPresets() throws {
+        let db = try WhoodeoDB.openDefault()
+        let rows = try db.presetSummaries()
+        let width = max(rows.map(\.name.count).max() ?? 0, 6)
+        func pad(_ text: String, _ n: Int) -> String { text.padding(toLength: max(n, text.count), withPad: " ", startingAt: 0) }
+        print(pad("Preset", width) + "  Ratio  Codec  Clips  Master-Frames  Anteil  Beschreibung")
+        let total = try db.masterFrameTotal()
+        for row in rows {
+            let share = total > 0 ? 100 * Double(row.frames) / Double(total) : 0
+            let name = row.enabled ? row.name : row.name + " (aus)"
+            print(pad(name, width) + "  " + pad("\(row.num)/\(row.den)", 5) + "  " + pad(row.codec, 5) + "  "
+                + String(format: "%5d  %13d  %5.1f%%  ", row.clips, row.frames, share) + row.description)
+        }
+        print("\(total) Master-Frames insgesamt")
     }
 
     static func printModels() throws {

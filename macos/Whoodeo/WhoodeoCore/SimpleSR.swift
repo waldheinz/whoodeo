@@ -81,6 +81,9 @@ nonisolated final class SimpleSR: UpscaleNet {
     let config: Config
     let dtype: DType
     private(set) var p: [String: MLXArray]
+    /// Compiled forward for app inference, one function per input size.
+    /// `forward` / `callAsFunction` stay eager so the compiled training step can nest them.
+    private var compiledPredict: [FrameSize: (MLXArray) -> MLXArray] = [:]
 
     var inFrames: Int { config.in_frames }
     var outFrames: Int { config.out_frames ?? 1 }
@@ -137,6 +140,7 @@ nonisolated final class SimpleSR: UpscaleNet {
 
     func replaceWeights(_ weights: [String: MLXArray]) {
         p = weights
+        compiledPredict = [:]
     }
 
     /// 3×3 or 1×1 conv (size from the weight), same padding.
@@ -218,7 +222,17 @@ nonisolated final class SimpleSR: UpscaleNet {
 
     func predict(stack: [Float], width: Int, height: Int, condition: [Float], frames: FrameKeys?) -> [Float] {
         let low = MLXArray(stack, [1, 3 * config.in_frames, height, width]).transposed(0, 2, 3, 1)
-        let out = clip(self(low), min: Float(0), max: Float(1)).transposed(0, 3, 1, 2)
-        return out.asArray(Float.self)
+        let key = FrameSize(width: width, height: height)
+        let run: (MLXArray) -> MLXArray
+        if let held = compiledPredict[key] {
+            run = held
+        } else {
+            let compiled = compile { (low: MLXArray) in
+                clip(self(low), min: Float(0), max: Float(1)).transposed(0, 3, 1, 2)
+            }
+            compiledPredict[key] = compiled
+            run = compiled
+        }
+        return run(low).asArray(Float.self)
     }
 }

@@ -1,36 +1,20 @@
 """Write training videos.
 
 `whoodeo-make-low import` writes a source into the orig folder and records
-it in the Whoodeo SQLite database. The rungs are pixel
-budgets. A source larger than a rung is encoded down to it, 10-bit 4:4:4
-HEVC with a short closed GOP, so training seeks stay cheap. A source that
-already sits on a rung is remuxed as it is: the video bitstream stays, and
-the audio is dropped. Smaller rungs are still encoded from that same
-source. Nothing is upscaled. The file is <title>.<rung>.mkv. Low variants
-come from the `degrade_presets` table and are written unless `--no-degrade`
-is set, under the same filename. One master is finished, variants included,
-before the next master starts. The missing variants of a master come
-from one ffmpeg run: the master is decoded and scaled once, and each
-variant encodes its own copy of those frames.
+it in the Whoodeo SQLite database. The rungs are pixel budgets. A source
+larger than a rung is encoded down to it, 10-bit 4:4:4 HEVC with a short
+closed GOP, so training seeks stay cheap. A source that already sits on a
+rung is remuxed as it is: the video bitstream stays, and the audio is
+dropped. Smaller rungs are still encoded from that same source. Nothing is
+upscaled. The file is <title>.<rung>.mkv. `whoodeo-make-low masters` writes
+the rungs that the stored origin files can still supply.
 
-The plain command writes the missing variants of masters already in the
-database. With no filenames it also encodes any rung the stored origin
-file can still supply, and degrades that master before the next one.
-Variant directories live under the low root. An existing low file is kept
-without probing. `--verify` checks the frame count and re-encodes a file
-that does not match the preset ratio. `--dry-run` prints each encode or
-remux the command would start and writes nothing.
-
-`whoodeo-make-low stats` prints one row per master size. A film is a master
-that already has a low file. Pairs count finished files from the enabled
-degrade presets, and frames are that master's frame count once.
+The plain command writes low clips of the masters, breadth first (see
+lows.py). `whoodeo-make-low stats` prints the material per preset.
 """
 
 import argparse
 import json
-import math
-import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -38,15 +22,13 @@ import sys
 import time
 from pathlib import Path
 
-from whoodeo import db
+from whoodeo import db, lows
 from whoodeo.library import (
     master_filename,
     plan_masters,
     picture_size,
-    split_master_filename,
 )
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".avi", ".webm"}
-WEBM_CODECS = {"vp8", "vp9", "libvpx", "libvpx-vp9", "av1", "libaom-av1", "libsvtav1"}
 MASTER_PIX_FMT = "yuv444p10le"
 # No preset: x265 medium. CRF 12 is the quality knob. psy stays at x265's default.
 # bframes=0 keeps encode order equal to display order. It does not repair
@@ -61,48 +43,6 @@ HDR_TRANSFER = {"smpte2084", "arib-std-b67"}
 HDR_PRIMARIES = {"bt2020"}
 HDR_MATRIX = {"bt2020nc", "bt2020c", "bt2020ncl"}
 INTERLACED = {"tt", "bb", "tb", "bt"}
-# Preset name → (frame_ratio_num, frame_ratio_den) from degrade_presets.
-# A low file of a master with N frames has N * den // num frames, and low
-# frame k trains against master frame (k * num + den // 2) // den. Presets
-# not listed here are 1/1.
-FRAME_RATIOS = {}
-
-
-def frame_ratio(variant):
-    return FRAME_RATIOS.get(variant, (1, 1))
-
-
-def expected_low_frames(variant, master_frames):
-    num, den = frame_ratio(variant)
-    return db.expected_low_frames(master_frames, num, den)
-
-
-def describe_frames(variant, master_frames):
-    num, den = frame_ratio(variant)
-    expected = db.expected_low_frames(master_frames, num, den)
-    if (num, den) == (1, 1):
-        return str(expected)
-    return f"{expected} (= {master_frames} * {den} // {num})"
-
-
-def scaled_frame_rate(master_rate, variant):
-    """Output (num, den) for a non-1:1 preset, else None.
-
-    A low file of a master with rate R and frame ratio num/den holds
-    master_frames * den // num frames, so its constant frame rate is
-    R * den / num. encode_variants uses this both as -r and as a trailing
-    setpts so the MKV header (r_frame_rate, avg_frame_rate, DefaultDuration)
-    matches the packet timestamps, instead of inheriting the master's rate
-    through -fps_mode passthrough.
-    """
-    num, den = frame_ratio(variant)
-    if (num, den) == (1, 1):
-        return None
-    rate_num, rate_den = master_rate
-    out_num = rate_num * den
-    out_den = rate_den * num
-    g = math.gcd(out_num, out_den)
-    return out_num // g, out_den // g
 
 
 # ffprobe matrix name → colorspace filter `all`/`iall` value.
@@ -137,7 +77,6 @@ def open_store(args):
         if low.exists():
             low = low.resolve()
     return conn, root, orig, low
-
 
 
 FFMPEG = ["ffmpeg", "-hide_banner", "-nostats", "-loglevel", "error"]
@@ -335,69 +274,6 @@ def say(message, verbose=True):
         print(message, flush=True)
 
 
-def db_remember_variant(conn, title, rung, preset, filename):
-    db.remember_variant(conn, title, rung, preset, f"low/{preset}/{filename}")
-    conn.commit()
-
-
-def select_variants(variants, text):
-    if text is None:
-        selected = list(variants.items())
-    else:
-        names = [part.strip() for part in text.split(",") if part.strip()]
-        if not names:
-            raise SystemExit("--variants is empty")
-        missing = [name for name in names if name not in variants]
-        if missing:
-            raise SystemExit("unknown variant: " + ", ".join(missing))
-        selected = [(name, variants[name]) for name in names]
-    for name, args in selected:
-        try:
-            split_variant_vf(args)
-        except ValueError as exc:
-            raise SystemExit(f"variant {name}: {exc}") from exc
-    return selected
-
-
-def codec_of(args):
-    tokens = shlex.split(args)
-    for flag in ("-c:v", "-codec:v"):
-        if flag in tokens:
-            index = tokens.index(flag)
-            if index + 1 < len(tokens):
-                return tokens[index + 1]
-    return None
-
-
-def split_variant_vf(args):
-    """Pull an optional -vf / -filter:v out of a variant argument string.
-
-    Returns (filter or None, remaining encoder tokens). Existing variants
-    without a filter are unchanged.
-    """
-    tokens = shlex.split(args)
-    vf = None
-    rest = []
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token in ("-vf", "-filter:v"):
-            if index + 1 >= len(tokens):
-                raise ValueError(f"{token} is missing its filter")
-            if vf is not None:
-                raise ValueError("only one -vf is allowed")
-            vf = tokens[index + 1]
-            if not vf.strip():
-                raise ValueError("-vf is empty")
-            if vf.count("[") != vf.count("]"):
-                raise ValueError("-vf has unbalanced '[' / ']'")
-            index += 2
-            continue
-        rest.append(token)
-        index += 1
-    return vf, rest
-
-
 def run_probe(args):
     result = subprocess.run(
         ["ffprobe", "-v", "error", *args],
@@ -516,204 +392,6 @@ def has_audio(path):
         str(path),
     ])
     return bool(text)
-
-
-def encode_variants(src, low_dir, jobs, scale, scale_flags, pix_fmt, force, strict, verbose=True, verify=False):
-    """Write several low variants of one master from a single decode.
-
-    jobs is a list of (variant, ffmpeg_args). The master is decoded and scaled
-    once, split, and each copy is encoded to its own file. A variant may
-    include -vf, which runs after the shared scale. Return a dict from
-    variant to its frame count, -1 when ignored or kept without probing,
-    None on failure.
-    """
-    name = src.name
-    results = {}
-    todo = []
-    for variant, ffmpeg_args in jobs:
-        label = f"{variant}/{name}"
-        if src.suffix.lower() not in VIDEO_EXTS:
-            if strict:
-                print(f"skip {label}: train does not read this extension", file=sys.stderr)
-                results[variant] = None
-            else:
-                results[variant] = -1
-            continue
-        codec = codec_of(ffmpeg_args)
-        if src.suffix.lower() == ".webm" and codec not in WEBM_CODECS:
-            print(
-                f"skip {label}: webm cannot hold codec {codec or '(unset)'}",
-                file=sys.stderr,
-            )
-            results[variant] = None if strict else -1
-            continue
-        out = low_dir / variant / name
-        if out.exists() and not force:
-            if not verify:
-                say(f"keep {label}", verbose)
-                results[variant] = -1
-                continue
-            try:
-                kept = header_frame_count(out)
-                if kept is None:
-                    kept = packets_of(out)
-            except RuntimeError as exc:
-                print(f"{label}: {exc}", file=sys.stderr)
-                results[variant] = None
-                continue
-            # A preset whose frame ratio is not 1/1 may have an older 1/1 file
-            # on disk (written before the ratio was set). That file is stale.
-            if frame_ratio(variant) != (1, 1):
-                try:
-                    master_frames = header_frame_count(src)
-                    if master_frames is None:
-                        master_frames = packets_of(src)
-                except RuntimeError as exc:
-                    print(f"{label}: {exc}", file=sys.stderr)
-                    results[variant] = None
-                    continue
-                if kept != expected_low_frames(variant, master_frames):
-                    say(
-                        f"stale {label}: {kept} frames, expected "
-                        f"{describe_frames(variant, master_frames)}; re-encode",
-                        verbose,
-                    )
-                    todo.append((variant, ffmpeg_args, out))
-                    continue
-            say(f"keep {label}", verbose)
-            results[variant] = kept
-            continue
-        todo.append((variant, ffmpeg_args, out))
-    if not todo:
-        return results
-
-    def fail_all(message):
-        for variant, _, _ in todo:
-            print(f"{variant}/{name}: {message}", file=sys.stderr)
-            results[variant] = None
-        return results
-
-    sar = sample_aspect(src)
-    if not square_pixels(sar):
-        return fail_all(f"sample aspect ratio {sar}; stored pixels are not square")
-    width, height = size_of(src)
-    if width % (scale * 2) or height % (scale * 2):
-        return fail_all(
-            f"master is {width}x{height}. Both sides must be divisible by "
-            f"{scale * 2} so the 1/{scale} frame is even."
-        )
-    low_w = width // scale
-    low_h = height // scale
-
-    count = len(todo)
-    try:
-        master_rate, _ = video_timing(src)
-    except RuntimeError as exc:
-        return fail_all(str(exc))
-
-    split_labels = []
-    branches = []
-    encoder_args = []
-    output_rates = []
-    for index, (variant, ffmpeg_args, out) in enumerate(todo):
-        try:
-            vf, rest = split_variant_vf(ffmpeg_args)
-        except ValueError as exc:
-            return fail_all(str(exc))
-        encoder_args.append(rest)
-        rate = scaled_frame_rate(master_rate, variant)
-        output_rates.append(rate)
-        # Non-1:1 filters keep fewer frames but, with passthrough, would
-        # leave the master's r_frame_rate in the MKV header. setpts plus
-        # -r/-fps_mode cfr writes a constant rate that matches the new
-        # spacing without dropping or duplicating a frame. 1:1 variants
-        # stay on passthrough so existing timestamps are left alone.
-        retimestamp = (
-            f"setpts=N/({rate[0]}/{rate[1]}*TB)" if rate is not None else None
-        )
-        if vf or retimestamp:
-            scoped = re.sub(r"\[([A-Za-z0-9_]+)\]", rf"[b{index}_\1]", vf) if vf else ""
-            filt = ",".join(part for part in (scoped, retimestamp) if part)
-            split_labels.append(f"[s{index}]")
-            branches.append(f"[s{index}]{filt}[v{index}]")
-        else:
-            split_labels.append(f"[v{index}]")
-    graph = (
-        f"[0:v:0]scale={low_w}:{low_h}:flags={scale_flags},"
-        f"split={count}{''.join(split_labels)}"
-    )
-    if branches:
-        graph += ";" + ";".join(branches)
-    outputs = []
-    temps = []
-    for index, ((variant, ffmpeg_args, out), rest, rate) in enumerate(
-        zip(todo, encoder_args, output_rates)
-    ):
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(f"{out.stem}.partial{out.suffix}")
-        tmp.unlink(missing_ok=True)
-        temps.append(tmp)
-        say(f"encode {variant}/{name}  {width}x{height} -> {low_w}x{low_h}  {ffmpeg_args}", verbose)
-        rate_args = (
-            ["-r", f"{rate[0]}/{rate[1]}", "-fps_mode", "cfr"]
-            if rate is not None else
-            ["-fps_mode", "passthrough"]
-        )
-        outputs += [
-            "-map", f"[v{index}]", "-an",
-            *rest,
-            "-pix_fmt", pix_fmt,
-            *rate_args,
-            str(tmp),
-        ]
-    command = [
-        *FFMPEG,
-        "-i", str(src),
-        "-filter_complex", graph,
-        *outputs,
-    ]
-    result = run_ffmpeg(command, name)
-    if result.returncode != 0:
-        for tmp in temps:
-            tmp.unlink(missing_ok=True)
-        return fail_all("ffmpeg failed")
-
-    try:
-        in_packets = packets_of(src)
-    except RuntimeError as exc:
-        for tmp in temps:
-            tmp.unlink(missing_ok=True)
-        return fail_all(str(exc))
-    for (variant, _, out), tmp in zip(todo, temps):
-        label = f"{variant}/{name}"
-        try:
-            out_size = size_of(tmp)
-            out_packets = packets_of(tmp)
-            audio = has_audio(tmp)
-        except RuntimeError as exc:
-            tmp.unlink(missing_ok=True)
-            print(f"{label}: {exc}", file=sys.stderr)
-            results[variant] = None
-            continue
-        problem = None
-        if out_size != (low_w, low_h):
-            problem = f"output is {out_size[0]}x{out_size[1]}, expected {low_w}x{low_h}"
-        elif out_packets != expected_low_frames(variant, in_packets):
-            problem = (
-                f"{in_packets} input frames, {out_packets} output frames, "
-                f"expected {describe_frames(variant, in_packets)}"
-            )
-        elif audio:
-            problem = "output still has audio"
-        if problem:
-            tmp.unlink(missing_ok=True)
-            print(f"{label}: {problem}", file=sys.stderr)
-            results[variant] = None
-            continue
-        tmp.replace(out)
-        say(f"wrote {out}  {low_w}x{low_h}  {out_packets} frames", verbose)
-        results[variant] = out_packets
-    return results
 
 
 def probe_video(path):
@@ -1381,682 +1059,109 @@ def prepare_import(src, orig_dir, rungs, conn, dry_run=False, force=False):
     return title, planned, probed
 
 
-def planned_geometry(item, probed):
-    """Size a master would have before its file exists.
-
-    An encode is square pixels at the planned size. A remux keeps the source.
-    """
-    _rung, out_w, out_h, kind = item
-    if kind == "encode":
-        return (out_w, out_h)
-    return (
-        probed["width"],
-        probed["height"],
-        stream_text(probed["stream"], "sample_aspect_ratio") or None,
-    )
-
-
-def list_low_encodes(src, low_dir, selected, scale, force, strict, geometry, master_frames=None, verify=False):
-    """Print each low encode that would be started. Write nothing.
-
-    `geometry` is None to measure an existing master, or the size a missing
-    master would have. Return False when an encode would be refused.
-    """
-    failed = False
-    measured = None
-    for variant, ffmpeg_args in selected:
-        name = src.name
-        label = f"{variant}/{name}"
-        if src.suffix.lower() not in VIDEO_EXTS:
-            if strict:
-                print(f"skip {label}: train does not read this extension", file=sys.stderr)
-                failed = True
-            continue
-        codec = codec_of(ffmpeg_args)
-        if src.suffix.lower() == ".webm" and codec not in WEBM_CODECS:
-            print(
-                f"skip {label}: webm cannot hold codec {codec or '(unset)'}",
-                file=sys.stderr,
-            )
-            if strict:
-                failed = True
-            continue
-        low_path = low_dir / variant / name
-        if low_path.is_file() and not force and not low_is_stale(low_path, src, variant, master_frames=master_frames, verify=verify):
-            continue
-        if measured is None:
-            if geometry is None:
-                width, height = size_of(src)
-                sar = sample_aspect(src)
-            else:
-                width, height = geometry[0], geometry[1]
-                sar = geometry[2] if len(geometry) > 2 else None
-            measured = (width, height, sar)
-        width, height, sar = measured
-        if not square_pixels(sar):
-            print(
-                f"{label} has sample aspect ratio {sar}; stored pixels are not square",
-                file=sys.stderr,
-            )
-            failed = True
-            continue
-        if width % (scale * 2) or height % (scale * 2):
-            print(
-                f"{label} is {width}x{height}. Both sides must be divisible by "
-                f"{scale * 2} so the 1/{scale} frame is even.",
-                file=sys.stderr,
-            )
-            failed = True
-            continue
-        low_w = width // scale
-        low_h = height // scale
-        print(
-            f"encode {label}  {width}x{height} -> {low_w}x{low_h}  {ffmpeg_args}",
-            flush=True,
-        )
-    return not failed
-
-
-def low_is_stale(low_path, master_path, variant, master_frames=None, verify=False):
-    """True when an existing low file does not match the preset frame ratio.
-
-    Without verify, an existing file is trusted and not probed. With verify,
-    uses the container header (and optional known master frame count) so a
-    plan or dry-run does not have to read every packet on a network disk.
-    """
-    if not verify or frame_ratio(variant) == (1, 1):
-        return False
-    if not low_path.is_file():
-        return True
-    if master_frames is None and master_path is not None and Path(master_path).is_file():
-        master_frames = header_frame_count(master_path)
-    if not isinstance(master_frames, int) or master_frames < 1:
-        return True
-    kept = header_frame_count(low_path)
-    if kept is None:
-        return True
-    return kept != expected_low_frames(variant, master_frames)
-
-
-def pending_jobs(src, low_dir, selected, force, master_frames=None, verify=False):
-    """Variant encodes still needed for this master."""
-    jobs = []
-    for variant, ffmpeg_args in selected:
-        out = low_dir / variant / src.name
-        if force or not out.is_file() or low_is_stale(out, src, variant, master_frames=master_frames, verify=verify):
-            jobs.append((variant, ffmpeg_args))
-    return jobs
-
-
-def degrade_master(
-    src, low_dir, selected, scale, flags, pix_fmt, force, strict, conn,
-    dry_run=False, geometry=None, unlisted=False, verbose=True, verify=False,
-):
-    """Write the selected lows of one master and record them. Return False on failure.
-
-    `dry_run` only prints the encode lines. `geometry` is the size of a master
-    that is not on disk yet. `unlisted` allows an on-disk file the database
-    does not name yet; a real run would record it before degrading.
-    """
-    parts = split_master_filename(src.name)
-    if parts is None:
-        print(f"{src.name}: expected <title>.<rung>.mkv", file=sys.stderr)
-        return False
-    title, rung = parts
-    source = source_record(conn, title)
-    master = None
-    if source is not None:
-        master = conn.execute(
-            "SELECT id, width, height FROM source_masters "
-            "WHERE source_id = ? AND rung = ?",
-            (source["id"], rung),
-        ).fetchone()
-    if master is None:
-        if not (dry_run and (geometry is not None or unlisted)):
-            print(f"{src.name}: not in the database", file=sys.stderr)
-            return False
-    if dry_run:
-        master_frames = source["frames"] if source is not None else None
-        return list_low_encodes(
-            src, low_dir, selected, scale, force, strict, geometry,
-            master_frames=master_frames, verify=verify,
-        )
-    failed = False
-    jobs = []
-    for variant, ffmpeg_args in selected:
-        low_path = low_dir / variant / src.name
-        master_frames = source["frames"] if source is not None else None
-        if low_path.is_file() and not force and not low_is_stale(low_path, src, variant, master_frames=master_frames, verify=verify):
-            say(f"keep {variant}/{src.name}", verbose)
-            try:
-                db_remember_variant(conn, title, rung, variant, src.name)
-            except RuntimeError as exc:
-                print(f"{variant}/{src.name}: {exc}", file=sys.stderr)
-            continue
-        jobs.append((variant, ffmpeg_args))
-    encoded = encode_variants(
-        src, low_dir, jobs, scale, flags, pix_fmt, force, strict, verbose=verbose,
-        verify=verify,
-    ) if jobs else {}
-    source = source_record(conn, title)
-    if master is None and source is not None:
-        master = conn.execute(
-            "SELECT id, width, height FROM source_masters "
-            "WHERE source_id = ? AND rung = ?",
-            (source["id"], rung),
-        ).fetchone()
-    for variant, _ in jobs:
-        low_path = low_dir / variant / src.name
-        frames = encoded.get(variant)
-        if frames is None:
-            failed = True
-            continue
-        if frames < 0:
-            continue
-        master_frames = source["frames"] if source is not None else None
-        if not isinstance(master_frames, int) or frames != expected_low_frames(variant, master_frames):
-            expected = (
-                describe_frames(variant, master_frames)
-                if isinstance(master_frames, int) else "?"
-            )
-            print(
-                f"{variant}/{src.name}: {frames} frames, database says "
-                f"{master_frames} master frames, expected {expected}",
-                file=sys.stderr,
-            )
-            failed = True
-            continue
-        try:
-            low_w, low_h = picture_size(low_path)
-        except RuntimeError as exc:
-            print(f"{variant}/{src.name}: {exc}", file=sys.stderr)
-            failed = True
-            continue
-        width = master["width"] if master is not None else None
-        height = master["height"] if master is not None else None
-        if width != low_w * scale or height != low_h * scale:
-            print(
-                f"{variant}/{src.name} is {low_w}x{low_h}, "
-                f"orig is {width}x{height}, "
-                f"expected exactly {scale}x",
-                file=sys.stderr,
-            )
-            failed = True
-            continue
-        try:
-            db_remember_variant(conn, title, rung, variant, src.name)
-        except RuntimeError as exc:
-            print(f"{variant}/{src.name}: {exc}", file=sys.stderr)
-            failed = True
-    return not failed
-
-
-def plan_title(conn, title, orig_dir, rungs, low_dir, selected, force, verify=False):
-    """Work still needed for one title.
-
-    Returns (steps, skipped, warnings, failed, record). `steps` need encoding
-    (and maybe a new master). `record` are unlisted existing masters that
-    only need a database row. `warnings` are messages to print.
-    """
-    source = source_record(conn, title)
-    if source is None:
-        return [], 0, [], False, []
-    warnings = []
-    failed = False
-    planned = []
-    src = None
-    probed = None
-    origin = source["origin_path"]
-    if origin:
-        src = Path(origin)
-        if not src.is_file():
-            warnings.append(f"{title}: origin is gone, masters stay")
-        else:
-            probed = inspect_source(src)
-            if probed is None:
-                failed = True
-            else:
-                planned = plan_masters(*probed["display"], rungs)
-    db_masters = {row["rung"]: row for row in masters_for_title(conn, title)}
-    steps = []
-    skipped = 0
-    seen = set()
-    planned_rungs = {item[0] for item in planned}
-    record = []
-
-    def job_count(path, assume_all=False):
-        if assume_all or not path.is_file():
-            return len(selected)
-        return len(pending_jobs(path, low_dir, selected, force, master_frames=source["frames"], verify=verify))
-
-    for item in planned:
-        rung = item[0]
-        path = orig_dir / master_filename(title, rung)
-        if not path.is_file():
-            continue
-        unlisted = rung not in db_masters
-        jobs = job_count(path)
-        if unlisted:
-            record.append((path, item, src, probed))
-        if jobs:
-            steps.append({
-                "name": path.name,
-                "path": path,
-                "jobs": jobs,
-                "produce": None,
-                "unlisted": unlisted,
-                "item": item,
-                "src": src,
-                "probed": probed,
-            })
-        else:
-            skipped += 1
-        seen.add(rung)
-    for rung in db_masters:
-        if rung in seen or rung in planned_rungs:
-            continue
-        path = orig_dir / master_filename(title, rung)
-        if not path.is_file():
-            warnings.append(f"skip {path.name}: file missing")
-            failed = True
-            continue
-        seen.add(rung)
-        jobs = job_count(path)
-        if jobs:
-            steps.append({
-                "name": path.name,
-                "path": path,
-                "jobs": jobs,
-                "produce": None,
-                "unlisted": False,
-                "item": None,
-                "src": src,
-                "probed": probed,
-            })
-        else:
-            skipped += 1
-    for item in planned:
-        rung = item[0]
-        if rung in seen:
-            continue
-        path = orig_dir / master_filename(title, rung)
-        if src is None or probed is None:
-            warnings.append(f"skip {path.name}: file missing")
-            failed = True
-            continue
-        steps.append({
-            "name": path.name,
-            "path": path,
-            "jobs": job_count(path, assume_all=True),
-            "produce": item,
-            "unlisted": False,
-            "item": item,
-            "src": src,
-            "probed": probed,
-        })
-    return steps, skipped, warnings, failed, record
-
-
-def execute_title(
-    conn, title, plan, orig_dir, low_dir, selected,
-    scale, flags, pix_fmt, force, strict, dry_run=False, verbose=True, progress=None,
-    verify=False,
-):
-    """Run a plan from plan_title. Return False when a step fails."""
-    steps, _skipped, warnings, failed, record = plan
-    for message in warnings:
-        print(message, file=sys.stderr)
-    for _path, item, src, probed in record:
-        if dry_run:
-            continue
-        _names, one_failed = produce_planned(
-            src, title, [item], probed, orig_dir, False, conn,
-            dry_run=False, verbose=verbose,
-        )
-        failed = failed or one_failed
-    for step in steps:
-        if progress is not None:
-            progress.start_item(step["name"], step["jobs"])
-        path = step["path"]
-        if step["produce"] is not None:
-            names, one_failed = produce_planned(
-                step["src"], title, [step["produce"]], step["probed"],
-                orig_dir, False, conn, dry_run=dry_run, verbose=verbose,
-            )
-            failed = failed or one_failed
-            ready = path.name in names and (path.is_file() or dry_run)
-            if one_failed or not ready:
-                if not path.is_file() and not dry_run:
-                    print(f"skip {path.name}: file missing", file=sys.stderr)
-                    failed = True
-                if progress is not None:
-                    progress.advance()
-                continue
-        geometry = None
-        if dry_run and not path.is_file() and step["item"] is not None and step["probed"] is not None:
-            geometry = planned_geometry(step["item"], step["probed"])
-        ok = degrade_master(
-            path, low_dir, selected, scale, flags, pix_fmt,
-            force, strict, conn,
-            dry_run=dry_run, geometry=geometry, unlisted=step["unlisted"],
-            verbose=verbose, verify=verify,
-        )
-        failed = failed or not ok
-        if progress is not None:
-            progress.advance()
-    return not failed
-
-
-def library_stats_from_db(conn, orig_dir, low_dir):
-    """Ready films grouped by master size, plus masters that are not ready."""
-    scale, _, _, variants, ratios = db.load_degrade_ratios(conn, enabled_only=True)
-    FRAME_RATIOS.update(ratios)
-    recipe = list(variants)
-    groups = {}
-    gaps = []
-    for row in db.list_masters(conn):
-        if not row["source_enabled"]:
-            continue
-        name = master_filename(row["name"], row["rung"])
-        frames = row["frames"]
-        width = row["width"]
-        height = row["height"]
-        if not isinstance(frames, int) or frames < 1:
-            gaps.append(("skip", name, "missing frames"))
-            continue
-        if not isinstance(width, int) or width < 1 or not isinstance(height, int) or height < 1:
-            gaps.append(("skip", name, "missing size"))
-            continue
-        listed = db.listed_variants(conn, row["master_id"])
-        if not (orig_dir / name).is_file():
-            gaps.append(("no master", name, None))
-            continue
-        present = [variant for variant in recipe if (low_dir / variant / name).is_file()]
-        other = [
-            variant for variant in listed
-            if variant not in variants and (low_dir / variant / name).is_file()
-        ]
-        if not present and not other:
-            gaps.append(("no low", name, None))
-            continue
-        bucket = groups.setdefault((width, height), {"films": 0, "pairs": 0, "frames": 0})
-        bucket["films"] += 1
-        bucket["pairs"] += len(present)
-        bucket["frames"] += frames
-        missing = [variant for variant in recipe if variant not in present]
-        if missing:
-            gaps.append(("incomplete", name, (len(present), len(recipe), missing)))
-    rows = []
-    for (width, height), bucket in groups.items():
-        rows.append({
-            "width": width,
-            "height": height,
-            "low_w": width // scale,
-            "low_h": height // scale,
-            "films": bucket["films"],
-            "pairs": bucket["pairs"],
-            "frames": bucket["frames"],
-        })
-    rows.sort(key=lambda row: (row["width"] * row["height"], row["width"]), reverse=True)
-    return recipe, rows, gaps
-
-
-def format_stats(recipe, rows, gaps):
-    """The size table, then any master that is not fully degraded."""
-    lines = ["degrade  " + " ".join(recipe)]
-    headers = ("master", "low", "films", "pairs", "frames")
-    body = [
-        (
-            f"{row['width']}x{row['height']}",
-            f"{row['low_w']}x{row['low_h']}",
-            str(row["films"]),
-            str(row["pairs"]),
-            f"{row['frames']:,}",
-        )
-        for row in rows
-    ]
-    widths = [len(cell) for cell in headers]
-    for cells in body:
-        for index, cell in enumerate(cells):
-            widths[index] = max(widths[index], len(cell))
-    numeric = {2, 3, 4}
-
-    def emit(cells):
-        parts = []
-        for index, cell in enumerate(cells):
-            if index in numeric:
-                parts.append(cell.rjust(widths[index]))
-            else:
-                parts.append(cell.ljust(widths[index]))
-        lines.append("  ".join(parts).rstrip())
-
-    emit(headers)
-    for cells in body:
-        emit(cells)
-    for kind, name, detail in gaps:
-        if kind == "incomplete":
-            have, total, missing = detail
-            lines.append(
-                f"incomplete {name}: {have}/{total}, missing {', '.join(missing)}"
-            )
-        elif kind == "skip":
-            lines.append(f"skip {name}: {detail}")
-        else:
-            lines.append(f"{kind} {name}")
-    return "\n".join(lines) + "\n"
-
-
-def sources_from_args(orig_dir, names):
-    if not names:
-        found = sorted(
-            path for path in orig_dir.iterdir()
-            if path.is_file() and path.suffix.lower() in VIDEO_EXTS
-        )
-        if not found:
-            raise SystemExit(f"no videos in {orig_dir}")
-        return found, False
-    sources = []
-    for name in names:
-        path = Path(name)
-        if not path.is_absolute():
-            path = orig_dir / path
-        path = path.resolve()
-        if not path.is_file():
-            raise SystemExit(f"no video: {path}")
-        if path.parent != orig_dir:
-            raise SystemExit(f"{path} is not in {orig_dir}")
-        sources.append(path)
-    return sources, True
-
-
-def enabled_title_names(conn):
-    return [
-        row[0]
-        for row in conn.execute(
-            "SELECT name FROM sources WHERE enabled = 1 ORDER BY name"
-        )
-    ]
-
-
-def parse_args(argv):
-    parser = argparse.ArgumentParser(
-        description="encode half-resolution variants of database masters, "
-        "finishing one master before the next. "
-        "`whoodeo-make-low import` writes a source into orig first. "
-        "`whoodeo-make-low stats` prints masters grouped by size",
-    )
-    add_db_option(parser)
-    parser.add_argument("--variants", help="comma-separated names from the database degrade presets; default is all enabled presets")
-    parser.add_argument("-o", "--orig", type=Path, default=None, help="master videos (default: dataset_root/orig from the database)")
-    parser.add_argument("-l", "--low", type=Path, default=None, help="degraded variants (default: dataset_root/low from the database)")
-    parser.add_argument("-f", "--force", action="store_true", help="replace an existing low video")
-    parser.add_argument(
-        "-n", "--dry-run", action="store_true",
-        help="list each encode or remux that would be written, and write nothing",
-    )
-    parser.add_argument(
-        "--verify", action="store_true",
-        help="probe existing low files and re-encode those whose frame count does not match the preset ratio",
-    )
-    parser.add_argument(
-        "videos", nargs="*",
-        help="filenames in orig; default also encodes each missing rung from origin and degrades that master before the next",
-    )
-    return parser.parse_args(argv)
-
-
-def parse_stats_args(argv):
-    parser = argparse.ArgumentParser(
-        prog="whoodeo-make-low stats",
-        description="print database masters grouped by size. "
-        "A film has at least one low file. Pairs are finished files from "
-        "the enabled degrade presets. Frames are counted once per film.",
-    )
-    add_db_option(parser)
-    parser.add_argument("-o", "--orig", type=Path, default=None, help="master videos (default: dataset_root/orig from the database)")
-    parser.add_argument("-l", "--low", type=Path, default=None, help="degraded variants (default: dataset_root/low from the database)")
-    return parser.parse_args(argv)
-
-
-def stats_main(argv):
-    args = parse_stats_args(argv)
-    conn, root, orig_dir, low_dir = open_store(args)
-    try:
-        if not orig_dir.is_dir():
-            raise SystemExit(f"no orig folder: {orig_dir}")
-        if low_dir is None or not low_dir.is_dir():
-            raise SystemExit(f"no low folder: {low_dir}")
-        text = format_stats(*library_stats_from_db(conn, orig_dir, low_dir))
-        sys.stdout.write(text)
-    finally:
-        conn.close()
-
 
 def parse_import_args(argv):
     parser = argparse.ArgumentParser(
         prog="whoodeo-make-low import",
         description="write sources into orig, one file per database rung. "
         "A source larger than a rung is encoded down to it. A source that "
-        "already sits on a rung is remuxed. Each master's low variants are "
-        "written before the next master, unless --no-degrade",
+        "already sits on a rung is remuxed. Low clips come from the plain command.",
     )
     add_db_option(parser)
     parser.add_argument("-o", "--orig", type=Path, default=None, help="master videos (default: dataset_root/orig from the database)")
-    parser.add_argument("-l", "--low", type=Path, default=None, help="low variants, written unless --no-degrade (default: dataset_root/low from the database)")
     parser.add_argument("-f", "--force", action="store_true", help="replace an existing master")
-    parser.add_argument("--no-degrade", action="store_true", help="do not write the low variants of each new master")
-    parser.add_argument(
-        "-n", "--dry-run", action="store_true",
-        help="list each encode or remux that would be written, and write nothing",
-    )
-    parser.add_argument(
-        "--verify", action="store_true",
-        help="probe existing low files and re-encode those whose frame count does not match the preset ratio",
-    )
+    parser.add_argument("-n", "--dry-run", action="store_true", help="list each encode or remux that would be written, and write nothing")
     parser.add_argument("videos", nargs="+", help="source videos to write into orig")
     return parser.parse_args(argv)
 
 
-def _import_work_items(orig_dir, low_dir, selected, prepared_list, force, no_degrade, verify=False):
-    """Masters that still need a write or low variants. Also a skip count."""
-    items = []
-    skipped = 0
-    for src, title, planned, probed in prepared_list:
-        for item in planned:
-            path = orig_dir / master_filename(title, item[0])
-            needs_write = force or not path.is_file()
-            jobs = 0
-            if not no_degrade and selected is not None:
-                if path.is_file() and not force:
-                    jobs = len(pending_jobs(path, low_dir, selected, force, verify=verify))
-                else:
-                    jobs = len(selected)
-            if needs_write or jobs:
-                items.append((src, title, item, probed, path, jobs, needs_write))
-            else:
-                skipped += 1
-    return items, skipped
-
-
 def import_main(argv):
     args = parse_import_args(argv)
-    conn, root, orig_dir, low_dir = open_store(args)
+    conn, root, orig_dir, _ = open_store(args)
     try:
         if not args.dry_run:
             orig_dir.mkdir(parents=True, exist_ok=True)
         rungs = db.load_rungs(conn)
-        selected = None
-        scale = flags = pix_fmt = None
-        if not args.no_degrade:
-            if low_dir is None:
-                raise SystemExit("no low folder")
-            if not args.dry_run:
-                low_dir.mkdir(parents=True, exist_ok=True)
-            scale, flags, pix_fmt, variants, ratios = db.load_degrade_ratios(conn, enabled_only=True)
-            FRAME_RATIOS.update(ratios)
-            selected = select_variants(variants, None)
         failed = False
         prepared_list = []
         for name in args.videos:
             src = Path(name).expanduser().resolve()
-            prepared = prepare_import(
-                src, orig_dir, rungs, conn,
-                dry_run=args.dry_run, force=args.force,
-            )
+            prepared = prepare_import(src, orig_dir, rungs, conn, dry_run=args.dry_run, force=args.force)
             if prepared is None:
                 failed = True
                 continue
             prepared_list.append((src, *prepared))
-        verbose = args.dry_run
         if not args.dry_run:
-            work, skipped = _import_work_items(
-                orig_dir, low_dir, selected, prepared_list, args.force, args.no_degrade,
-                verify=args.verify,
-            )
-            begin_progress(len(work), skipped)
+            begin_progress(len(prepared_list))
         try:
             for src, title, planned, probed in prepared_list:
-                for item in planned:
-                    path = orig_dir / master_filename(title, item[0])
-                    jobs = 0
-                    if not args.no_degrade and selected is not None:
-                        if path.is_file() and not args.force:
-                            jobs = len(pending_jobs(path, low_dir, selected, args.force, verify=args.verify))
-                        else:
-                            jobs = len(selected)
-                    needs = args.force or not path.is_file() or jobs
-                    if not args.dry_run and needs and _ACTIVE_PROGRESS is not None:
-                        _ACTIVE_PROGRESS.start_item(path.name, jobs)
-                    written, one_failed = produce_planned(
-                        src, title, [item], probed, orig_dir, args.force, conn,
-                        dry_run=args.dry_run, verbose=verbose,
-                    )
-                    failed = failed or one_failed
-                    if args.no_degrade:
-                        if not args.dry_run and needs and _ACTIVE_PROGRESS is not None:
-                            _ACTIVE_PROGRESS.advance()
-                        continue
-                    for master_name in written:
-                        master_path = orig_dir / master_name
-                        geometry = None
-                        if args.dry_run and (args.force or not master_path.is_file()):
-                            geometry = planned_geometry(item, probed)
-                        ok = degrade_master(
-                            master_path, low_dir, selected,
-                            scale, flags, pix_fmt, args.force, True, conn,
-                            dry_run=args.dry_run, geometry=geometry, verbose=verbose,
-                            verify=args.verify,
-                        )
-                        failed = failed or not ok
-                    if not args.dry_run and needs and _ACTIVE_PROGRESS is not None:
-                        _ACTIVE_PROGRESS.advance()
+                if _ACTIVE_PROGRESS is not None:
+                    _ACTIVE_PROGRESS.start_item(src.name)
+                _names, one_failed = produce_planned(
+                    src, title, planned, probed, orig_dir, args.force, conn,
+                    dry_run=args.dry_run, verbose=args.dry_run,
+                )
+                failed = failed or one_failed
+                if _ACTIVE_PROGRESS is not None:
+                    _ACTIVE_PROGRESS.advance()
         finally:
             end_progress()
         if failed:
             raise SystemExit(1)
     finally:
-        end_progress()
         conn.close()
+
+
+def parse_masters_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="whoodeo-make-low masters",
+        description="write every rung that the stored origin file of an enabled title can still supply",
+    )
+    add_db_option(parser)
+    parser.add_argument("-o", "--orig", type=Path, default=None, help="master videos (default: dataset_root/orig from the database)")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="list each encode or remux that would be written, and write nothing")
+    return parser.parse_args(argv)
+
+
+def masters_main(argv):
+    args = parse_masters_args(argv)
+    conn, root, orig_dir, _ = open_store(args)
+    try:
+        rungs = db.load_rungs(conn)
+        failed = False
+        titles = conn.execute(
+            "SELECT name, origin_path FROM sources WHERE enabled = 1 AND origin_path IS NOT NULL ORDER BY name"
+        ).fetchall()
+        for row in titles:
+            src = Path(row["origin_path"])
+            if not src.is_file():
+                continue
+            probed = inspect_source(src)
+            if probed is None:
+                failed = True
+                continue
+            planned = plan_masters(*probed["display"], rungs)
+            _names, one_failed = produce_planned(
+                src, row["name"], planned, probed, orig_dir, False, conn,
+                dry_run=args.dry_run, verbose=True,
+            )
+            failed = failed or one_failed
+        if failed:
+            raise SystemExit(1)
+    finally:
+        conn.close()
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="encode low clips of the database masters, breadth first. "
+        "`whoodeo-make-low import` writes sources into orig, "
+        "`whoodeo-make-low masters` fills missing rungs from the stored origins, "
+        "`whoodeo-make-low stats` prints the material per preset",
+    )
+    add_db_option(parser)
+    lows.add_low_options(parser)
+    return parser.parse_args(argv)
 
 
 def _interrupt(signum, frame):
@@ -2072,94 +1177,29 @@ def main(argv=None):
     if argv and argv[0] == "import":
         import_main(argv[1:])
         return
+    if argv and argv[0] == "masters":
+        masters_main(argv[1:])
+        return
     if argv and argv[0] == "stats":
-        stats_main(argv[1:])
+        parser = argparse.ArgumentParser(prog="whoodeo-make-low stats", description="material per preset")
+        add_db_option(parser)
+        conn = db.connect(parser.parse_args(argv[1:]).db)
+        try:
+            sys.stdout.write(lows.stats(conn))
+        finally:
+            conn.close()
         return
     args = parse_args(argv)
-    conn, root, orig_dir, low_dir = open_store(args)
+    conn = db.connect(args.db)
     try:
-        if not orig_dir.is_dir():
-            raise SystemExit(f"no orig folder: {orig_dir}")
-        if not args.dry_run:
-            low_dir.mkdir(parents=True, exist_ok=True)
-        scale, scale_flags, pix_fmt, variants, ratios = db.load_degrade_ratios(conn, enabled_only=False)
-        FRAME_RATIOS.update(ratios)
-        enabled = {
-            row["name"]
-            for row in conn.execute("SELECT name FROM degrade_presets WHERE enabled = 1")
-        }
-        if args.variants is None:
-            variants = {name: args_ for name, args_ in variants.items() if name in enabled}
-        selected = select_variants(variants, args.variants)
-        rungs = db.load_rungs(conn)
-        failed = False
-        verbose = args.dry_run
-        try:
-            if not args.videos:
-                titles = enabled_title_names(conn)
-                plans = []
-                total = 0
-                skipped = 0
-                for title in titles:
-                    plan = plan_title(
-                        conn, title, orig_dir, rungs, low_dir, selected, args.force,
-                        verify=args.verify,
-                    )
-                    plans.append((title, plan))
-                    total += len(plan[0])
-                    skipped += plan[1]
-                if not args.dry_run:
-                    begin_progress(total, skipped)
-                for title, plan in plans:
-                    ok = execute_title(
-                        conn, title, plan, orig_dir, low_dir, selected,
-                        scale, scale_flags, pix_fmt, args.force, False,
-                        dry_run=args.dry_run, verbose=verbose,
-                        progress=_ACTIVE_PROGRESS, verify=args.verify,
-                    )
-                    failed = failed or not ok
-            else:
-                sources, strict = sources_from_args(orig_dir, args.videos)
-                if args.dry_run:
-                    for src in sources:
-                        ok = degrade_master(
-                            src, low_dir, selected, scale, scale_flags, pix_fmt,
-                            args.force, strict, conn, dry_run=True, verbose=True,
-                            verify=args.verify,
-                        )
-                        failed = failed or not ok
-                else:
-                    pending = []
-                    skipped = 0
-                    for src in sources:
-                        jobs = pending_jobs(src, low_dir, selected, args.force, verify=args.verify)
-                        if jobs:
-                            pending.append((src, jobs))
-                        else:
-                            skipped += 1
-                            ok = degrade_master(
-                                src, low_dir, selected, scale, scale_flags, pix_fmt,
-                                args.force, strict, conn, verbose=False,
-                                verify=args.verify,
-                            )
-                            failed = failed or not ok
-                    begin_progress(len(pending), skipped)
-                    for src, jobs in pending:
-                        _ACTIVE_PROGRESS.start_item(src.name, len(jobs))
-                        ok = degrade_master(
-                            src, low_dir, selected, scale, scale_flags, pix_fmt,
-                            args.force, strict, conn, verbose=False,
-                            verify=args.verify,
-                        )
-                        failed = failed or not ok
-                        _ACTIVE_PROGRESS.advance()
-        finally:
-            end_progress()
-        if failed:
-            raise SystemExit(1)
+        ok = lows.run_lows(conn, db.dataset_root(conn), args)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        raise SystemExit(130)
     finally:
-        end_progress()
         conn.close()
+    if not ok:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

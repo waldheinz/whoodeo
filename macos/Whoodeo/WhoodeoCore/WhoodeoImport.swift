@@ -12,69 +12,10 @@ nonisolated struct ImportReport: Sendable {
     var notes: [String] = []
 }
 
-/// Imports that fill the database from files: the dataset catalog (once), `.mlxmodel` packages that
+/// Imports that fill the database from files: `.mlxmodel` packages that
 /// appear in `Models/`, and archive folders under the cache root. Each reads first and writes only
 /// when there is something new, so a running trainer is not held up. Files are never moved or renamed.
 nonisolated extension WhoodeoDB {
-    /// Imports sources, masters, and low variants from the dataset's `catalog.json`. Existing rows are kept.
-    func importCatalog(root: URL) throws -> ImportReport {
-        let catalogURL = root.appendingPathComponent("catalog.json")
-        let data = try Data(contentsOf: catalogURL)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let titles = json["titles"] as? [String: Any]
-        else {
-            throw WhoodeoDBError("catalog.json hat kein titles-Objekt: \(catalogURL.path)")
-        }
-        let now = Self.timestamp()
-        let exists = { (rel: String) in FileManager.default.fileExists(atPath: root.appendingPathComponent(rel).path) }
-        var report = ImportReport()
-        try pool.write { db in
-            try Self.setSetting(db, root.path, forKey: "dataset_root")
-            try Self.importDegrade(db, from: json)
-            for (name, raw) in titles.sorted(by: { $0.key < $1.key }) {
-                guard !name.hasPrefix("._"), let entry = raw as? [String: Any] else { continue }
-                let frames = Self.intValue(entry["frames"]) ?? 0
-                guard frames > 0 else {
-                    report.notes.append("übersprungen \(name): keine frames")
-                    continue
-                }
-                let source = try Self.insertOrFind(db, into: "sources", [
-                    "name": name, "origin_path": entry["origin"] as? String, "frames": frames,
-                    "split": Self.titleSplit(name), "added_at": now,
-                ], uniqueBy: ["name"])
-                if source.inserted { report.sourcesInserted += 1 }
-                let masters = entry["masters"] as? [String: Any] ?? [:]
-                for (rung, masterRaw) in masters.sorted(by: { $0.key < $1.key }) {
-                    guard let master = masterRaw as? [String: Any] else { continue }
-                    let rel = "orig/\(name).\(rung).mkv"
-                    if rel.split(separator: "/").contains(where: { $0.hasPrefix("._") }) { continue }
-                    if !exists(rel) { report.missingFiles.append(rel) }
-                    let masterRow = try Self.insertOrFind(db, into: "source_masters", [
-                        "source_id": source.id, "rung": rung, "rel_path": rel,
-                        "width": Self.intValue(master["width"]) ?? 0, "height": Self.intValue(master["height"]) ?? 0,
-                    ], uniqueBy: ["source_id", "rung"])
-                    if masterRow.inserted { report.mastersInserted += 1 }
-                    var seen = Set<String>()
-                    for item in master["low"] as? [Any] ?? [] {
-                        guard let preset = item as? String, !preset.isEmpty, !preset.hasPrefix("._"),
-                              !preset.contains("/"), preset != ".", preset != "..", seen.insert(preset).inserted
-                        else { continue }
-                        let variantRel = "low/\(preset)/\(name).\(rung).mkv"
-                        if !exists(variantRel) { report.missingFiles.append(variantRel) }
-                        try Self.ensurePreset(db, name: preset)
-                        let variant = try Self.insertOrFind(db, into: "source_variants", [
-                            "master_id": masterRow.id, "preset": preset,
-                            "rel_path": variantRel,
-                        ], uniqueBy: ["master_id", "preset"])
-                        if variant.inserted { report.variantsInserted += 1 }
-                    }
-                }
-            }
-        }
-        report.notes.append("Katalog importiert: \(root.path)")
-        return report
-    }
-
     /// Imports `.mlxmodel` packages in `Models/` that are not yet in the database, grouped into runs by folder
     /// or name. Packages whose `config.json` cannot be read are skipped.
     func adoptOrphanModels() throws -> ImportReport {
@@ -206,65 +147,6 @@ nonisolated extension WhoodeoDB {
             hash = hash &* 1_099_511_628_211
         }
         return hash % 10 == 0 ? "val" : "train"
-    }
-
-    /// FiLM codec label (`h264` / `mpeg4` / `mpeg2`), from any hyphen-separated token of the preset name.
-    static func codec(forPreset preset: String) -> String {
-        let parts = preset.lowercased().split(separator: "-", omittingEmptySubsequences: true).map(String.init)
-        for part in parts {
-            switch part {
-            case "x264", "h264", "avc": return "h264"
-            case "mpeg4": return "mpeg4"
-            case "mpeg2": return "mpeg2"
-            default: continue
-            }
-        }
-        return parts.first ?? preset
-    }
-
-    /// Writes `degrade` recipes and `rungs` from a catalog.json document.
-    static func importDegrade(_ db: Database, from json: [String: Any]) throws {
-        if let degrade = json["degrade"] as? [String: Any] {
-            let scale = Self.intValue(degrade["scale"]) ?? 2
-            let flags = (degrade["scale_flags"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "bicubic"
-            let pix = (degrade["pix_fmt"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "yuv420p"
-            // Optional `frame_ratios: {name: [num, den]}`; otherwise the built-in ratio (1/1 if unknown).
-            let ratios = degrade["frame_ratios"] as? [String: Any] ?? [:]
-            if let variants = degrade["variants"] as? [String: Any] {
-                for (name, raw) in variants.sorted(by: { $0.key < $1.key }) {
-                    guard let args = raw as? String, !args.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                    var ratio = WhoodeoDB.builtInFrameRatio(name)
-                    if let pair = ratios[name] as? [Any], pair.count == 2,
-                       let num = Self.intValue(pair[0]), let den = Self.intValue(pair[1]), num > 0, den > 0
-                    {
-                        ratio = (num, den)
-                    }
-                    try WhoodeoDB.upsertPreset(
-                        db, name: name, codec: codec(forPreset: name), ffmpegArgs: args,
-                        scale: scale, scaleFlags: flags, pixFmt: pix,
-                        frameRatioNum: ratio.num, frameRatioDen: ratio.den
-                    )
-                }
-            }
-        }
-        if let rungs = json["rungs"], JSONSerialization.isValidJSONObject(rungs),
-           let data = try? JSONSerialization.data(withJSONObject: rungs),
-           let text = String(data: data, encoding: .utf8)
-        {
-            try WhoodeoDB.setSetting(db, text, forKey: "rungs")
-        }
-    }
-
-    /// Inserts a placeholder preset when a low file names one that is not in `degrade_presets` yet.
-    static func ensurePreset(_ db: Database, name: String) throws {
-        if try String.fetchOne(db, sql: "SELECT name FROM degrade_presets WHERE name = ?", arguments: [name]) != nil {
-            return
-        }
-        let ratio = WhoodeoDB.builtInFrameRatio(name)
-        try WhoodeoDB.upsertPreset(
-            db, name: name, codec: codec(forPreset: name), ffmpegArgs: "",
-            frameRatioNum: ratio.num, frameRatioDen: ratio.den
-        )
     }
 
     static func collectPackages(in folder: URL) -> [URL] {

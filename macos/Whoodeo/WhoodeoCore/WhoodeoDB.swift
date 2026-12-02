@@ -17,7 +17,7 @@ nonisolated struct WhoodeoDBError: Error, LocalizedError, CustomStringConvertibl
 /// separate `whoodeo-train` process commits as soon as it commits. Writes from both processes
 /// wait up to 5 s for each other (`busy_timeout`).
 nonisolated final class WhoodeoDB: Sendable {
-    static let schemaVersion = 3
+    static let schemaVersion = 4
 
     static let shared: WhoodeoDB? = {
         do {
@@ -57,7 +57,7 @@ nonisolated final class WhoodeoDB: Sendable {
         self.pool = pool
     }
 
-    /// Fills default settings, imports the catalog once, and adopts packages and caches not yet in the database.
+    /// Fills default settings and adopts packages and caches not yet in the database.
     /// Writes only when something is missing.
     func bootstrap() throws {
         let defaults: [(String, String)] = [
@@ -75,25 +75,6 @@ nonisolated final class WhoodeoDB: Sendable {
                     try db.execute(sql: "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", arguments: [key, value])
                 }
             }
-        }
-        // A built-in preset added after the database was made. Existing rows stay as the user left them.
-        let known = try pool.read { db in Set(try String.fetchAll(db, sql: "SELECT name FROM degrade_presets")) }
-        let newPresets = Self.builtInPresets.filter { !known.contains($0.name) }
-        if !newPresets.isEmpty {
-            try pool.write { db in
-                for preset in newPresets {
-                    try Self.upsertPreset(
-                        db, name: preset.name, codec: preset.codec, ffmpegArgs: preset.ffmpegArgs,
-                        notes: preset.notes, frameRatioNum: preset.frameRatioNum, frameRatioDen: preset.frameRatioDen
-                    )
-                }
-            }
-        }
-        let sources = try pool.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM sources") ?? 0 }
-        if sources == 0, let root = try datasetRoot(),
-           FileManager.default.fileExists(atPath: root.appendingPathComponent("catalog.json").path)
-        {
-            _ = try importCatalog(root: root)
         }
         _ = try adoptOrphanModels()
         _ = try associateExistingCaches(at: try cacheRoot())
@@ -419,10 +400,49 @@ nonisolated final class WhoodeoDB: Sendable {
         return sizes
     }
 
+    struct PresetSummary {
+        var name: String
+        var codec: String
+        var num: Int
+        var den: Int
+        var enabled: Bool
+        var description: String
+        var clips: Int
+        var frames: Int
+    }
+
+    /// Every preset with its clip count and the master frames its clips cover.
+    func presetSummaries() throws -> [PresetSummary] {
+        try pool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT p.name, p.codec, p.frame_ratio_num, p.frame_ratio_den, p.enabled, p.description,
+                       COUNT(v.id) AS clips, COALESCE(SUM(v.frame_count), 0) AS frames
+                FROM degrade_presets p LEFT JOIN source_variants v ON v.preset = p.name
+                GROUP BY p.name ORDER BY p.name
+                """).map {
+                PresetSummary(
+                    name: $0["name"], codec: $0["codec"], num: $0["frame_ratio_num"], den: $0["frame_ratio_den"],
+                    enabled: ($0["enabled"] as Int) != 0, description: $0["description"],
+                    clips: $0["clips"], frames: $0["frames"]
+                )
+            }
+        }
+    }
+
+    /// Frames of all masters of enabled sources (each rung counts).
+    func masterFrameTotal() throws -> Int {
+        try pool.read {
+            try Int.fetchOne($0, sql: """
+                SELECT COALESCE(SUM(s.frames), 0) FROM source_masters m JOIN sources s ON s.id = m.source_id WHERE s.enabled = 1
+                """) ?? 0
+        }
+    }
+
     func trainingPairs(split: String, rungs: [String], presets: [String]) throws -> [TrainingPair] {
         var sql = """
             SELECT s.id AS source_id, s.name, s.frames, s.split, m.rung, m.rel_path AS orig_rel_path, m.width, m.height,
-                   v.preset, p.codec, p.frame_ratio_num, p.frame_ratio_den, v.rel_path AS low_rel_path
+                   v.preset, p.codec, p.frame_ratio_num, p.frame_ratio_den, v.rel_path AS low_rel_path,
+                   v.start_frame, v.frame_count
             FROM sources s
             JOIN source_masters m ON m.source_id = s.id
             JOIN source_variants v ON v.master_id = m.id
@@ -438,7 +458,7 @@ nonisolated final class WhoodeoDB: Sendable {
             sql += Self.presetFilterSQL(count: presets.count)
             arguments += StatementArguments(presets)
         }
-        sql += " ORDER BY s.name, m.rung, v.preset"
+        sql += " ORDER BY s.name, m.rung, v.preset, v.start_frame"
         return try pool.read { [sql, arguments] in try TrainingPair.fetchAll($0, sql: sql, arguments: arguments) }
     }
 
@@ -725,116 +745,56 @@ nonisolated final class WhoodeoDB: Sendable {
 
     static let defaultRungsJSON = "[{\"name\":\"720\",\"pixels\":921600},{\"name\":\"480\",\"pixels\":409920}]"
 
-    struct BuiltInPreset: Sendable {
-        var name: String
-        var codec: String
-        var ffmpegArgs: String
-        var notes: String?
-        /// Low frame k trains against master frame `(k * num + den / 2) / den`;
-        /// a low file has `masterFrames * den / num` frames.
-        var frameRatioNum: Int = 1
-        var frameRatioDen: Int = 1
-    }
-
-    /// True 50i → 25p blend: disjoint pairs, one low frame per two master frames.
-    static func mpeg4Args(_ q: Int) -> String { "-c:v mpeg4 -q:v \(q) -bf 2 -b_qfactor 1.5 -b_qoffset 1" }
-    static func blendMpeg4Args(_ q: Int) -> String { "-vf \"tmix=frames=2:weights='1 1',select='eq(mod(n\\,2)\\,1)'\" " + mpeg4Args(q) }
-    static let blendMpeg4Notes = "Echtes 50i->25p-Blend-Deinterlacing (wie bei echten 50i-Aufnahmen): disjunkte Paare L[k] = 0.5*M[2k] + 0.5*M[2k+1] (tmix 1 1 + select jedes 2. Bild, floor(N/2) Frames, pts von M[2k+1]). frame_ratio = 2/1: Ziel von L[k] ist M[2k], also immer das fruehere Halbbild. Im 3-Frame-Fenster (L[k-1], L[k], L[k+1]) gibt es keine gemeinsame Quelle zwischen Nachbarn (wie im echten Film), die Bewegungsrichtung aus L[k-1]/L[k+1] entscheidet, welcher der beiden Geister M[2k] ist."
-
-    /// Properly deinterlaced 50i → 25p: the 50p master woven into fields (top field M[2k], bottom field
-    /// M[2k+1], top first), then yadif in frame mode (one frame per interlaced frame, the top field kept).
-    static func yadifMpeg4Args(_ q: Int) -> String { "-vf \"tinterlace=mode=interleave_top,setfield=tff,yadif=mode=0:parity=tff\" " + mpeg4Args(q) }
-
-    /// 50p master woven line by line into 25p (target M[2k]) with 28 % of the next line mixed in: residual comb.
-    static func combMpeg4Args(_ q: Int) -> String {
-        let mix = "'0.72*p(X\\,Y)+0.28*p(X\\,min(Y+1\\,H-1))'"
-        return "-vf \"tinterlace=mode=interleave_top,format=yuv444p,geq=lum=\(mix):cb=\(mix):cr=\(mix)\" " + mpeg4Args(q)
-    }
-    static let combMpeg4Notes = "Restkamm: 50p-Master nach Scale zeilenweise zu 25p verwoben (Ziel M[2k]), 28 % Nachbarzeile beigemischt."
-    static let yadifMpeg4Notes = "50i->25p, ordentlich deinterlaced mit yadif (mode=0, tff), etwa Stand 2006: Treppchen an schraegen Kanten, Flimmern feiner Linien, halbe vertikale Aufloesung in Bewegung. Felder: oben M[2k], unten M[2k+1] (tinterlace interleave_top), yadif behaelt das obere Feld und interpoliert das untere, in ruhigen Bereichen bleibt M[2k+1] eingewoben. floor(N/2) Frames. frame_ratio = 2/1: Ziel von L[k] ist M[2k], mit out_frames 2 beide Halbbilder M[2k] und M[2k+1]."
-
-    /// Seed recipes shared by a new database, the v1→v2 migration, catalog import, and bootstrap
-    /// (which adds a built-in preset that an older database lacks).
-    static let builtInPresets: [BuiltInPreset] = [
-        .init(name: "x264-crf18", codec: "h264", ffmpegArgs: "-c:v libx264 -crf 18 -preset medium", notes: "H.264 CRF 18"),
-        .init(name: "x264-crf20", codec: "h264", ffmpegArgs: "-c:v libx264 -crf 20 -preset medium", notes: "H.264 CRF 20"),
-        .init(name: "x264-crf22", codec: "h264", ffmpegArgs: "-c:v libx264 -crf 22 -preset medium", notes: "H.264 CRF 22"),
-        .init(name: "x264-crf24", codec: "h264", ffmpegArgs: "-c:v libx264 -crf 24 -preset medium", notes: "H.264 CRF 24"),
-        .init(name: "mpeg4-q04", codec: "mpeg4", ffmpegArgs: "-c:v mpeg4 -q:v 4 -bf 2 -b_qfactor 1.5 -b_qoffset 1", notes: "MPEG-4 q=4"),
-        .init(name: "mpeg4-q06", codec: "mpeg4", ffmpegArgs: "-c:v mpeg4 -q:v 6 -bf 2 -b_qfactor 1.5 -b_qoffset 1", notes: "MPEG-4 q=6"),
-    ] + [4, 5].flatMap { q in [
-        BuiltInPreset(name: "blend-mpeg4-q0\(q)", codec: "mpeg4", ffmpegArgs: blendMpeg4Args(q), notes: blendMpeg4Notes, frameRatioNum: 2, frameRatioDen: 1),
-        BuiltInPreset(name: "yadif-mpeg4-q0\(q)", codec: "mpeg4", ffmpegArgs: yadifMpeg4Args(q), notes: yadifMpeg4Notes, frameRatioNum: 2, frameRatioDen: 1),
-        BuiltInPreset(name: "comb-mpeg4-q0\(q)", codec: "mpeg4", ffmpegArgs: combMpeg4Args(q), notes: combMpeg4Notes, frameRatioNum: 2, frameRatioDen: 1),
-    ] }
-
-    static func upsertPreset(
-        _ db: Database, name: String, codec: String, ffmpegArgs: String,
-        scale: Int = 2, scaleFlags: String = "bicubic", pixFmt: String = "yuv420p",
-        notes: String? = nil, enabled: Int = 1, frameRatioNum: Int = 1, frameRatioDen: Int = 1
-    ) throws {
-        guard frameRatioNum > 0, frameRatioDen > 0 else {
-            throw WhoodeoDBError("\(name): frame_ratio \(frameRatioNum)/\(frameRatioDen) muss positiv sein")
-        }
-        try db.execute(sql: """
-            INSERT INTO degrade_presets(name, codec, ffmpeg_args, scale, scale_flags, pix_fmt, notes, enabled, frame_ratio_num, frame_ratio_den)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(name) DO UPDATE SET
-                codec = excluded.codec,
-                ffmpeg_args = excluded.ffmpeg_args,
-                scale = excluded.scale,
-                scale_flags = excluded.scale_flags,
-                pix_fmt = excluded.pix_fmt,
-                notes = excluded.notes,
-                enabled = excluded.enabled,
-                frame_ratio_num = excluded.frame_ratio_num,
-                frame_ratio_den = excluded.frame_ratio_den
-            """, arguments: [name, codec, ffmpegArgs, scale, scaleFlags, pixFmt, notes, enabled, frameRatioNum, frameRatioDen])
-    }
-
-    /// Built-in frame ratio of a preset name, 1/1 when it is not built in.
-    static func builtInFrameRatio(_ name: String) -> (num: Int, den: Int) {
-        guard let preset = builtInPresets.first(where: { $0.name == name }) else { return (1, 1) }
-        return (preset.frameRatioNum, preset.frameRatioDen)
-    }
-
-    static func seedBuiltInPresets(_ db: Database) throws {
-        for preset in builtInPresets {
-            try upsertPreset(
-                db, name: preset.name, codec: preset.codec, ffmpegArgs: preset.ffmpegArgs,
-                notes: preset.notes, frameRatioNum: preset.frameRatioNum, frameRatioDen: preset.frameRatioDen
-            )
-        }
-    }
-
-    /// Creates schema 3 on a new database, or upgrades an existing schema 1 or 2 database.
+    /// Creates schema 4 on a new database, or upgrades schema 3 once (`migrateV3toV4`).
     private static func migrate(_ db: Database) throws {
         let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         guard version < schemaVersion else { return }
         switch version {
         case 0:
             try createSchema(db)
-        case 1:
-            try migrateV1toV2(db)
-            try migrateV2toV3(db)
-        case 2:
-            try migrateV2toV3(db)
+            try setSetting(db, defaultRungsJSON, forKey: "rungs")
+        case 3:
+            try migrateV3toV4(db)
         default:
-            throw WhoodeoDBError("Unbekannte Datenbank-Version \(version), erwartet 0, 1 oder 2")
+            throw WhoodeoDBError("Datenbank-Version \(version) wird nicht mehr migriert, erwartet 0 oder 3")
         }
         try setSetting(db, String(schemaVersion), forKey: "schema_version")
-        // v2 already carries the user's rungs; only a new or v1 database gets the defaults.
-        if version < 2 {
-            try setSetting(db, defaultRungsJSON, forKey: "rungs")
-        }
+        try setSetting(db, String(defaultClipFrames), forKey: "clip_frames")
         try db.execute(sql: "PRAGMA user_version = \(schemaVersion)")
     }
 
-    /// Columns of `degrade_presets` added in schema 3, in CREATE TABLE form.
-    private static let frameRatioColumns = """
-                frame_ratio_num INTEGER NOT NULL DEFAULT 1 CHECK(frame_ratio_num > 0),
-                frame_ratio_den INTEGER NOT NULL DEFAULT 1 CHECK(frame_ratio_den > 0)
-    """
+    /// Master frames per low clip (5 min at 60p, a multiple of 12 so a clip starts on a full frame pair).
+    static let defaultClipFrames = 18000
+
+    /// Low clips: a variant covers master frames [start_frame, start_frame + frame_count).
+    /// A schema-3 low covers its whole master. Presets keep name, codec, recipe, ratio, and a description.
+    private static func migrateV3toV4(_ db: Database) throws {
+        try db.execute(sql: """
+            ALTER TABLE degrade_presets DROP COLUMN scale;
+            ALTER TABLE degrade_presets DROP COLUMN scale_flags;
+            ALTER TABLE degrade_presets DROP COLUMN pix_fmt;
+            ALTER TABLE degrade_presets RENAME COLUMN notes TO description;
+            UPDATE degrade_presets SET description = '' WHERE description IS NULL;
+            CREATE TABLE source_variants_new (
+                id INTEGER PRIMARY KEY,
+                master_id INTEGER NOT NULL REFERENCES source_masters(id) ON DELETE CASCADE,
+                preset TEXT NOT NULL REFERENCES degrade_presets(name),
+                start_frame INTEGER NOT NULL CHECK(start_frame >= 0),
+                frame_count INTEGER NOT NULL CHECK(frame_count > 0),
+                rel_path TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(master_id, preset, start_frame)
+            );
+            INSERT INTO source_variants_new(id, master_id, preset, start_frame, frame_count, rel_path, enabled)
+            SELECT v.id, v.master_id, v.preset, 0, s.frames, v.rel_path, v.enabled
+            FROM source_variants v
+            JOIN source_masters m ON m.id = v.master_id
+            JOIN sources s ON s.id = m.source_id;
+            DROP TABLE source_variants;
+            ALTER TABLE source_variants_new RENAME TO source_variants;
+            CREATE INDEX source_variants_preset ON source_variants(preset);
+            """)
+    }
 
     private static func createSchema(_ db: Database) throws {
         try db.execute(sql: """
@@ -846,12 +806,10 @@ nonisolated final class WhoodeoDB: Sendable {
                 name TEXT PRIMARY KEY,
                 codec TEXT NOT NULL,
                 ffmpeg_args TEXT NOT NULL,
-                scale INTEGER NOT NULL DEFAULT 2,
-                scale_flags TEXT NOT NULL DEFAULT 'bicubic',
-                pix_fmt TEXT NOT NULL DEFAULT 'yuv420p',
-                notes TEXT,
+                description TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
-            \(frameRatioColumns)
+                frame_ratio_num INTEGER NOT NULL DEFAULT 1 CHECK(frame_ratio_num > 0),
+                frame_ratio_den INTEGER NOT NULL DEFAULT 1 CHECK(frame_ratio_den > 0)
             );
             CREATE TABLE IF NOT EXISTS sources (
                 id INTEGER PRIMARY KEY,
@@ -876,10 +834,13 @@ nonisolated final class WhoodeoDB: Sendable {
                 id INTEGER PRIMARY KEY,
                 master_id INTEGER NOT NULL REFERENCES source_masters(id) ON DELETE CASCADE,
                 preset TEXT NOT NULL REFERENCES degrade_presets(name),
-                rel_path TEXT NOT NULL,
+                start_frame INTEGER NOT NULL CHECK(start_frame >= 0),
+                frame_count INTEGER NOT NULL CHECK(frame_count > 0),
+                rel_path TEXT NOT NULL UNIQUE,
                 enabled INTEGER NOT NULL DEFAULT 1,
-                UNIQUE(master_id, preset)
+                UNIQUE(master_id, preset, start_frame)
             );
+            CREATE INDEX IF NOT EXISTS source_variants_preset ON source_variants(preset);
             CREATE TABLE IF NOT EXISTS runs (
                 id INTEGER PRIMARY KEY,
                 name TEXT UNIQUE NOT NULL,
@@ -936,71 +897,5 @@ nonisolated final class WhoodeoDB: Sendable {
             CREATE INDEX IF NOT EXISTS cache_files_checkpoint ON cache_files(checkpoint_id);
             CREATE INDEX IF NOT EXISTS cache_files_model_key ON cache_files(model_key);
             """)
-        try seedBuiltInPresets(db)
-    }
-
-    private static func migrateV1toV2(_ db: Database) throws {
-        try db.execute(sql: """
-            CREATE TABLE IF NOT EXISTS degrade_presets (
-                name TEXT PRIMARY KEY,
-                codec TEXT NOT NULL,
-                ffmpeg_args TEXT NOT NULL,
-                scale INTEGER NOT NULL DEFAULT 2,
-                scale_flags TEXT NOT NULL DEFAULT 'bicubic',
-                pix_fmt TEXT NOT NULL DEFAULT 'yuv420p',
-                notes TEXT,
-                enabled INTEGER NOT NULL DEFAULT 1,
-            \(frameRatioColumns)
-            );
-            """)
-        try seedBuiltInPresets(db)
-        // Keep any unexpected presets from the old table, with their stored FiLM codec.
-        try db.execute(sql: """
-            INSERT OR IGNORE INTO degrade_presets(name, codec, ffmpeg_args, scale, scale_flags, pix_fmt, enabled)
-            SELECT DISTINCT preset, codec, '', 2, 'bicubic', 'yuv420p', 1
-            FROM source_variants
-            """)
-        try db.execute(sql: """
-            CREATE TABLE source_variants_new (
-                id INTEGER PRIMARY KEY,
-                master_id INTEGER NOT NULL REFERENCES source_masters(id) ON DELETE CASCADE,
-                preset TEXT NOT NULL REFERENCES degrade_presets(name),
-                rel_path TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                UNIQUE(master_id, preset)
-            );
-            INSERT INTO source_variants_new(id, master_id, preset, rel_path, enabled)
-            SELECT id, master_id, preset, rel_path, enabled FROM source_variants;
-            DROP TABLE source_variants;
-            ALTER TABLE source_variants_new RENAME TO source_variants;
-            """)
-    }
-
-    /// Adds `frame_ratio_num` / `frame_ratio_den` and switches `blend-mpeg4-q05` to true
-    /// 50i → 25p disjoint pairs (2/1). Its `source_variants` rows were written by the old
-    /// 1:1 filter, so they are dropped from the database (the files stay on disk; make-low
-    /// sees their frame count is stale and re-encodes them).
-    private static func migrateV2toV3(_ db: Database) throws {
-        let columns = Set(try Row.fetchAll(db, sql: "PRAGMA table_info(degrade_presets)").map { $0["name"] as String })
-        if !columns.contains("frame_ratio_num") {
-            try db.execute(sql: "ALTER TABLE degrade_presets ADD COLUMN frame_ratio_num INTEGER NOT NULL DEFAULT 1 CHECK(frame_ratio_num > 0)")
-        }
-        if !columns.contains("frame_ratio_den") {
-            try db.execute(sql: "ALTER TABLE degrade_presets ADD COLUMN frame_ratio_den INTEGER NOT NULL DEFAULT 1 CHECK(frame_ratio_den > 0)")
-        }
-        let blend = try Row.fetchOne(
-            db, sql: "SELECT frame_ratio_num, frame_ratio_den FROM degrade_presets WHERE name = 'blend-mpeg4-q05'"
-        )
-        if let blend {
-            let wasOneToOne = (blend["frame_ratio_num"] as Int) == 1 && (blend["frame_ratio_den"] as Int) == 1
-            try db.execute(sql: """
-                UPDATE degrade_presets
-                SET ffmpeg_args = ?, notes = ?, frame_ratio_num = 2, frame_ratio_den = 1
-                WHERE name = 'blend-mpeg4-q05'
-                """, arguments: [blendMpeg4Args(5), blendMpeg4Notes])
-            if wasOneToOne {
-                try db.execute(sql: "DELETE FROM source_variants WHERE preset = 'blend-mpeg4-q05'")
-            }
-        }
     }
 }

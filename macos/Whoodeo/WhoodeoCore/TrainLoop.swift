@@ -4,20 +4,18 @@ import MLX
 
 /// From-scratch, fine-tune, and resume training. Writes metrics and FP16 checkpoints the app can load.
 enum TrainLoop {
-    private static let slot = BatchSlot()
-
     @discardableResult
     static func run(db: WhoodeoDB, config raw: TrainConfig, resumeID: Int? = nil) throws -> TrainResult {
         let config = try raw.validated()
-        // Freed buffers held for reuse, not the training working set. 8 GB is
-        // enough to reuse allocations; a larger cache leaves too little Metal
-        // working set for a second MLX process on the same GPU.
+        // Freed buffers held for reuse, not the training working set.
+        // Default 32 GB; the CLI may already have changed `trainLimit` via --cache-gb.
         MLXCache.useTrainLimit()
         seed(config.seed)
 
         let trainData = try TrainDataset(db: db, split: "train", config: config, seed: config.seed)
         var valConfig = config
         valConfig.cropSize = nil
+        valConfig.presets = config.valPresets
         let valData = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
         let prefetch: TrainPrefetcher?
         if config.workers > 0 {
@@ -111,7 +109,6 @@ enum TrainLoop {
         installStopHandler()
 
         let keys = TrainModel.trainableKeys(model.p, trainSpynet: config.trainSpynet)
-        var params = keys.map { model.p[$0]! }
         let frozen = model.p.filter { !keys.contains($0.key) }
         if config.trainSpynet {
             for key in keys where key.hasPrefix(TrainModel.spynetPrefix) {
@@ -151,23 +148,16 @@ enum TrainLoop {
                 stderr
             )
         }
-        slot.disc = disc
-        let dvg = disc.map { disc in
-            valueAndGrad({ arrays -> [MLXArray] in
-                guard let real = slot.high, let fake = slot.fake else { return [MLXArray(Float(0))] }
-                let weights = Dictionary(uniqueKeysWithValues: zip(disc.keys, arrays))
-                let result = disc.loss(real: real, fake: fake, weights: weights)
-                slot.discU = result.u
-                return [result.loss / Float(max(slot.accum, 1)), result.real, result.fake]
-            }, argumentNumbers: Array(disc.keys.indices))
+        optimizer.prepare(keys: keys, params: keys.map { model.p[$0]! })
+        if let disc { disc.optimizer.prepare(keys: disc.keys, params: disc.keys.map { disc.p[$0]! }) }
+        // Everything a step reads and writes, as in MLX's compiled training loop:
+        // G weights, D weights, vectors and optimizer, G optimizer, random state. Listed afresh on every call.
+        let state = TrainState {
+            keys.map { model.p[$0]! } + (disc?.innerState() ?? []) + optimizer.innerState()
+                + MLXRandom.globalState.innerState()
         }
-
-        let vg = valueAndGrad({ arrays -> [MLXArray] in
-            var merged = frozen
-            for (key, array) in zip(keys, arrays) { merged[key] = array }
-            model.replaceWeights(merged)
-            return [computeLoss(model: model, vae: vae, lossFn: lossFn, slot: slot)]
-        }, argumentNumbers: Array(keys.indices))
+        // One step function per GAN weight (0 in the D warm-up, then w), each traced once by `compile`.
+        var stepFunctions: [Float: (run: ([MLXArray]) -> [MLXArray], layout: StepLayout)] = [:]
 
         var lastTrain: [String: Float] = [:]
         var lastVal: [String: Float] = [:]
@@ -178,83 +168,129 @@ enum TrainLoop {
         var status = "finished"
 
         fputs(
-            "train bis Schritt \(endStep)  batch \(config.batch) × accum \(config.gradAccum)  lr \(config.learningRate)  dtype \(config.dtype)\n",
+            "train bis Schritt \(endStep)  batch \(config.batch) × accum \(config.gradAccum)  lr \(config.learningRate)  dtype \(config.dtype)  compile \(compileSteps ? "an" : "aus")\n",
             stderr
         )
 
         step: for step in (startStep + 1)...endStep {
             let t0 = Date()
-            var accumGrads: [MLXArray]?
-            var accumDGrads: [MLXArray]?
-            var accumScalars: [String: Float] = [:]
             // The GAN term reaches the model once the discriminator has had its warm-up steps.
-            slot.ganWeight = disc.map { $0.optimizer.step >= config.dWarmup ? config.ganWeight : 0 } ?? 0
-            for _ in 0..<config.gradAccum {
-                let data = try prefetch?.next() ?? trainData.batch(config.batch)
-                slot.low = data.low
-                slot.high = data.high
-                slot.condition = data.condition
-                slot.accum = config.gradAccum
-                let (values, grads) = vg(params)
-                eval(values + (slot.fake.map { [$0] } ?? []))
-                let total = values[0].item(Float.self)
-                if !total.isFinite {
-                    try db.updateRunStatus(runID, status: "failed", finished: true)
-                    throw CLIError("NaN oder Inf im Loss bei Schritt \(step)")
-                }
-                for (name, value) in slot.scalars {
-                    accumScalars[name, default: 0] += value / Float(config.gradAccum)
-                }
-                if accumGrads == nil {
-                    accumGrads = grads
-                } else {
-                    for index in grads.indices {
-                        accumGrads![index] = accumGrads![index] + grads[index]
-                    }
-                }
-                if let disc, let dvg {
-                    let params = disc.keys.map { disc.p[$0]! }
-                    let (dValues, dGrads) = dvg(params)
-                    eval(dValues)
-                    let dLoss = dValues[0].item(Float.self) * Float(config.gradAccum)
-                    if !dLoss.isFinite {
-                        try db.updateRunStatus(runID, status: "failed", finished: true)
-                        throw CLIError("NaN oder Inf im Diskriminator bei Schritt \(step)")
-                    }
-                    accumScalars["d_loss", default: 0] += dLoss / Float(config.gradAccum)
-                    accumScalars["d_real", default: 0] += dValues[1].item(Float.self) / Float(config.gradAccum)
-                    accumScalars["d_fake", default: 0] += dValues[2].item(Float.self) / Float(config.gradAccum)
-                    if accumDGrads == nil {
-                        accumDGrads = dGrads
-                    } else {
-                        for index in dGrads.indices {
-                            accumDGrads![index] = accumDGrads![index] + dGrads[index]
-                        }
-                    }
-                    slot.fake = nil
-                }
-            }
-            if let disc, let dGrads = accumDGrads {
-                eval(dGrads)
-                disc.update(grads: dGrads, u: slot.discU)
-            }
-            var grads = accumGrads!
-            eval(grads)
+            let ganWeight = disc.map { $0.optimizer.step >= config.dWarmup ? config.ganWeight : 0 } ?? 0
             if config.schedule == "cosine" {
                 let t = Float(step) / Float(max(config.steps, 1))
                 optimizer.learningRate = config.learningRate * 0.5 * (1 + cos(Float.pi * min(t, 1)))
             }
-            optimizer.update(keys: keys, params: &params, grads: grads)
-            var merged = frozen
-            for (key, array) in zip(keys, params) { merged[key] = array }
-            model.replaceWeights(merged)
-            lastTrain = accumScalars
+            var batches: [MLXArray] = []
+            for _ in 0..<config.gradAccum {
+                let data = try prefetch?.next() ?? trainData.batch(config.batch)
+                batches += [data.low, data.high, data.condition]
+            }
+            let (stepFunction, layout) = stepFunctions[ganWeight] ?? {
+                let layout = StepLayout()
+                let f = trainStep(
+                    model: model, frozen: frozen, keys: keys, optimizer: optimizer, vae: vae, lossFn: lossFn,
+                    disc: disc, ganWeight: ganWeight, accum: config.gradAccum, layout: layout
+                )
+                if compileSteps {
+                    // Index arrays for SPyNet/warps and VAE pad, evaluated before the trace
+                    // (same idea as the discriminator blur kernel).
+                    if model is MLXAlignModel { MLXAlignModel.prepare(low: batches[0]) }
+                    preparePadTo(batches[1], MLXVAEEncoder.factor)
+                    // BISECT-TEMP
+                    if let align = model as? MLXAlignModel {
+                        let low = batches[0], cond = batches[2]
+                        let padded = MLXAlignModel.padReflect(low, MLXAlignModel.factor)
+                        eval(padded)
+                        let images = padded.asType(.float32)
+                        let c = cond.asType(align.dtype)
+                        eval(images, c)
+                        func step(_ name: String, _ f: @escaping ([MLXArray]) -> [MLXArray], _ args: [MLXArray]) {
+                            eval(compile(f)(args)); fputs("BISECT ok \(name)\n", stderr)
+                        }
+                        step("stem", { a in
+                            let fr = split(a[0], parts: 3, axis: -1)
+                            return [align.conv("encoder.stem", fr[0])]
+                        }, [padded.asType(align.dtype)])
+                        step("frontblocks", { a in
+                            let fr = split(a[0], parts: 3, axis: -1)
+                            var pairs = ArraySlice(align.film(a[1]))
+                            let first = align.config.encoder_blocks[0]
+                            let front = Array(pairs.prefix(first))
+                            var own = ArraySlice(front)
+                            return [align.blocks("encoder.downs.0.blocks", first, align.conv("encoder.stem", fr[0]), &own)]
+                        }, [padded.asType(align.dtype), c])
+                        let feats = split(padded.asType(align.dtype), parts: 3, axis: -1).map { align.conv("encoder.stem", $0) }
+                        eval(feats)
+                        let imgs = split(images, parts: 3, axis: -1)
+                        let supp0 = concatenated([imgs[0], imgs[2]], axis: 0)
+                        let ref0 = concatenated([imgs[1], imgs[1]], axis: 0)
+                        eval(supp0, ref0)
+                        step("spynet4", { a in [align.spynet(a[0], a[1])] }, [ref0, supp0])
+                        step("spynet4+stop", { a in [stopGradient(align.spynet(a[0], a[1]))] }, [ref0, supp0])
+                        let flow0 = stopGradient(align.spynet(ref0, supp0))
+                        eval(flow0)
+                        step("warp4", { a in [MLXAlignModel.flowWarp(a[0], a[1])] }, [supp0, flow0])
+                        step("error", { a in
+                            [abs(MLXAlignModel.flowWarp(a[0], a[1]) - a[2]).mean(axis: -1, keepDims: true).asType(align.dtype)]
+                        }, [supp0, flow0, ref0])
+                        let cat = concatenated([feats[0], feats[2]], axis: 0)
+                        eval(cat)
+                        step("warpfeat", { a in [MLXAlignModel.flowWarp(a[0], a[1]).asType(align.dtype)] }, [cat, flow0])
+                        step("flow+warp+err", { a in
+                            let b = 2
+                            let supp = concatenated([a[0], a[2]], axis: 0)
+                            let ref = concatenated([a[1], a[1]], axis: 0)
+                            let flow = stopGradient(align.spynet(ref, supp))
+                            let error = abs(MLXAlignModel.flowWarp(supp, flow) - ref).mean(axis: -1, keepDims: true).asType(align.dtype)
+                            let warped = MLXAlignModel.flowWarp(concatenated([a[3], a[5]], axis: 0), flow).asType(align.dtype)
+                            return [error, warped, flow]
+                        }, [imgs[0], imgs[1], imgs[2], feats[0], feats[1], feats[2]])
+                        step("flow+warp+err+inner", { a in
+                            let b = 2
+                            let supp = concatenated([a[0], a[2]], axis: 0)
+                            let ref = concatenated([a[1], a[1]], axis: 0)
+                            let flow = stopGradient(align.spynet(ref, supp))
+                            let error = abs(MLXAlignModel.flowWarp(supp, flow) - ref).mean(axis: -1, keepDims: true).asType(align.dtype)
+                            let warped = MLXAlignModel.flowWarp(concatenated([a[3], a[5]], axis: 0), flow).asType(align.dtype)
+                            let parts = [a[4], warped[0 ..< b], warped[b ..< 2 * b], error[0 ..< b], error[b ..< 2 * b]]
+                            return [align.conv("align.inner", concatenated(parts, axis: -1))]
+                        }, [imgs[0], imgs[1], imgs[2], feats[0], feats[1], feats[2]])
+                        step("fuse", { a in
+                            [align.fuse(split(a[0], parts: 3, axis: -1), [a[1], a[2], a[3]])]
+                        }, [images] + feats)
+                        step("code", { a in
+                            [align.code(a[0].asType(align.dtype), a[0], a[1])]
+                        }, [padded, c])
+                        step("forward", { a in
+                            [model.forward(a[0], condition: a[1], latent: true, pixels: false).z!]
+                        }, [low, cond])
+                    }
+                }
+                let made = (run: compileSteps ? compile(inputs: [state], outputs: [state], f) : f, layout: layout)
+                stepFunctions[ganWeight] = made
+                return made
+            }()
+            let out = stepFunction(batches)
+            eval(out + state.innerState())
+            let values = zip(layout.names, out).map { ($0, $1.item(Float.self)) }
+            let accumScalars = Dictionary(uniqueKeysWithValues: values)
+            if !(accumScalars["objective"] ?? 0).isFinite {
+                try db.updateRunStatus(runID, status: "failed", finished: true)
+                throw CLIError("NaN oder Inf im Loss bei Schritt \(step)")
+            }
+            if let dLoss = accumScalars["d_loss"], !dLoss.isFinite {
+                try db.updateRunStatus(runID, status: "failed", finished: true)
+                throw CLIError("NaN oder Inf im Diskriminator bei Schritt \(step)")
+            }
+            if layout.decodes { stepDecodes += config.gradAccum }
+            lastTrain = accumScalars.filter { $0.key != "objective" }
             let elapsed = Date().timeIntervalSince(t0)
             lastTrain["seconds"] = Float(elapsed)
             lastTrain["lr"] = optimizer.learningRate
             if config.trainSpynet {
                 lastTrain["spynet_lr"] = optimizer.learningRate * config.spynetLrScale
             }
+            lastTrain.merge(memoryMetrics()) { $1 }
             try db.insertMetrics(runID: runID, step: step, split: "train", values: lastTrain.mapValues { Double($0) })
 
             if step % max(config.logEvery, 1) == 0 {
@@ -266,7 +302,7 @@ enum TrainLoop {
                 ] {
                     if let value = lastTrain[key] { line += String(format: "  %@ %.4f", label, value) }
                 }
-                line += String(format: "  %.2fs\n", elapsed)
+                line += String(format: "  %.2fs  ", elapsed) + memoryText(lastTrain) + "\n"
                 fputs(line, stderr)
             }
 
@@ -284,9 +320,9 @@ enum TrainLoop {
                 try db.insertMetrics(runID: runID, step: step, split: "val", values: lastVal.mapValues { Double($0) })
                 fputs(
                     String(
-                        format: "  val  loss %.4f  psnr %.2f  ssim %.4f\n",
+                        format: "  val  loss %.4f  psnr %.2f  ssim %.4f  ",
                         lastVal["total"] ?? 0, lastVal["psnr"] ?? 0, lastVal["ssim"] ?? 0
-                    ),
+                    ) + memoryText(lastVal) + "\n",
                     stderr
                 )
             }
@@ -339,42 +375,114 @@ enum TrainLoop {
     /// VAE decodes inside training steps (not validation). Stays 0 in latent-only training.
     nonisolated(unsafe) private static var stepDecodes = 0
 
-    private static func computeLoss(model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss, slot: BatchSlot) -> MLXArray {
-        guard let low = slot.low, let high = slot.high, let condition = slot.condition else {
-            return MLXArray(Float(0))
+    /// Off with `whoodeo-train --no-compile`: the same step runs eagerly, op by op.
+    nonisolated(unsafe) static var compileSteps = true
+
+    /// One training step in the shape of MLX's compiled training loop: arguments are the batches of
+    /// all micro-batches (low, high, condition each), the weights and optimizers are state that the step
+    /// reads and updates. Per micro-batch G's loss and gradients, then (with GAN) D's on the detached
+    /// prediction, both against the weights before the step; after the last one D and G are updated.
+    /// Returns the logged scalars named in `layout.names`, averaged over the micro-batches
+    /// (`objective` is what G minimized, for the NaN check).
+    /// Frozen weights, the VAE and VGG are constants of the trace.
+    private static func trainStep(
+        model: UpscaleNet, frozen: [String: MLXArray], keys: [String], optimizer: TrainAdamW,
+        vae: MLXVAEEncoder, lossFn: TrainLoss, disc: PatchDiscriminator?, ganWeight: Float, accum: Int,
+        layout: StepLayout
+    ) -> ([MLXArray]) -> [MLXArray] {
+        let scale = Float(max(accum, 1))
+        let vectorKeys = disc?.u.keys.sorted() ?? []
+        func setWeights(_ arrays: [MLXArray]) {
+            var merged = frozen
+            for (key, array) in zip(keys, arrays) { merged[key] = array }
+            model.replaceWeights(merged)
         }
-        let config = lossFn.config
-        // The target latent is only needed for the latent term, the decode only for pixel terms.
-        let wantLatent = config.latentWeight > 0
-        let (z, predRGB) = model.forward(low, condition: condition, latent: wantLatent, pixels: config.pixelLossActive)
-        let target = wantLatent && z != nil ? stopGradient(vae.normalizedCode(high)).asType(.float32) : nil
-        if predRGB != nil { stepDecodes += 1 }
-        let (total, values) = lossFn.terms(
-            predZ: z, targetZ: target,
-            predRGB: predRGB, targetRGB: high
-        )
-        var objective = total
-        var logged = values
-        if let disc = slot.disc, let predRGB {
-            // `total` stays the anchor sum, comparable with runs without GAN; g_adv is logged on its own.
-            if slot.ganWeight > 0 {
-                let adversarial = disc.generatorLoss(predRGB)
-                logged["g_adv"] = adversarial
-                objective = objective + adversarial * slot.ganWeight
+        return { batches in
+            var params = keys.map { model.p[$0]! }
+            let dParams = disc.map { disc in disc.keys.map { disc.p[$0]! } } ?? []
+            var grads: [MLXArray]?
+            var dGrads: [MLXArray]?
+            var vectors: [String: MLXArray] = [:]
+            var sums: [String: MLXArray] = [:]
+            func add(_ name: String, _ value: MLXArray) {
+                sums[name] = sums[name].map { $0 + value / scale } ?? value / scale
             }
-            slot.fake = stopGradient(predRGB)
+            for index in 0 ..< accum {
+                let (low, high, condition) = (batches[3 * index], batches[3 * index + 1], batches[3 * index + 2])
+                var names: [String] = []
+                let generator = valueAndGrad({ arrays -> [MLXArray] in
+                    setWeights(arrays)
+                    let config = lossFn.config
+                    // The target latent is only needed for the latent term, the decode only for pixel terms.
+                    let wantLatent = config.latentWeight > 0
+                    let (z, predRGB) = model.forward(low, condition: condition, latent: wantLatent, pixels: config.pixelLossActive)
+                    let target = wantLatent && z != nil ? stopGradient(vae.normalizedCode(high)).asType(.float32) : nil
+                    layout.decodes = predRGB != nil
+                    var (objective, logged) = lossFn.terms(predZ: z, targetZ: target, predRGB: predRGB, targetRGB: high)
+                    // `total` stays the anchor sum, comparable with runs without GAN; g_adv is logged on its own.
+                    if let disc, let predRGB, ganWeight > 0 {
+                        let adversarial = disc.generatorLoss(predRGB)
+                        logged["g_adv"] = adversarial
+                        objective = objective + adversarial * ganWeight
+                    }
+                    logged["objective"] = objective
+                    names = logged.keys.sorted()
+                    let fake = predRGB.map { stopGradient($0) } ?? MLXArray(Float(0))
+                    return [objective / scale, fake] + names.map { logged[$0]! }
+                }, argumentNumbers: Array(keys.indices))
+                let (values, g) = generator(params)
+                setWeights(params)
+                grads = grads.map { zip($0, g).map { $0 + $1 } } ?? g
+                for (name, value) in zip(names, values[2...]) { add(name, value) }
+
+                if let disc {
+                    let fake = values[1]
+                    let discriminator = valueAndGrad({ arrays -> [MLXArray] in
+                        let weights = Dictionary(uniqueKeysWithValues: zip(disc.keys, arrays))
+                        let result = disc.loss(real: high, fake: fake, weights: weights)
+                        return [result.loss, result.real, result.fake] + vectorKeys.map { result.u[$0]! }
+                    }, argumentNumbers: Array(disc.keys.indices))
+                    let (d, g) = discriminator(dParams)
+                    vectors = Dictionary(uniqueKeysWithValues: zip(vectorKeys, d[3...]))
+                    dGrads = dGrads.map { zip($0, g).map { $0 + $1 / scale } } ?? g.map { $0 / scale }
+                    add("d_loss", d[0])
+                    add("d_real", d[1])
+                    add("d_fake", d[2])
+                }
+            }
+            disc?.update(grads: dGrads!, u: vectors)
+            optimizer.update(keys: keys, params: &params, grads: grads!)
+            setWeights(params)
+            layout.names = sums.keys.sorted()
+            return layout.names.map { sums[$0]! }
         }
-        slot.scalars = lossFn.scalars(logged)
-        return objective / Float(max(slot.accum, 1))
     }
 
     /// The same `--val-count` whole frames every time: loss, PSNR, SSIM, and a picture of each.
+    /// Also MLX memory (`mem_*`, GB) with the validation peak; the peak counter starts over afterwards.
     private static func validate(
         model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss, data: TrainDataset,
         frames: inout ValPreview.Frames?, runName: String, step: Int, count: Int
     ) throws -> [String: Float] {
         if frames == nil { frames = try ValPreview.frames(data: data, count: count) }
-        return try ValPreview.run(runName: runName, step: step, model: model, vae: vae, frames: frames!, lossFn: lossFn)
+        let values = try ValPreview.run(runName: runName, step: step, model: model, vae: vae, frames: frames!, lossFn: lossFn)
+        return values.merging(memoryMetrics()) { $1 }
+    }
+
+    /// Active, cache, and peak MLX memory in GB; resets the peak so each value covers one step or one validation.
+    static func memoryMetrics() -> [String: Float] {
+        let gb = { (bytes: Int) in Float(Double(bytes) / 1_073_741_824) }
+        let values = [
+            "mem_active": gb(Memory.activeMemory),
+            "mem_cache": gb(Memory.cacheMemory),
+            "mem_peak": gb(Memory.peakMemory),
+        ]
+        Memory.peakMemory = 0
+        return values
+    }
+
+    static func memoryText(_ values: [String: Float]) -> String {
+        String(format: "mem %.1f/%.1f/%.1f GB", values["mem_active"] ?? 0, values["mem_cache"] ?? 0, values["mem_peak"] ?? 0)
     }
 
     private static func saveCheckpoint(
@@ -422,19 +530,16 @@ struct TrainResult {
     var status: String
 }
 
-/// Current micro-batch for the valueAndGrad closure.
-private final class BatchSlot: @unchecked Sendable {
-    var low: MLXArray?
-    var high: MLXArray?
-    var condition: MLXArray?
-    var accum: Int = 1
-    var scalars: [String: Float] = [:]
-    /// GAN fine-tune: the discriminator, the current weight of its term (0 in warm-up),
-    /// the detached prediction of the last micro-batch, and the power-iteration vectors of the last D pass.
-    var disc: PatchDiscriminator?
-    var ganWeight: Float = 0
-    var fake: MLXArray?
-    var discU: [String: MLXArray] = [:]
+/// Names of a training step's outputs and whether it decoded pixels; set while it runs or is traced.
+/// State list for `compile(inputs:outputs:)`, read afresh on every call (weights are replaced, not mutated).
+private struct TrainState: Updatable {
+    let arrays: () -> [MLXArray]
+    func innerState() -> [MLXArray] { arrays() }
+}
+
+private final class StepLayout {
+    var names: [String] = []
+    var decodes = false
 }
 
 private enum TrainSignals {

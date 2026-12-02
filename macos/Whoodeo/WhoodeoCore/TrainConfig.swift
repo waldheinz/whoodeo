@@ -26,8 +26,10 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     /// Master crop side in pixels. `nil` is the full frame. Must be 0 or a multiple of 32.
     var cropSize: Int? = 384
     var rungs: [String] = ["480", "720"]
-    /// Empty means every preset.
+    /// Training presets by name (glob patterns allowed). Empty means every preset.
     var presets: [String] = []
+    /// Validation presets: a fixed list, so val numbers of different runs compare.
+    var valPresets: [String] = ["mpeg4-q04", "mpeg4-q06", "x264-crf18", "x264-crf20", "x264-crf22", "x264-crf24"]
     var batch: Int = 2
     var gradAccum: Int = 4
     var learningRate: Float = 1e-4

@@ -8,7 +8,7 @@ import MLX
 /// LeakyReLU 0.2. The inner convs carry spectral norm (one power iteration per D step) and no bias, first and
 /// last stay plain, as in the Real-ESRGAN discriminator. AdamW β 0.5/0.99. Loss: the non-saturating logistic
 /// GAN on the logits.
-nonisolated final class PatchDiscriminator {
+nonisolated final class PatchDiscriminator: Updatable {
     struct Layer {
         var name: String
         var out: Int
@@ -69,7 +69,13 @@ nonisolated final class PatchDiscriminator {
             if layer.spectral { u[layer.name] = Self.unit(normal([layer.out])) }
         }
         keys = p.keys.sorted()
-        eval(Array(p.values) + Array(u.values))
+        // The kernel is created on first use; evaluated here so a compiled step never traces its creation.
+        eval(Array(p.values) + Array(u.values) + [Self.gaussian])
+    }
+
+    /// Weights, power-iteration vectors, and optimizer state for `compile(inputs:outputs:)`.
+    func innerState() -> [MLXArray] {
+        keys.map { p[$0]! } + u.keys.sorted().map { u[$0]! } + optimizer.innerState()
     }
 
     var parameterCount: Int { p.values.reduce(0) { $0 + $1.size } }
@@ -130,12 +136,12 @@ nonisolated final class PatchDiscriminator {
         return (loss, stopGradient(mean(sigmoid(onReal))), stopGradient(mean(sigmoid(onFake))), next)
     }
 
+    /// Graph only; the caller evaluates (inside or after a compiled step).
     func update(grads: [MLXArray], u next: [String: MLXArray]) {
         var params = keys.map { p[$0]! }
         optimizer.update(keys: keys, params: &params, grads: grads)
         for (key, value) in zip(keys, params) { p[key] = value }
         if !next.isEmpty { u = next }
-        eval(Array(u.values))
     }
 
     /// Bumped when the D input or layout changes; older D files are ignored (D starts fresh).

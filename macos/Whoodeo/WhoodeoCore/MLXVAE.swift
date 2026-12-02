@@ -89,7 +89,25 @@ func padTo(_ x: MLXArray, _ factor: Int) -> MLXArray {
     let padW = (factor - w % factor) % factor
     if padH == 0 && padW == 0 { return x }
     let reflect = h > padH && w > padW
+    let (rows, cols) = padToIndex(h: h, w: w, padH: padH, padW: padW, reflect: reflect)
+    return take(take(x, rows, axis: 1), cols, axis: 2)
+}
+
+private struct PadToKey: Hashable { var h, w, padH, padW: Int; var reflect: Bool }
+private var padToCache: [PadToKey: (MLXArray, MLXArray)] = [:]
+
+private func padToIndex(h: Int, w: Int, padH: Int, padW: Int, reflect: Bool) -> (MLXArray, MLXArray) {
+    let key = PadToKey(h: h, w: w, padH: padH, padW: padW, reflect: reflect)
+    if let hit = padToCache[key] { return hit }
     let rows = (0..<h).map { Int32($0) } + (0..<padH).map { Int32(reflect ? h - 2 - $0 : h - 1) }
     let cols = (0..<w).map { Int32($0) } + (0..<padW).map { Int32(reflect ? w - 2 - $0 : w - 1) }
-    return take(take(x, MLXArray(rows), axis: 1), MLXArray(cols), axis: 2)
+    let r = MLXArray(rows), c = MLXArray(cols)
+    eval([r, c])
+    padToCache[key] = (r, c)
+    return (r, c)
+}
+
+/// Evaluates the pad indices for a master crop so a compiled step does not create them.
+func preparePadTo(_ image: MLXArray, _ factor: Int) {
+    _ = padTo(image, factor)
 }

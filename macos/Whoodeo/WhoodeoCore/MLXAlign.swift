@@ -77,7 +77,7 @@ nonisolated final class MLXAlignModel {
               p["align.inner.weight"] != nil else {
             throw CLIError("das MLX-Modell braucht 3 Bilder mit Feature-Ausrichtung (align.spynet, align.inner)")
         }
-        eval(Array(p.values))
+        eval(Array(p.values) + [mean, std])
     }
 
     /// In-memory model for training or export, already in `dtype` except SPyNet (fp32).
@@ -94,7 +94,7 @@ nonisolated final class MLXAlignModel {
               p["align.inner.weight"] != nil else {
             fatalError("das MLX-Modell braucht 3 Bilder mit Feature-Ausrichtung (align.spynet, align.inner)")
         }
-        eval(Array(p.values))
+        eval(Array(p.values) + [mean, std])
     }
 
     func replaceWeights(_ weights: [String: MLXArray]) {
@@ -135,7 +135,14 @@ nonisolated final class MLXAlignModel {
     }
 
     /// Indices and weights of 1-D bilinear sampling, as torch upsample_bilinear2d.
+    /// Cached and evaluated on first use so a compiled training step never traces their creation.
+    nonisolated(unsafe) static var useCache = ProcessInfo.processInfo.environment["WHOODEO_NOCACHE"] == nil
+    private struct SourceKey: Hashable { var sizeIn, sizeOut: Int; var alignCorners: Bool }
+    private static var sourceCache: [SourceKey: (MLXArray, MLXArray, MLXArray)] = [:]
+
     static func sourceIndex(_ sizeIn: Int, _ sizeOut: Int, alignCorners: Bool) -> (MLXArray, MLXArray, MLXArray) {
+        let key = SourceKey(sizeIn: sizeIn, sizeOut: sizeOut, alignCorners: alignCorners)
+        if Self.useCache, let hit = sourceCache[key] { return hit }
         var i0 = [Int32](repeating: 0, count: sizeOut)
         var i1 = [Int32](repeating: 0, count: sizeOut)
         var frac = [Float](repeating: 0, count: sizeOut)
@@ -149,7 +156,10 @@ nonisolated final class MLXAlignModel {
             i1[d] = Int32(min(low + 1, sizeIn - 1))
             frac[d] = src - Float(low)
         }
-        return (MLXArray(i0), MLXArray(i1), MLXArray(frac))
+        let a = MLXArray(i0), b = MLXArray(i1), c = MLXArray(frac)
+        eval([a, b, c])
+        sourceCache[key] = (a, b, c)
+        return (a, b, c)
     }
 
     static func resizeBilinear(_ x: MLXArray, _ height: Int, _ width: Int, alignCorners: Bool) -> MLXArray {
@@ -173,17 +183,30 @@ nonisolated final class MLXAlignModel {
         let padW = (factor - w % factor) % factor
         if padH == 0 && padW == 0 { return x }
         let reflect = h > padH && w > padW
+        let (rows, cols) = padIndex(h: h, w: w, padH: padH, padW: padW, reflect: reflect)
+        return take(take(x, rows, axis: 1), cols, axis: 2)
+    }
+
+    private struct PadKey: Hashable { var h, w, padH, padW: Int; var reflect: Bool }
+    private static var padCache: [PadKey: (MLXArray, MLXArray)] = [:]
+
+    private static func padIndex(h: Int, w: Int, padH: Int, padW: Int, reflect: Bool) -> (MLXArray, MLXArray) {
+        let key = PadKey(h: h, w: w, padH: padH, padW: padW, reflect: reflect)
+        if Self.useCache, let hit = padCache[key] { return hit }
         let rows = (0..<h).map { Int32($0) } + (0..<padH).map { Int32(reflect ? h - 2 - $0 : h - 1) }
         let cols = (0..<w).map { Int32($0) } + (0..<padW).map { Int32(reflect ? w - 2 - $0 : w - 1) }
-        return take(take(x, MLXArray(rows), axis: 1), MLXArray(cols), axis: 2)
+        let r = MLXArray(rows), c = MLXArray(cols)
+        eval([r, c])
+        padCache[key] = (r, c)
+        return (r, c)
     }
 
     /// grid_sample(bilinear, border, align_corners=True) with the flow in pixels (dx, dy).
     static func flowWarp(_ x: MLXArray, _ flow: MLXArray) -> MLXArray {
         let n = x.dim(0), h = x.dim(1), w = x.dim(2), c = x.dim(3)
         let flows = split(flow, parts: 2, axis: -1)
-        let xs = MLXArray((0..<w).map { Float($0) }).reshaped([1, 1, w])
-        let ys = MLXArray((0..<h).map { Float($0) }).reshaped([1, h, 1])
+        let xs = warpX(w)
+        let ys = warpY(h)
         var gx = xs + flows[0].squeezed(axis: -1)
         var gy = ys + flows[1].squeezed(axis: -1)
         let denomW = Float(max(w - 1, 1)), denomH = Float(max(h - 1, 1))
@@ -198,7 +221,7 @@ nonisolated final class MLXAlignModel {
         let x0 = x0f.asType(.int32), y0 = y0f.asType(.int32)
         let x1 = minimum(x0 + 1, Int32(w - 1)), y1 = minimum(y0 + 1, Int32(h - 1))
         let flat = x.reshaped([n * h * w, c])
-        let base = (MLXArray((0..<n).map { Int32($0 * h * w) })).reshaped([n, 1, 1])
+        let base = warpBase(n: n, h: h, w: w)
         func gather(_ yi: MLXArray, _ xi: MLXArray) -> MLXArray {
             // The corners are discrete; bilinear grads go through fx/fy, not the gather index.
             let index = stopGradient((base + yi * Int32(w) + xi).reshaped([-1]))
@@ -208,6 +231,92 @@ nonisolated final class MLXAlignModel {
             + gather(y0, x1) * (fx * (1 - fy))
             + gather(y1, x0) * ((1 - fx) * fy)
             + gather(y1, x1) * (fx * fy)
+    }
+
+    private static var warpXCache: [Int: MLXArray] = [:]
+    private static var warpYCache: [Int: MLXArray] = [:]
+    private struct BaseKey: Hashable { var n, h, w: Int }
+    private static var warpBaseCache: [BaseKey: MLXArray] = [:]
+    private static var zeroFlowCache: [BaseKey: MLXArray] = [:]
+    private struct ScaleKey: Hashable { var width, wUp, height, hUp: Int }
+    private static var scaleCache: [ScaleKey: MLXArray] = [:]
+
+    private static func warpX(_ w: Int) -> MLXArray {
+        if Self.useCache, let hit = warpXCache[w] { return hit }
+        let a = MLXArray((0..<w).map { Float($0) }).reshaped([1, 1, w])
+        eval(a)
+        warpXCache[w] = a
+        return a
+    }
+
+    private static func warpY(_ h: Int) -> MLXArray {
+        if Self.useCache, let hit = warpYCache[h] { return hit }
+        let a = MLXArray((0..<h).map { Float($0) }).reshaped([1, h, 1])
+        eval(a)
+        warpYCache[h] = a
+        return a
+    }
+
+    private static func warpBase(n: Int, h: Int, w: Int) -> MLXArray {
+        let key = BaseKey(n: n, h: h, w: w)
+        if Self.useCache, let hit = warpBaseCache[key] { return hit }
+        let a = MLXArray((0..<n).map { Int32($0 * h * w) }).reshaped([n, 1, 1])
+        eval(a)
+        warpBaseCache[key] = a
+        return a
+    }
+
+    private static func zeroFlow(n: Int, h: Int, w: Int) -> MLXArray {
+        let key = BaseKey(n: n, h: h, w: w)
+        if Self.useCache, let hit = zeroFlowCache[key] { return hit }
+        let a = MLXArray.zeros([n, h, w, 2])
+        eval(a)
+        zeroFlowCache[key] = a
+        return a
+    }
+
+    private static func flowScale(width: Int, wUp: Int, height: Int, hUp: Int) -> MLXArray {
+        let key = ScaleKey(width: width, wUp: wUp, height: height, hUp: hUp)
+        if Self.useCache, let hit = scaleCache[key] { return hit }
+        let a = MLXArray([Float(width) / Float(wUp), Float(height) / Float(hUp)])
+        eval(a)
+        scaleCache[key] = a
+        return a
+    }
+
+    /// Builds and evaluates the size-dependent index arrays SPyNet and the warps will close over,
+    /// so `compile` does not trace their creation (same idea as the discriminator blur kernel).
+    static func prepare(low: MLXArray) {
+        let b = low.dim(0), h = low.dim(1), w = low.dim(2)
+        let padH = (factor - h % factor) % factor
+        let padW = (factor - w % factor) % factor
+        let hP = h + padH, wP = w + padW
+        if padH > 0 || padW > 0 {
+            _ = padIndex(h: h, w: w, padH: padH, padW: padW, reflect: h > padH && w > padW)
+        }
+        let hUp = (hP + 31) / 32 * 32, wUp = (wP + 31) / 32 * 32
+        _ = sourceIndex(hP, hUp, alignCorners: false)
+        _ = sourceIndex(wP, wUp, alignCorners: false)
+        _ = sourceIndex(hUp, hP, alignCorners: false)
+        _ = sourceIndex(wUp, wP, alignCorners: false)
+        _ = flowScale(width: wP, wUp: wUp, height: hP, hUp: hUp)
+        let n = 2 * b
+        var fh = hUp / 32, fw = wUp / 32
+        _ = zeroFlow(n: n, h: fh, w: fw)
+        for _ in 0..<6 {
+            _ = warpX(fw)
+            _ = warpY(fh)
+            _ = warpBase(n: n, h: fh, w: fw)
+            if fh < hUp {
+                _ = sourceIndex(fh, fh * 2, alignCorners: true)
+                _ = sourceIndex(fw, fw * 2, alignCorners: true)
+                fh *= 2
+                fw *= 2
+            }
+        }
+        _ = warpX(wP)
+        _ = warpY(hP)
+        _ = warpBase(n: n, h: hP, w: wP)
     }
 
     // MARK: SPyNet
@@ -231,7 +340,7 @@ nonisolated final class MLXAlignModel {
         ref.reverse()
         supp.reverse()
         let n = refIn.dim(0)
-        var flow = MLXArray.zeros([n, refIn.dim(1) / 32, refIn.dim(2) / 32, 2])
+        var flow = Self.zeroFlow(n: n, h: refIn.dim(1) / 32, w: refIn.dim(2) / 32)
         for level in 0..<6 {
             let up = level == 0
                 ? flow
@@ -249,7 +358,7 @@ nonisolated final class MLXAlignModel {
         let refUp = Self.resizeBilinear(ref, hUp, wUp, alignCorners: false)
         let suppUp = Self.resizeBilinear(supp, hUp, wUp, alignCorners: false)
         let flow = Self.resizeBilinear(computeFlow(refUp, suppUp), height, width, alignCorners: false)
-        let scale = MLXArray([Float(width) / Float(wUp), Float(height) / Float(hUp)])
+        let scale = Self.flowScale(width: width, wUp: wUp, height: height, hUp: hUp)
         return flow * scale
     }
 

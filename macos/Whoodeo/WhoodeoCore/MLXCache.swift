@@ -8,8 +8,10 @@ import os
 enum MLXCache {
     /// Enough for consecutive frames to reuse allocations, far below Metal's working set.
     static let appLimit = 12 << 30
-    /// Same idea, tighter, so a training run leaves room for the app on the same GPU.
-    static let trainLimit = 8 << 30
+    /// Default for the trainer; `--cache-gb` on whoodeo-train can raise or lower it.
+    /// 32 GB reuses allocations in a GAN step and still leaves room for the app,
+    /// which returns unused buffers when idle.
+    static var trainLimit = 32 << 30
 
     static func useAppLimit() {
         Memory.cacheLimit = appLimit

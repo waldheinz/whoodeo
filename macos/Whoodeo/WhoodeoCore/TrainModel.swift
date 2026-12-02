@@ -218,35 +218,58 @@ enum TrainModel {
 }
 
 /// AdamW on named arrays, bias correction on, weight decay 0 like the official trainer.
-final class TrainAdamW {
-    var learningRate: Float
+/// Learning rate, step count, and moments are arrays listed by `innerState()`, like an MLX `Optimizer`,
+/// so a compiled training step (`compile(inputs:outputs:)`) reads and writes their current values.
+final class TrainAdamW: Updatable {
     /// Per-parameter multiplier on `learningRate` (SPyNet typically 0.1). Missing keys use 1.
     var lrScale: [String: Float] = [:]
     let beta1: Float
     let beta2: Float
     let epsilon: Float
     let weightDecay: Float
-    var step: Int = 0
+    private var lr: MLXArray
+    private var count = MLXArray(Float(0))
     private var m: [String: MLXArray] = [:]
     private var v: [String: MLXArray] = [:]
 
     init(learningRate: Float, beta1: Float = 0.9, beta2: Float = 0.999, epsilon: Float = 1e-8, weightDecay: Float = 0) {
-        self.learningRate = learningRate
+        lr = MLXArray(learningRate)
         self.beta1 = beta1
         self.beta2 = beta2
         self.epsilon = epsilon
         self.weightDecay = weightDecay
     }
 
+    var learningRate: Float {
+        get { lr.item(Float.self) }
+        set { lr = MLXArray(newValue) }
+    }
+
+    var step: Int { Int(count.item(Float.self)) }
+
+    func innerState() -> [MLXArray] {
+        [lr, count] + m.keys.sorted().map { m[$0]! } + v.keys.sorted().map { v[$0]! }
+    }
+
+    /// Zero moments for parameters that have none yet, so `innerState()` keeps its length from the first step on.
+    func prepare(keys: [String], params: [MLXArray]) {
+        for (key, p) in zip(keys, params) where m[key] == nil || v[key] == nil {
+            m[key] = zeros(like: p)
+            v[key] = zeros(like: p)
+        }
+        eval(innerState())
+    }
+
+    /// Graph only; the caller evaluates (inside or after a compiled step).
     func update(keys: [String], params: inout [MLXArray], grads: [MLXArray]) {
-        step += 1
-        let b1t = 1 - pow(beta1, Float(step))
-        let b2t = 1 - pow(beta2, Float(step))
+        count = count + 1
+        let b1t = 1 - pow(MLXArray(beta1), count)
+        let b2t = 1 - pow(MLXArray(beta2), count)
         for index in keys.indices {
             let key = keys[index]
             var p = params[index]
             let g = grads[index]
-            let lr = learningRate * (lrScale[key] ?? 1)
+            let lr = self.lr * (lrScale[key] ?? 1)
             if weightDecay != 0 {
                 p = p * (1 - lr * weightDecay)
             }
@@ -258,8 +281,6 @@ final class TrainAdamW {
             let vHat = vi / b2t
             params[index] = p - lr * mHat / (sqrt(vHat) + epsilon)
         }
-        eval(params)
-        eval(Array(m.values) + Array(v.values))
     }
 
     func save(to url: URL) throws {
@@ -274,7 +295,7 @@ final class TrainAdamW {
 
     /// Step and moments as named arrays (`opt.step`, `m.<key>`, `v.<key>`).
     func arrays() -> [String: MLXArray] {
-        var arrays: [String: MLXArray] = ["opt.step": MLXArray(Int32(step))]
+        var arrays: [String: MLXArray] = ["opt.step": count.asType(.int32)]
         for (key, value) in m { arrays["m." + key] = value }
         for (key, value) in v { arrays["v." + key] = value }
         return arrays
@@ -282,8 +303,7 @@ final class TrainAdamW {
 
     func load(arrays: [String: MLXArray]) {
         if let s = arrays["opt.step"] {
-            eval(s)
-            step = Int(s.item(Int32.self))
+            count = s.asType(.float32)
         }
         m.removeAll()
         v.removeAll()

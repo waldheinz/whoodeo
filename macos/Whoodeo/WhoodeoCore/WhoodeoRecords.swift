@@ -91,15 +91,16 @@ nonisolated struct TrainingPair: Equatable, Sendable {
     var frameRatioNum: Int = 1
     var frameRatioDen: Int = 1
     var lowRelPath: String
+    /// The low clip covers master frames `startFrame ..< startFrame + frameCount`.
+    var startFrame: Int = 0
+    var frameCount: Int = 0
 
-    /// Frames the low file has for `masterFrames` master frames.
-    func lowFrames(masterFrames: Int) -> Int {
-        masterFrames * frameRatioDen / frameRatioNum
-    }
+    /// Frames the low file has.
+    var lowFrames: Int { frameCount * frameRatioDen / frameRatioNum }
 
-    /// Master frame that is the target of low frame `lowIndex`.
+    /// Master frame (whole film) that is the target of low frame `lowIndex` of this clip.
     func masterIndex(lowIndex: Int) -> Int {
-        (lowIndex * frameRatioNum + frameRatioDen / 2) / frameRatioDen
+        startFrame + (lowIndex * frameRatioNum + frameRatioDen / 2) / frameRatioDen
     }
 }
 
@@ -158,7 +159,7 @@ nonisolated extension TrainingPair: FetchableRecord {
             rung: row["rung"], origRelPath: row["orig_rel_path"], width: row["width"], height: row["height"],
             preset: row["preset"], codec: row["codec"],
             frameRatioNum: row["frame_ratio_num"] ?? 1, frameRatioDen: row["frame_ratio_den"] ?? 1,
-            lowRelPath: row["low_rel_path"]
+            lowRelPath: row["low_rel_path"], startFrame: row["start_frame"], frameCount: row["frame_count"]
         )
     }
 }
