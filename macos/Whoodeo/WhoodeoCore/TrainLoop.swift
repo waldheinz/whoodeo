@@ -196,75 +196,6 @@ enum TrainLoop {
                     // (same idea as the discriminator blur kernel).
                     if model is MLXAlignModel { MLXAlignModel.prepare(low: batches[0]) }
                     preparePadTo(batches[1], MLXVAEEncoder.factor)
-                    // BISECT-TEMP
-                    if let align = model as? MLXAlignModel {
-                        let low = batches[0], cond = batches[2]
-                        let padded = MLXAlignModel.padReflect(low, MLXAlignModel.factor)
-                        eval(padded)
-                        let images = padded.asType(.float32)
-                        let c = cond.asType(align.dtype)
-                        eval(images, c)
-                        func step(_ name: String, _ f: @escaping ([MLXArray]) -> [MLXArray], _ args: [MLXArray]) {
-                            eval(compile(f)(args)); fputs("BISECT ok \(name)\n", stderr)
-                        }
-                        step("stem", { a in
-                            let fr = split(a[0], parts: 3, axis: -1)
-                            return [align.conv("encoder.stem", fr[0])]
-                        }, [padded.asType(align.dtype)])
-                        step("frontblocks", { a in
-                            let fr = split(a[0], parts: 3, axis: -1)
-                            var pairs = ArraySlice(align.film(a[1]))
-                            let first = align.config.encoder_blocks[0]
-                            let front = Array(pairs.prefix(first))
-                            var own = ArraySlice(front)
-                            return [align.blocks("encoder.downs.0.blocks", first, align.conv("encoder.stem", fr[0]), &own)]
-                        }, [padded.asType(align.dtype), c])
-                        let feats = split(padded.asType(align.dtype), parts: 3, axis: -1).map { align.conv("encoder.stem", $0) }
-                        eval(feats)
-                        let imgs = split(images, parts: 3, axis: -1)
-                        let supp0 = concatenated([imgs[0], imgs[2]], axis: 0)
-                        let ref0 = concatenated([imgs[1], imgs[1]], axis: 0)
-                        eval(supp0, ref0)
-                        step("spynet4", { a in [align.spynet(a[0], a[1])] }, [ref0, supp0])
-                        step("spynet4+stop", { a in [stopGradient(align.spynet(a[0], a[1]))] }, [ref0, supp0])
-                        let flow0 = stopGradient(align.spynet(ref0, supp0))
-                        eval(flow0)
-                        step("warp4", { a in [MLXAlignModel.flowWarp(a[0], a[1])] }, [supp0, flow0])
-                        step("error", { a in
-                            [abs(MLXAlignModel.flowWarp(a[0], a[1]) - a[2]).mean(axis: -1, keepDims: true).asType(align.dtype)]
-                        }, [supp0, flow0, ref0])
-                        let cat = concatenated([feats[0], feats[2]], axis: 0)
-                        eval(cat)
-                        step("warpfeat", { a in [MLXAlignModel.flowWarp(a[0], a[1]).asType(align.dtype)] }, [cat, flow0])
-                        step("flow+warp+err", { a in
-                            let b = 2
-                            let supp = concatenated([a[0], a[2]], axis: 0)
-                            let ref = concatenated([a[1], a[1]], axis: 0)
-                            let flow = stopGradient(align.spynet(ref, supp))
-                            let error = abs(MLXAlignModel.flowWarp(supp, flow) - ref).mean(axis: -1, keepDims: true).asType(align.dtype)
-                            let warped = MLXAlignModel.flowWarp(concatenated([a[3], a[5]], axis: 0), flow).asType(align.dtype)
-                            return [error, warped, flow]
-                        }, [imgs[0], imgs[1], imgs[2], feats[0], feats[1], feats[2]])
-                        step("flow+warp+err+inner", { a in
-                            let b = 2
-                            let supp = concatenated([a[0], a[2]], axis: 0)
-                            let ref = concatenated([a[1], a[1]], axis: 0)
-                            let flow = stopGradient(align.spynet(ref, supp))
-                            let error = abs(MLXAlignModel.flowWarp(supp, flow) - ref).mean(axis: -1, keepDims: true).asType(align.dtype)
-                            let warped = MLXAlignModel.flowWarp(concatenated([a[3], a[5]], axis: 0), flow).asType(align.dtype)
-                            let parts = [a[4], warped[0 ..< b], warped[b ..< 2 * b], error[0 ..< b], error[b ..< 2 * b]]
-                            return [align.conv("align.inner", concatenated(parts, axis: -1))]
-                        }, [imgs[0], imgs[1], imgs[2], feats[0], feats[1], feats[2]])
-                        step("fuse", { a in
-                            [align.fuse(split(a[0], parts: 3, axis: -1), [a[1], a[2], a[3]])]
-                        }, [images] + feats)
-                        step("code", { a in
-                            [align.code(a[0].asType(align.dtype), a[0], a[1])]
-                        }, [padded, c])
-                        step("forward", { a in
-                            [model.forward(a[0], condition: a[1], latent: true, pixels: false).z!]
-                        }, [low, cond])
-                    }
                 }
                 let made = (run: compileSteps ? compile(inputs: [state], outputs: [state], f) : f, layout: layout)
                 stepFunctions[ganWeight] = made
@@ -385,7 +316,7 @@ enum TrainLoop {
     /// Returns the logged scalars named in `layout.names`, averaged over the micro-batches
     /// (`objective` is what G minimized, for the NaN check).
     /// Frozen weights, the VAE and VGG are constants of the trace.
-    private static func trainStep(
+    static func trainStep(
         model: UpscaleNet, frozen: [String: MLXArray], keys: [String], optimizer: TrainAdamW,
         vae: MLXVAEEncoder, lossFn: TrainLoss, disc: PatchDiscriminator?, ganWeight: Float, accum: Int,
         layout: StepLayout
@@ -514,7 +445,7 @@ enum TrainLoop {
         fputs("checkpoint \(rel)\(mark)\n", stderr)
     }
 
-    private static func installStopHandler() {
+    static func installStopHandler() {
         TrainSignals.reset()
         signal(SIGINT, TrainSignals.handleSigint)
         signal(SIGTERM, TrainSignals.handleSigterm)
@@ -532,17 +463,17 @@ struct TrainResult {
 
 /// Names of a training step's outputs and whether it decoded pixels; set while it runs or is traced.
 /// State list for `compile(inputs:outputs:)`, read afresh on every call (weights are replaced, not mutated).
-private struct TrainState: Updatable {
+struct TrainState: Updatable {
     let arrays: () -> [MLXArray]
     func innerState() -> [MLXArray] { arrays() }
 }
 
-private final class StepLayout {
+final class StepLayout {
     var names: [String] = []
     var decodes = false
 }
 
-private enum TrainSignals {
+enum TrainSignals {
     nonisolated(unsafe) static var stop: Int32 = 0
     nonisolated(unsafe) static var checkpoint: Int32 = 0
     nonisolated(unsafe) static var sigint: Int32 = 0

@@ -36,6 +36,13 @@ nonisolated enum WhoodeoPaths {
         return url
     }
 
+    /// CSV and optional PNG of `whoodeo-train lr-find`.
+    static var lrFindDirectory: URL {
+        let url = supportDirectory.appendingPathComponent("lr-find", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
     /// The app's cache folder from its defaults, otherwise the default under Application Support.
     static func resolvedCacheRoot() -> URL {
         if let path = UserDefaults.standard.string(forKey: cacheDirectoryKey), !path.isEmpty {

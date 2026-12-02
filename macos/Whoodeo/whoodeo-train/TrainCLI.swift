@@ -27,6 +27,7 @@ enum TrainCLI {
           checkpoint now [run-id|name]    Checkpoint im laufenden Training anfordern
           stop [run-id|name]              Lauf nach dem aktuellen Schritt pausieren
           val-preview <ckpt-id> [--val-count <n>]  Val-Bilder für einen Checkpoint schreiben
+          lr-find [Optionen]              Lernraten-Sweep, ohne Lauf und ohne Checkpoints
           run delete <run-id|name> --yes   Lauf, seine Checkpoints und Dateien löschen
           status                           wie tree
           help                             diese Hilfe
@@ -38,6 +39,19 @@ enum TrainCLI {
           --spynet-lr <x>    absolute SPyNet-Lernrate statt --spynet-lr-scale
           --cache-gb <n>     MLX-Puffercache in GiB [32]; Prozessoption, auch bei resume
           --no-compile       Trainingsschritt ohne MLX-compile (Debugging); Prozessoption
+
+        lr-find:
+          --lr-min <x>       untere Lernrate, exponentiell bis --lr-max [1e-6]
+          --lr-max <x>       obere Lernrate [1e-2]
+          --steps <n>        Schritte des Sweeps [300]
+          --from <ckpt-id>   Sweep als Fine-Tune von diesem Checkpoint
+          --name <name>      Dateiname unter Application Support/Whoodeo/lr-find/
+          --from-csv <pfad>  nur auswerten: CSV eines früheren Sweeps, ohne Training
+          Modell, Daten und Loss wie bei start (ohne GAN, ohne Val, ohne Checkpoints).
+          Pro Schritt der trainierte Gesamt-Loss, exponentiell geglättet (beta 0.98,
+          Bias-Korrektur); Abbruch bei NaN oder geglättet > 4× Minimum.
+          Schreibt CSV und ein PNG. Nennt den Divergenzpunkt (erste LR, ab der der
+          geglättete Loss dauerhaft über dem frühen Median liegt) und Vorschlag lr/5.
 
         Architektur-Optionen gelten nur für einen neuen Lauf. Bei --from und resume kommen
         sie aus dem Eltern-Checkpoint bzw. dem Lauf. Alle anderen Optionen gehen auch bei resume.
@@ -113,7 +127,7 @@ enum TrainCLI {
     static func run(_ args: [String]) throws {
         let command = args.first ?? "tree"
         let rest = Array(args.dropFirst())
-        if (command == "start" || command == "resume"), rest.contains("--help") || rest.contains("-h") {
+        if ["start", "resume", "lr-find"].contains(command), rest.contains("--help") || rest.contains("-h") {
             fputs(usage + "\n", stdout)
             return
         }
@@ -134,6 +148,8 @@ enum TrainCLI {
             try stopCommand(rest)
         case "val-preview":
             try valPreview(rest)
+        case "lr-find":
+            try lrFind(rest)
         case "run":
             try runCommand(rest)
         case "-h", "--help", "help":
@@ -180,6 +196,43 @@ enum TrainCLI {
         config = try config.validated()
         let result = try TrainLoop.run(db: db, config: config)
         fputs("fertig  run \(result.runID)  status \(result.status)  Schritt \(result.lastStep)\n", stderr)
+    }
+
+    static func lrFind(_ args: [String]) throws {
+        var flags = FlagParser(args)
+        if let csv = flags.string("from-csv") {
+            try flags.finish()
+            let url = URL(fileURLWithPath: (csv as NSString).expandingTildeInPath)
+            try TrainLoop.lrFindFromCSV(url)
+            return
+        }
+        let lrMin = flags.float("lr-min") ?? 1e-6
+        let lrMax = flags.float("lr-max") ?? 1e-2
+        let steps = flags.int("steps") ?? 300
+        let name = flags.string("name")
+        let parent = flags.string("from")
+        _ = flags.string("label")
+        let db = try WhoodeoDB.openDefault()
+        var config: TrainConfig
+        if let parent {
+            guard let id = Int(parent) else { throw CLIError("--from braucht eine Checkpoint-ID, nicht „\(parent)“") }
+            guard let checkpoint = try db.checkpoint(id: id) else {
+                throw CLIError("Eltern-Checkpoint \(id) nicht gefunden")
+            }
+            guard let run = try db.run(id: checkpoint.runID) else {
+                throw CLIError("Lauf \(checkpoint.runID) von Checkpoint \(id) nicht gefunden")
+            }
+            config = TrainConfig.fineTuneBase(parent: run, checkpointID: id, name: name ?? "lr-find")
+            try applyParameters(&flags, to: &config, locked: "vom Eltern-Checkpoint \(id)")
+        } else {
+            config = TrainConfig(name: name ?? "lr-find")
+            try applyParameters(&flags, to: &config, locked: nil)
+        }
+        if let spyLR = flags.float("spynet-lr") {
+            config.spynetLrScale = spyLR / max(config.learningRate, 1e-12)
+        }
+        try flags.finish()
+        _ = try TrainLoop.lrFind(db: db, config: config, lrMin: lrMin, lrMax: lrMax, steps: steps)
     }
 
     static func resume(_ args: [String]) throws {
