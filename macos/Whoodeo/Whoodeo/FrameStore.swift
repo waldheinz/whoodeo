@@ -97,7 +97,10 @@ nonisolated struct Coverage: Equatable {
 /// The table in RAM follows every stored frame. `slots` on disk is updated from a patch of the
 /// runs that changed, about once a minute and again when the archive closes. `frames` is synchronized
 /// before that patch is renamed into place, so a published slot never points at bytes still in the cache.
-/// Playback reads through its own handle and decoder, so an append on the model queue can proceed.
+/// Playback reads through its own handle and decoder, so an append can proceed.
+/// `put` only encodes. The encoded picture waits in a short queue in RAM and counts as stored right away;
+/// a writer queue per archive appends it to `frames` and does the periodic checkpoint, so a slow disk
+/// holds up the model only when the queue is full. `lock` guards bookkeeping and never disk I/O.
 nonisolated final class FrameStore: @unchecked Sendable {
     let count: Int
     private(set) var width: Int
@@ -106,8 +109,22 @@ nonisolated final class FrameStore: @unchecked Sendable {
     /// Unpublished slots may sit in RAM for this long. A crash recomputes that stretch.
     private static let checkpointInterval: TimeInterval = 60
 
+    /// Encoded pictures that may wait for the disk. The caller of `put` waits beyond this.
+    private static let queueDepth = 16
+    /// A wait or a write longer than this is logged.
+    private static let slowSeconds: TimeInterval = 0.2
+
     private let directory: URL
-    private let lock = NSLock()
+    /// A condition so a caller can wait for room in `pending`. Used as a plain lock elsewhere.
+    private let lock = NSCondition()
+    /// Appends and checkpoints, one at a time and in the order of `put`.
+    private let writeQueue = DispatchQueue(label: "whoodeo.framestore.writer")
+    /// Encoded pictures not yet in `frames`, and the order they were put in. Both under `lock`.
+    private var pending: [Int: Data] = [:]
+    private var order: [Int] = []
+    /// `meta.json` and `format.plist` still to be written before the next append. Under `lock`.
+    private var metaDirty = false
+    private var extensionsDirty = false
     private let publishLock = NSLock()
     private let readLock = NSLock()
     private let decodeLock = NSLock()
@@ -133,6 +150,8 @@ nonisolated final class FrameStore: @unchecked Sendable {
 
     /// Cache gate, taken after the film-list lock. Held only around directory claims, not while a large folder is deleted.
     private static let gate = NSLock()
+    /// Archives that are open. Deleting a folder first lets their writers finish. Under `gate`.
+    private static let live = NSHashTable<FrameStore>.weakObjects()
 
     /// The configured cache folder (Einstellungen), the default under Application Support otherwise.
     static var cacheRoot: URL { CacheSettings.root }
@@ -170,6 +189,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
         defer { gate.unlock() }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = try FrameStore(directory: root, count: count)
+        live.add(store)
         if let db = WhoodeoDB.shared {
             try? db.registerCache(forModel: model, filmID: filmID, condition: condition)
         }
@@ -180,12 +200,25 @@ nonisolated final class FrameStore: @unchecked Sendable {
     static func removeCache(id: String) throws {
         guard CacheSettings.isAvailable else { return }
         let directory = cacheRoot.appendingPathComponent(id, isDirectory: true)
+        drainWriters(under: directory)
         gate.lock()
         defer { gate.unlock() }
         var directoryFlag: ObjCBool = false
         guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &directoryFlag),
               directoryFlag.boolValue else { return }
         try FileManager.default.removeItem(at: directory)
+    }
+
+    /// Wait until every open archive below `folder` has written what it holds, before the folder is moved or deleted.
+    /// Call this without `gate`.
+    private static func drainWriters(under folder: URL) {
+        gate.lock()
+        let stores = live.allObjects
+        gate.unlock()
+        let prefix = folder.standardizedFileURL.path + "/"
+        for store in stores where (store.directory.standardizedFileURL.path + "/").hasPrefix(prefix) {
+            store.drain()
+        }
     }
 
     /// Folders whose name is not a film id are renamed aside and then deleted.
@@ -208,6 +241,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: url)
                 continue
             }
+            if !isKept(name) { drainWriters(under: url) }
             gate.lock()
             var doomed: URL?
             if !isKept(name) {
@@ -256,6 +290,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
                 guard (try? archive.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
                 // `{digest}-gpu` or `{digest}-gpu-{codec}`: keep every archive of a library package.
                 if keep.contains(where: { name.hasPrefix($0 + "-") }) { continue }
+                drainWriters(under: archive)
                 gate.lock()
                 let dest = film.appendingPathComponent(name + ".deleting")
                 try? FileManager.default.removeItem(at: dest)
@@ -276,6 +311,9 @@ nonisolated final class FrameStore: @unchecked Sendable {
         for index in 0..<count where slots[index].present {
             marks.insert(index)
         }
+        for index in pending.keys {
+            marks.insert(index)
+        }
         return marks
     }
 
@@ -290,7 +328,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard slots.indices.contains(index) else { return false }
-        return slots[index].present
+        return slots[index].present || pending[index] != nil
     }
 
     /// Encode one finished frame and remember it. A frame that is already stored is left as it is.
@@ -299,18 +337,27 @@ nonisolated final class FrameStore: @unchecked Sendable {
         guard slots.indices.contains(index) else { throw CLIError("Bild \(index) liegt außerhalb") }
         if let hit = try cached(index) { return hit }
         let encoded = try encode(rgb, width: width, height: height)
-        let stored = try remember(encoded, width: width, height: height, index: index)
-        if stored.due { publish(force: false) }
-        return stored.data
+        return try enqueue(encoded, width: width, height: height, index: index)
     }
 
-    /// Publish the index now. Quitting and dropping the archive both come through here.
+    /// Write everything in the queue, then publish the index. Quitting and dropping the archive both come through here.
+    /// Not for the writer queue itself.
     func flush() {
+        drain()
         publish(force: true)
+    }
+
+    /// Returns when every picture put so far has been appended to `frames`.
+    private func drain() {
+        writeQueue.sync {}
     }
 
     func data(at index: Int) throws -> Data? {
         lock.lock()
+        if let waiting = pending[index] {
+            lock.unlock()
+            return waiting
+        }
         guard slots.indices.contains(index), slots[index].present else {
             lock.unlock()
             return nil
@@ -446,7 +493,8 @@ nonisolated final class FrameStore: @unchecked Sendable {
     }
 
     deinit {
-        flush()
+        // A queued write holds a reference, so none is left here. The last release may run on the writer queue.
+        publish(force: true)
         if let encoder { VTCompressionSessionInvalidate(encoder) }
         decodeLock.lock()
         if let decoder { VTDecompressionSessionInvalidate(decoder) }
@@ -456,23 +504,6 @@ nonisolated final class FrameStore: @unchecked Sendable {
         try? dataHandle.close()
         try? readHandle.close()
         try? slotHandle.close()
-    }
-
-    private func writeMeta() throws {
-        try Self.write(Meta(version: 1, count: count, width: width, height: height, codec: codec.rawValue), to: directory.appendingPathComponent("meta.json"))
-    }
-
-    /// The write handle. Callers already hold `lock`, so this stays off the playback reader.
-    private func readUnlocked(_ slot: Slot) throws -> Data {
-        // The read hands back autoreleased bytes. Export loops are async and never drain a pool on their own.
-        let data = try autoreleasepool {
-            try dataHandle.seek(toOffset: slot.offset)
-            return try dataHandle.read(upToCount: Int(slot.length))
-        }
-        guard let data, data.count == slot.length else {
-            throw CLIError("Cachebild ist abgeschnitten")
-        }
-        return data
     }
 
     /// Playback and export. Frames are append-only, so the bytes at `slot.offset` stay put.
@@ -490,8 +521,8 @@ nonisolated final class FrameStore: @unchecked Sendable {
         return data
     }
 
-    /// The picture bytes are a normal write. The slot stays in RAM until the next checkpoint.
-    private func append(_ data: Data, index: Int) throws {
+    /// Writer queue only. The picture bytes are a normal write; the slot is bookkeeping for the caller.
+    private func append(_ data: Data) throws -> Slot {
         guard data.count <= Int(UInt32.max) else {
             throw CLIError("Cachebild ist zu groß")
         }
@@ -499,45 +530,54 @@ nonisolated final class FrameStore: @unchecked Sendable {
         let offset = try dataHandle.offset()
         try dataHandle.write(contentsOf: data)
         CacheBudget.add(data.count)
-        let slot = Slot(offset: offset, length: UInt32(data.count), flags: 1)
-        slots[index] = slot
-        dirty.insert(index)
-        if dirtySinceUptime == nil {
-            dirtySinceUptime = ProcessInfo.processInfo.systemUptime
-        }
+        return Slot(offset: offset, length: UInt32(data.count), flags: 1)
     }
 
+    /// A picture that is stored or still waiting for the disk. Nil when neither.
     private func cached(_ index: Int) throws -> Data? {
         lock.lock()
-        defer { lock.unlock() }
-        guard slots[index].present else { return nil }
-        return try readUnlocked(slots[index])
+        if let waiting = pending[index] {
+            lock.unlock()
+            return waiting
+        }
+        let slot = slots[index]
+        lock.unlock()
+        return slot.present ? try read(slot) : nil
     }
 
-    private struct Remembered {
-        var data: Data
-        var due: Bool
-    }
-
-    /// Callers hold no lock. The checkpoint, when it is due, runs after this returns.
-    private func remember(_ encoded: Encoded, width: Int, height: Int, index: Int) throws -> Remembered {
+    /// Put one encoded picture in the queue and start its write. Waits only while the queue is full.
+    private func enqueue(_ encoded: Encoded, width: Int, height: Int, index: Int) throws -> Data {
+        let waitStarted = ProcessInfo.processInfo.systemUptime
         lock.lock()
+        while true {
+            if let waiting = pending[index] {
+                lock.unlock()
+                return waiting
+            }
+            if slots[index].present {
+                let slot = slots[index]
+                lock.unlock()
+                return try read(slot)
+            }
+            if pending.count < Self.queueDepth { break }
+            lock.wait()
+        }
         defer { lock.unlock() }
-        if slots[index].present {
-            return Remembered(data: try readUnlocked(slots[index]), due: false)
+        let waited = ProcessInfo.processInfo.systemUptime - waitStarted
+        if waited >= Self.slowSeconds {
+            Log.fill.info("Cache-Warteschlange voll, Modell wartete \(Int(waited * 1000), privacy: .public) ms")
         }
         if self.width == 0 {
             self.width = width
             self.height = height
-            try writeMeta()
+            metaDirty = true
         } else if self.width != width || self.height != height {
             throw CLIError("Cache erwartet \(self.width)×\(self.height), Bild \(index) ist \(width)×\(height)")
         }
-        try append(encoded.data, index: index)
         if extensionsData == nil {
-            try encoded.extensions.write(to: directory.appendingPathComponent("format.plist"), options: .atomic)
-            decodeLock.lock()
             extensionsData = encoded.extensions
+            extensionsDirty = true
+            decodeLock.lock()
             format = nil
             if let decoder {
                 VTDecompressionSessionInvalidate(decoder)
@@ -545,9 +585,63 @@ nonisolated final class FrameStore: @unchecked Sendable {
             }
             decodeLock.unlock()
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        let due = dirtySinceUptime.map { now - $0 >= Self.checkpointInterval && now >= holdUntilUptime } ?? false
-        return Remembered(data: encoded.data, due: due)
+        pending[index] = encoded.data
+        order.append(index)
+        writeQueue.async { self.writeNext() }
+        return encoded.data
+    }
+
+    /// Writer queue: store the oldest waiting picture, then run the checkpoint when it is due.
+    /// A picture stays in `pending` until its slot is in the table, so it is never missing in between.
+    /// A failed write is logged and the picture is dropped; a later `put` encodes it again.
+    private func writeNext() {
+        lock.lock()
+        guard let index = order.first, let data = pending[index] else {
+            lock.unlock()
+            return
+        }
+        let meta = metaDirty ? (width: width, height: height) : nil
+        let plist = extensionsDirty ? extensionsData : nil
+        lock.unlock()
+
+        let started = ProcessInfo.processInfo.systemUptime
+        var wroteMeta = false
+        var wrotePlist = false
+        var slot: Slot?
+        do {
+            if let meta {
+                try Self.write(Meta(version: 1, count: count, width: meta.width, height: meta.height, codec: codec.rawValue), to: directory.appendingPathComponent("meta.json"))
+                wroteMeta = true
+            }
+            if let plist {
+                try plist.write(to: directory.appendingPathComponent("format.plist"), options: .atomic)
+                wrotePlist = true
+            }
+            slot = try append(data)
+        } catch {
+            Log.fill.error("Cache schreibt Bild \(index, privacy: .public) nicht: \(error.localizedDescription, privacy: .public)")
+        }
+        let spent = ProcessInfo.processInfo.systemUptime - started
+        if spent >= Self.slowSeconds {
+            Log.fill.info("Cache schreibt langsam: \(Int(spent * 1000), privacy: .public) ms")
+        }
+
+        lock.lock()
+        if wroteMeta { metaDirty = false }
+        if wrotePlist { extensionsDirty = false }
+        pending[index] = nil
+        order.removeFirst()
+        var due = false
+        if let slot {
+            slots[index] = slot
+            dirty.insert(index)
+            let now = ProcessInfo.processInfo.systemUptime
+            if dirtySinceUptime == nil { dirtySinceUptime = now }
+            due = dirtySinceUptime.map { now - $0 >= Self.checkpointInterval && now >= holdUntilUptime } ?? false
+        }
+        lock.broadcast()
+        lock.unlock()
+        if due { publish(force: false) }
     }
 
     /// Fold a leftover patch, then publish every slot that is already in RAM.
@@ -560,10 +654,15 @@ nonisolated final class FrameStore: @unchecked Sendable {
             try foldOrDiscard()
             let runs = copySnapshot(force: force)
             guard !runs.isEmpty else { return }
+            let started = ProcessInfo.processInfo.systemUptime
             try syncHandle.synchronize()
             try writePatchAtomically(runs)
             try foldExistingPatch()
             let published = runs.reduce(0) { $0 + $1.slots.count }
+            let spent = ProcessInfo.processInfo.systemUptime - started
+            if spent >= Self.slowSeconds {
+                Log.fill.info("Cache-Index veröffentlichen dauerte \(Int(spent * 1000), privacy: .public) ms")
+            }
             Log.fill.debug("Cache-Index veröffentlicht, \(published, privacy: .public) Bilder")
         } catch {
             lock.lock()
