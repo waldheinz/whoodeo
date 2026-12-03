@@ -10,6 +10,7 @@ struct TrainingView: View {
     @AppStorage("trainingEMA") private var smooth = true
     @AppStorage("trainingLogScale") private var logScale = false
     @State private var deleteTarget: CheckpointRecord?
+    @State private var deleteOlderTarget: RunRecord?
     @State private var stopTarget: RunRecord?
     @State private var decayTarget: RunRecord?
     @State private var deleteRunTarget: RunRecord?
@@ -72,6 +73,23 @@ struct TrainingView: View {
             Button("Abbrechen", role: .cancel) { deleteTarget = nil }
         } message: {
             Text("Der Checkpoint, seine Dateien unter Models und die zugeordneten Caches werden gelöscht. Das lässt sich nicht rückgängig machen.")
+        }
+        .alert(
+            deleteOlderTitle,
+            isPresented: Binding(
+                get: { deleteOlderTarget != nil },
+                set: { if !$0 { deleteOlderTarget = nil } }
+            )
+        ) {
+            Button("Löschen", role: .destructive) {
+                if let run = deleteOlderTarget {
+                    browser.deleteOlderCheckpoints(of: run.id)
+                }
+                deleteOlderTarget = nil
+            }
+            Button("Abbrechen", role: .cancel) { deleteOlderTarget = nil }
+        } message: {
+            Text(deleteOlderMessage)
         }
         .alert(
             "Lauf nach dem aktuellen Schritt pausieren und einen Checkpoint speichern?",
@@ -166,6 +184,18 @@ struct TrainingView: View {
             text += " Der Lauf ist importiert."
         }
         return text
+    }
+
+    private var deleteOlderTitle: String {
+        guard let run = deleteOlderTarget else { return "Ältere Checkpoints löschen?" }
+        let count = browser.olderCheckpoints(of: run.id).count
+        if count == 1 { return "1 älteren Checkpoint löschen?" }
+        return "\(count) ältere Checkpoints löschen?"
+    }
+
+    private var deleteOlderMessage: String {
+        guard let run = deleteOlderTarget, let keep = browser.lastCheckpointStep(of: run.id) else { return "" }
+        return "Alle Checkpoints außer dem letzten (Schritt \(keep)) werden gelöscht, inklusive Dateien unter Models und zugehöriger Caches. Das lässt sich nicht rückgängig machen."
     }
 
     private var treeSelection: Binding<TrainingSelection?> {
@@ -357,6 +387,11 @@ struct TrainingView: View {
         .simultaneousGesture(TapGesture(count: 2).onEnded { beginRename(run) })
         .contextMenu {
             Button("Umbenennen…") { beginRename(run) }
+            Divider()
+            Button("Ältere Checkpoints löschen…", role: .destructive) {
+                deleteOlderTarget = run
+            }
+            .disabled(browser.olderCheckpoints(of: run.id).isEmpty)
         }
     }
 
@@ -505,6 +540,11 @@ struct TrainingView: View {
                     }
                     .help("Löscht den Lauf, seine Checkpoints, Optimizer-Dateien und zugehörigen Caches")
                 }
+                Button("Ältere Checkpoints löschen…", role: .destructive) {
+                    deleteOlderTarget = run
+                }
+                .disabled(browser.olderCheckpoints(of: run.id).isEmpty)
+                .help("Löscht alle Checkpoints dieses Laufs außer dem letzten, inklusive Dateien und Caches")
             }
             FlowFacts(items: headerFacts(run))
             if let notes = run.notes, !notes.isEmpty {
@@ -1626,6 +1666,33 @@ final class TrainingBrowser: ObservableObject {
                 DispatchQueue.main.async {
                     if self?.selection == .checkpoint(checkpoint.id) {
                         self?.selection = .run(checkpoint.runID)
+                    }
+                    self?.refresh(immediately: true)
+                }
+            } catch {
+                DispatchQueue.main.async { self?.error = error.localizedDescription }
+            }
+        }
+    }
+
+    func olderCheckpoints(of runID: Int) -> [CheckpointRecord] {
+        guard let checkpoints = node(runID)?.checkpoints, let latest = checkpoints.map(\.step).max() else { return [] }
+        return checkpoints.filter { $0.step < latest }
+    }
+
+    func deleteOlderCheckpoints(of runID: Int) {
+        let targets = olderCheckpoints(of: runID)
+        guard !targets.isEmpty else { return }
+        let ids = Set(targets.map(\.id))
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            do {
+                guard let db = WhoodeoDB.shared else { throw WhoodeoDBError("Datenbank nicht geöffnet") }
+                for checkpoint in targets {
+                    try db.deleteCheckpoint(id: checkpoint.id, removeFiles: true)
+                }
+                DispatchQueue.main.async {
+                    if case .checkpoint(let id) = self?.selection, ids.contains(id) {
+                        self?.selection = .run(runID)
                     }
                     self?.refresh(immediately: true)
                 }
