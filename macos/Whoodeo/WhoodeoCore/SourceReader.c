@@ -34,6 +34,9 @@ struct SourceFile {
     uint8_t *rgb;
     int rgbBytes;
     int64_t *pts;
+    // Display time minus index time of the first picture. An MP4 with B-frames indexes decode
+    // times, which run this far ahead of the stamps the decoder puts on the pictures.
+    int64_t ptsDelay;
     uint8_t *key;
     int count;
     int video;
@@ -147,6 +150,25 @@ static int data_in_file(const SourceFile *file, int64_t pos, int size) {
     return 1;
 }
 
+// How far the stamps of decoded pictures lie behind the index times: the first video packet's
+// display time minus its index time. Zero when the index holds display times.
+static int64_t index_delay(SourceFile *file, AVStream *stream) {
+    (void)stream;
+    AVPacket *packet = av_packet_alloc();
+    if (packet == NULL) return 0;
+    int64_t delay = 0;
+    while (av_read_frame(file->fmt, packet) >= 0) {
+        if (packet->stream_index == file->video) {
+            if (packet->pts != AV_NOPTS_VALUE && packet->pts >= file->pts[0]) delay = packet->pts - file->pts[0];
+            av_packet_unref(packet);
+            break;
+        }
+        av_packet_unref(packet);
+    }
+    av_packet_free(&packet);
+    return delay;
+}
+
 static int timeline_from_index(SourceFile *file, AVStream *stream) {
     int entries = avformat_index_get_entries_count(stream);
     if (entries <= 0) return -1;
@@ -195,6 +217,7 @@ static int timeline_from_index(SourceFile *file, AVStream *stream) {
     file->count = count;
     file->clipped = clipped > 0;
     file->packed = index_looks_packed(stream);
+    file->ptsDelay = index_delay(file, stream);
     return 0;
 }
 
@@ -710,6 +733,7 @@ static int64_t decoded_stamp(const AVFrame *frame) {
 static int display_index(const SourceFile *file, const AVFrame *frame) {
     int64_t ts = decoded_stamp(frame);
     if (ts == AV_NOPTS_VALUE) return -1;
+    ts -= file->ptsDelay;
     if (file->pts != NULL && file->count > 0) {
         if (ts >= 0 && ts < file->count && file->pts[ts] == ts) return (int)ts;
         int lo = 0, hi = file->count - 1;

@@ -149,8 +149,6 @@ final class Session: ObservableObject {
     /// loaded. Then the film runs at twice the rate and index `i` shows field `i % 2` of frame `i / 2`.
     private var fields = 1
     private var decimateToken = 0
-    /// Film whose solver parameters are being measured.
-    private var solverFitting: String?
     private var decimateCancel: OSAllocatedUnfairLock<Bool>?
     private var gradeSave: Task<Void, Never>?
     /// The app is quitting; nothing new goes to the engines.
@@ -2119,14 +2117,6 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Detail sheet: replaces the corrections of the time plan and plans again.
-    func setTimeOverrides(_ overrides: [TimeOverride]) {
-        guard overrides != preprocess.overrides, !exporting else { return }
-        preprocess.overrides = overrides
-        savePreprocess()
-        applyTiming()
-    }
-
     /// Detail sheet: show the film at a source frame.
     func showSourceFrame(_ source: Int) {
         guard let facts, facts.count > 0 else { return }
@@ -2172,16 +2162,10 @@ final class Session: ObservableObject {
         startTimeScan(url: facts.url, id: id)
     }
 
-    /// Solve the plan with the film's corrections. Only accepted plans become a map.
+    /// Solve the plan. Only accepted plans become a map.
     private func planTime(_ features: TimeFeatures, id: String) -> (map: TimeMap?, note: String) {
-        let plan = TimePlanner.solve(
-            features,
-            fps: features.fps,
-            overrides: preprocess.overrides,
-            solver: SolverParams.cached(filmID: id) ?? .standard
-        )
+        let plan = TimePlanner.solve(features, fps: features.fps)
         timePlan = plan
-        fitSolverIfNeeded(plan, id: id)
         do {
             try TimePlanner.store(plan, filmID: id)
         } catch {
@@ -2191,37 +2175,7 @@ final class Session: ObservableObject {
         guard plan.accepted else {
             return (nil, plan.note)
         }
-        return (TimePlanner.map(plan, sharp: features.sharp), plan.note)
-    }
-
-    /// The solver learns its two parameters from the film (a few dozen groups, a few seconds, in the
-    /// background). Until then it uses the standard values; with the fit the plan hash, and so the
-    /// frame cache, changes once. Only type A groups need it.
-    private func fitSolverIfNeeded(_ plan: TimePlan, id: String) {
-        guard preprocess.plansTime, plan.accepted, !plan.groups.isEmpty, solverFitting != id, SolverParams.cached(filmID: id) == nil,
-              let entry = films.first(where: { $0.id == id }) else { return }
-        solverFitting = id
-        let url = URL(fileURLWithPath: entry.path)
-        Task.detached(priority: .utility) { [weak self] in
-            let result = Result { try SolverFit.estimate(url: url, plan: plan) }
-            await MainActor.run {
-                guard let self else { return }
-                self.solverFitting = nil
-                switch result {
-                case .success(let fit):
-                    do {
-                        try SolverParams.store(fit.params, filmID: id, samples: fit.groups)
-                    } catch {
-                        Log.model.error("Solver-Parameter nicht gespeichert: \(error.localizedDescription, privacy: .public)")
-                        return
-                    }
-                    Log.model.info("Solver-Parameter κ \(fit.params.kappa, privacy: .public) σ² \(fit.params.sigma2, privacy: .public) aus \(fit.groups, privacy: .public) Gruppen")
-                    if self.shownFilmID == id, !self.exporting { self.applyTiming() }
-                case .failure(let error):
-                    Log.model.error("Solver-Parameter nicht geschätzt: \(error.localizedDescription, privacy: .public)")
-                }
-            }
-        }
+        return (TimePlanner.map(plan), plan.note)
     }
 
     /// One line for the panel and for scripts, for example "30 → 25 fps · 44847 Bilder".

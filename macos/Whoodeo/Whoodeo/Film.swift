@@ -43,7 +43,7 @@ nonisolated struct Decoded {
     var width: Int
     var height: Int
     var rgb: [Float]
-    /// H.264 block QPs of the source picture, nil for other codecs and for pictures a time plan computes.
+    /// H.264 block QPs of the source picture, nil for other codecs.
     var qp: QPMap? = nil
 }
 
@@ -77,14 +77,7 @@ nonisolated final class Film {
     private let reader: OpaquePointer
     private var held: [Int: Decoded] = [:]
     private var heldOrder: [Int] = []
-    /// Reconstructed frames of a time plan by their index in the film the app sees.
-    private var virtualHeld: [Int: Decoded] = [:]
-    private var virtualOrder: [Int] = []
-    /// S3 and S4 of a group come from the same five frames: both are kept by the first of them.
-    private var pairHeld: [Int: (s3: [Float], s4: [Float])] = [:]
-    private var pairOrder: [Int] = []
-    /// Source frames held for repeated reads. A reconstruction reads five neighbors,
-    /// a window of three of them up to seven.
+    /// Source frames held for repeated reads, a window of up to seven.
     private static let heldLimit = 16
 
     @concurrent
@@ -244,7 +237,8 @@ nonisolated final class Film {
     /// Previous, current, next frame around the frame behind index `i`; with fields both
     /// pictures of a frame share one window. `frames` names the source frame of each plane.
     /// With `qp` the stack carries one more plane per frame after the color planes: its block QPs (QP/51),
-    /// for a net with `qp_map`. A picture without them is an error, not a blank plane.
+    /// for a net with `qp_map`. Every picture is a source frame (the time plan only drops frames) and takes
+    /// the QPs of that source frame. A picture without them is an error, not a blank plane.
     func window(at index: Int, frames: Int, qp: Bool = false) async throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
         guard fields > 1 else { return try plainWindow(at: index, frames: frames, qp: qp) }
         var window = try plainWindow(at: frameIndex(index), frames: frames, qp: qp)
@@ -257,10 +251,6 @@ nonisolated final class Film {
     /// Switch the preprocessing. Nil shows every source frame again.
     func apply(_ next: FrameMap?) {
         clockCache = nil
-        virtualHeld = [:]
-        virtualOrder = []
-        pairHeld = [:]
-        pairOrder = []
         guard let next, next.rawCount == source.count, next.count > 0 else {
             map = nil
             plain = source
@@ -329,42 +319,9 @@ nonisolated final class Film {
     /// Decodes on the calling thread. One film is not safe to share between threads.
     private func plainDecode(at index: Int) throws -> Decoded {
         let clamped = min(max(index, 0), max(plain.count - 1, 0))
-        if let map, map.op(at: clamped) != 0 {
-            return try decodeVirtual(clamped, map: map)
-        }
         var decoded = try decodeSource(plainSourceIndex(clamped))
         decoded.index = clamped
         decoded.time = plainTime(for: clamped)
-        return decoded
-    }
-
-    /// A frame the time plan computes from its source neighbors, held like the source frames.
-    private func decodeVirtual(_ index: Int, map: FrameMap) throws -> Decoded {
-        if let hit = virtualHeld[index] { return hit }
-        let op = map.op(at: index)
-        guard let first = TimeSolver.firstSource(main: map.raw[index], op: op) else {
-            throw CLIError("Bild \(index + 1): unbekanntes Rezept \(op)")
-        }
-        let pair: (s3: [Float], s4: [Float])
-        if let hit = pairHeld[first] {
-            pair = hit
-        } else {
-            var planes: [[Float]] = []
-            for offset in 0..<TimeSolver.inputs {
-                planes.append(try decodeSource(first + offset).rgb)
-            }
-            pair = TimeSolver.reconstructPair(planes, width: plain.width, height: plain.height, params: map.solver)
-            pairHeld[first] = pair
-            pairOrder.append(first)
-            while pairOrder.count > 2 { pairHeld.removeValue(forKey: pairOrder.removeFirst()) }
-        }
-        let rgb = op == TimeSolver.opS3 ? pair.s3 : pair.s4
-        let decoded = Decoded(index: index, time: plainTime(for: index), width: plain.width, height: plain.height, rgb: rgb)
-        virtualHeld[index] = decoded
-        virtualOrder.append(index)
-        while virtualOrder.count > 4 {
-            virtualHeld.removeValue(forKey: virtualOrder.removeFirst())
-        }
         return decoded
     }
 
@@ -431,7 +388,6 @@ nonisolated final class Film {
         var planes: [[Float]] = []
         var qpPlanes: [[Float]] = []
         var slots: [Int] = []
-        var variants: [Int] = []
         var current: Decoded?
         for dt in -radius...radius {
             let slot = min(max(index + dt, 0), max(plain.count - 1, 0))
@@ -439,16 +395,15 @@ nonisolated final class Film {
             planes.append(decoded.rgb)
             if qp {
                 guard let map = decoded.qp else {
-                    throw CLIError("Bild \(slot + 1): keine H.264-Block-QPs. Ein Modell mit QP-Karte braucht H.264-Material ohne Zeitplan-Rekonstruktion.")
+                    throw CLIError("Bild \(slot + 1): keine H.264-Block-QPs. Ein Modell mit QP-Karte braucht H.264-Material.")
                 }
                 qpPlanes.append(map.plane(x: 0, y: 0, width: decoded.width, height: decoded.height))
             }
             slots.append(plainSourceIndex(slot))
-            variants.append(map?.variant(at: slot) ?? 0)
             if dt == 0 { current = decoded }
         }
         guard let current else { throw CLIError("Bild \(index) fehlt") }
-        return (Pixels.stack(planes + qpPlanes), current, FrameKeys(film: plain.url, slots: slots, variants: variants))
+        return (Pixels.stack(planes + qpPlanes), current, FrameKeys(film: plain.url, slots: slots))
     }
 
     private func remember(_ decoded: Decoded) {

@@ -41,10 +41,9 @@ nonisolated enum FrameExport {
             guard let features = TimeAnalysis.cached(filmID: filmID, count: count) else {
                 return (film, nil, "Zeitmessung fehlt, Film ohne Vorverarbeitung")
             }
-            let solver = SolverParams.cached(filmID: filmID) ?? .standard
-            let plan = TimePlanner.solve(features, fps: features.fps, overrides: preprocess.overrides, solver: solver)
+            let plan = TimePlanner.solve(features, fps: features.fps)
             guard plan.accepted else { return (film, plan, plan.note) }
-            film.apply(TimePlanner.map(plan, sharp: features.sharp))
+            film.apply(TimePlanner.map(plan))
             return (film, plan, plan.note)
         }
     }
@@ -59,17 +58,11 @@ nonisolated enum FrameExport {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
         let main = film.sourceIndex(index)
-        let op = film.map?.op(at: index) ?? 0
         let preview = try film.decode(at: index)
         try writePNG(planar: preview.rgb, width: preview.width, height: preview.height, to: folder.appendingPathComponent("vorschau.png"))
 
-        // Raw sources: the five solver inputs for a reconstruction, otherwise the mapped frame ±3.
-        var wanted: [Int]
-        if op != 0, let first = TimeSolver.firstSource(main: main, op: op) {
-            wanted = (0..<TimeSolver.inputs).map { first + $0 }
-        } else {
-            wanted = Array((main - 3)...(main + 3))
-        }
+        // Raw sources: the mapped frame ±3, so a dropped copy next to it shows.
+        let wanted = Array((main - 3)...(main + 3))
         var sources: [[String: Any]] = []
         var seen = Set<Int>()
         for number in wanted {
@@ -83,7 +76,7 @@ nonisolated enum FrameExport {
                 "quellindex": clamped,
                 "zeit_s": film.sourceTime(clamped).seconds,
                 "gemappt": clamped == main,
-                "o_nummer": op != 0 ? clamped - (wanted.first ?? clamped) + 2 : NSNull(),
+                "verworfen": context.plan?.drops.contains(clamped) ?? false,
             ])
         }
 
@@ -111,9 +104,6 @@ nonisolated enum FrameExport {
             "index0": index,
             "gesamt": total,
             "quellindex": main,
-            "op": op == 0 ? "0" : (op == TimeSolver.opS3 ? "S3" : "S4"),
-            "op_code": Int(op),
-            "rekonstruiert": op != 0,
             "zeit_anzeige_s": film.time(for: index).seconds,
             "zeit_quelle_s": film.sourceTime(main).seconds,
             "film": film.facts.url.path,
@@ -122,8 +112,6 @@ nonisolated enum FrameExport {
             "quell_fps": film.source.fps,
             "anzeige_fps": film.facts.fps,
             "zeitstruktur": context.preprocess.timing.rawValue,
-            "solver": ["version": TimeSolver.version, "kappa": (film.map?.solver ?? .standard).kappa, "sigma2": (film.map?.solver ?? .standard).sigma2,
-                       "aus_film_gemessen": SolverParams.cached(filmID: context.filmID) != nil] as [String: Any],
             "plan_hash": film.map?.plan ?? NSNull(),
             "cache_tag": context.cacheTag ?? film.map?.cacheTag ?? NSNull(),
             "vorschau": [
@@ -142,43 +130,13 @@ nonisolated enum FrameExport {
             "ausgeloest_durch": context.origin,
         ]
         if let plan = context.plan ?? nil {
-            info["plan"] = planInfo(plan, main: main, op: op)
+            info["plan"] = ["hash": plan.hash, "angenommen": plan.accepted, "verworfene_bilder": plan.drops.count] as [String: Any]
         } else {
             info["plan"] = NSNull()
         }
         let data = try JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: folder.appendingPathComponent("info.json"), options: .atomic)
         return folder
-    }
-
-    /// Where the frame sits in the plan: its group start, and whether that group is reconstructed.
-    private static func planInfo(_ plan: TimePlan, main: Int, op: UInt8) -> [String: Any] {
-        func start(of group: [Int], containing frame: Int) -> Int? {
-            var low = 0
-            var high = group.count
-            while low < high {
-                let mid = (low + high) / 2
-                if group[mid] <= frame { low = mid + 1 } else { high = mid }
-            }
-            return low > 0 ? group[low - 1] : nil
-        }
-        var result: [String: Any] = [
-            "hash": plan.hash,
-            "angenommen": plan.accepted,
-            "gruppen": plan.groups.count,
-        ]
-        if let group = start(of: plan.groups, containing: main), main <= group + 6 {
-            result["gruppenstart"] = group
-            result["gruppenstart_o_nummer"] = main - group
-            result["gruppe_typ"] = "rekonstruiert"
-        } else {
-            result["gruppenstart"] = NSNull()
-            result["gruppe_typ"] = "keine Gruppe (Originale)"
-        }
-        if let segment = plan.segments.first(where: { main >= $0.from && main < $0.to }) {
-            result["segment"] = ["von": segment.from, "bis": segment.to, "art": segment.kind.rawValue]
-        }
-        return result
     }
 
     static func safe(_ name: String) -> String {
@@ -198,7 +156,7 @@ nonisolated enum FrameExport {
 
 nonisolated extension CLI {
     static let exportFrameUsage = """
-    Whoodeo --export-frame video index|g<group>|h<group> outdir [model.mlxmodel]
+    Whoodeo --export-frame video index outdir [model.mlxmodel]
 
     --export-frame writes the diagnosis export of one frame (index as the window shows it, counted
     from 1) into outdir/<film>_<index>/: vorschau.png, quelle_<n>.png, info.json, and upscale.png when
@@ -207,15 +165,10 @@ nonisolated extension CLI {
     """
 
     static func exportFrame(_ args: [String]) throws {
-        // `g<group>` / `h<group>`: the S4 / S3 picture of the group that starts at that source frame.
-        let groupSpec: (group: Int, op: UInt8)? = {
-            guard args.count > 1, let lead = args[1].first, lead == "g" || lead == "h", let group = Int(args[1].dropFirst()) else { return nil }
-            return (group, lead == "g" ? TimeSolver.opS4 : TimeSolver.opS3)
-        }()
-        guard args.count == 3 || args.count == 4, groupSpec != nil || (Int(args[1]) ?? 0) >= 1 else {
+        guard args.count == 3 || args.count == 4, (Int(args[1]) ?? 0) >= 1 else {
             throw CLIError(exportFrameUsage)
         }
-        var display = Int(args[1]) ?? 0
+        let display = Int(args[1]) ?? 0
         let url = URL(fileURLWithPath: (args[0] as NSString).expandingTildeInPath).standardizedFileURL
         guard FileManager.default.fileExists(atPath: url.path) else { throw CLIError("Die Datei fehlt.") }
         let entry = FilmLibrary.load().films.first { $0.path == url.path }
@@ -224,13 +177,6 @@ nonisolated extension CLI {
         let (film, plan, note) = try FrameExport.resolve(url: url, filmID: id, preprocess: preprocess)
         fputs("Zeitstruktur \(preprocess.timing.rawValue): \(note)\n", stdout)
         fputs("Film \(film.facts.count) Bilder (Quelle \(film.source.count))\n", stdout)
-        if let groupSpec {
-            let main = groupSpec.group + (groupSpec.op == TimeSolver.opS4 ? 5 : 3)
-            guard let found = (0..<film.facts.count).first(where: { film.sourceIndex($0) == main && film.map?.op(at: $0) == groupSpec.op }) else {
-                throw CLIError("Gruppe \(groupSpec.group) steht nicht als Rekonstruktion im Film.")
-            }
-            display = found + 1
-        }
         var context = FrameExportContext(filmID: id, plan: plan, preprocess: preprocess, origin: "cli")
         if args.count == 4 {
             let package = URL(fileURLWithPath: (args[3] as NSString).expandingTildeInPath)
@@ -253,8 +199,7 @@ nonisolated extension CLI {
         )
         context.store?.flush()
         let sourceIndex = film.sourceIndex(display - 1)
-        let op = film.map?.op(at: display - 1) ?? 0
-        fputs("Bild \(display) → Quellbild \(sourceIndex), op \(op == 0 ? "0" : (op == TimeSolver.opS3 ? "S3" : "S4"))\n", stdout)
+        fputs("Bild \(display) → Quellbild \(sourceIndex)\n", stdout)
         fputs("\(folder.path)\n", stdout)
     }
 }

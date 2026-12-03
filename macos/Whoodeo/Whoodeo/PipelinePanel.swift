@@ -28,7 +28,7 @@ struct PipelinePanel: View {
             Button("Automatisch einstellen") { session.detectTiming() }
                 .controlSize(.small)
                 .disabled(session.facts == nil || session.exporting || session.decimateProgress != nil)
-                .help("Misst den Film einmal und belegt die Zeitstruktur so gut wir es können: Mischbilder (Muster A, 25 → 30 fps) und doppelte Bilder (6er- oder 5er-Takt). Nur klare Abschnitte werden geändert, der Rest bleibt Original. Modell und Farbe bleiben unangetastet.")
+                .help("Misst den Film einmal und belegt die Zeitstruktur so gut wir es können: doppelte Bilder (6er- oder 5er-Takt) werden verworfen, sodass 5 von 6 (4 von 5) Bildern bleiben. Ohne klaren Takt bleibt der Film, wie er ist. Modell und Farbe bleiben unangetastet.")
             Picker("Zeitstruktur", selection: Binding(
                 get: { session.preprocess.timing },
                 set: { session.setTiming($0) }

@@ -93,15 +93,16 @@ nonisolated enum CLI {
     Whoodeo --export model.mlxmodel video out.mov [--frames N] [--codec hevc|prores|prores4444]
     Whoodeo --pace model.mlxmodel video [--frames N]
     Whoodeo --vae-roundtrip picture-or-video
-    Whoodeo --upscale model.mlxmodel video index [out.f32] [--source-codec auto|h264|mpeg4|mpeg2|unknown]
+    Whoodeo --upscale model.mlxmodel video index [out.f32] [--source-codec auto|h264|mpeg4|mpeg2|unknown] [--timing on|off]
     Whoodeo --decimate video
     Whoodeo --move-cache folder|default
 
-    --upscale scales one picture through the frame cache, as the window does: a latent_up with
+    --upscale scales one picture through the frame cache, as the window does (with the film's stored
+    time plan, when it is on and measured): a latent_up with
     FiLM uses the condition of the given codec (auto: the film's codec; MPEG-2 automatic
     falls back to unknown). The picture comes from that cache when it is there. A model
     with two outputs shows the film at twice the source rate; both pictures of a frame go
-    to the cache. --export writes every output picture the same way and takes --source-codec
+    to the cache. --timing overrides the film's stored time-plan setting. --export writes every output picture the same way and takes --source-codec
     too; --frames N is the number of pictures as shown. --decimate is an alias of --timeplan.
     --move-cache moves the frame cache as Einstellungen › Speicherort › Verschieben does
     (copy, check every file, then delete the old files) and makes the app use the folder;
@@ -118,10 +119,9 @@ nonisolated enum CLI {
         case "--pace": try pace(args)
         case "--vae-roundtrip": try vaeRoundtrip(args)
         case "--upscale": try upscale(args)
-        case "--decimate": try timePlan(args.filter { !["auto", "cycle6", "cycle5", "off"].contains($0) })
+        case "--decimate": try timePlan(args)
         case "--move-cache": try moveCache(args)
         case "--timeplan": try timePlan(args)
-        case "--timeplan-selftest": try timePlanSelfTest()
         case "--export-frame": try exportFrame(args)
         default: throw CLIError(usage + "\n" + timePlanUsage + "\n" + exportFrameUsage)
         }
@@ -289,7 +289,14 @@ nonisolated enum CLI {
 
     /// One frame through the cache of the package the window would pick. Prints package, codec, and cache hit.
     private static func upscale(_ args: [String]) throws {
-        let (rest, choice) = try sourceCodec(args)
+        let (given, choice) = try sourceCodec(args)
+        var rest = given
+        var timing: TimingMode?
+        if let at = rest.firstIndex(of: "--timing") {
+            guard at + 1 < rest.count, let parsed = TimingMode.parse(rest[at + 1]) else { throw CLIError(usage) }
+            timing = parsed
+            rest.removeSubrange(at...(at + 1))
+        }
         let (paths, _, _) = try flags(rest)
         guard paths.count == 3 || paths.count == 4, let index = Int(paths[2]), index >= 0 else { throw CLIError(usage) }
         let (video, id) = try filmID(for: paths[1])
@@ -299,7 +306,11 @@ nonisolated enum CLI {
         if predictor.info.takesCondition {
             predictor.setCondition(codec ?? .unknown)
         }
-        let film = try wait { try await Film.load(video, fields: predictor.info.outFrames) }
+        var preprocess = FilmLibrary.load().films.first { $0.path == video.path }?.preprocess ?? .none
+        if let timing { preprocess.timing = timing }
+        let planned = try FrameExport.resolve(url: video, filmID: id, preprocess: preprocess)
+        fputs("Zeitstruktur \(preprocess.timing.rawValue): \(planned.note)\n", stdout)
+        let film = try wait { try await Film.load(video, map: planned.film.map, fields: predictor.info.outFrames) }
         guard index < film.facts.count else { throw CLIError("der Film hat \(film.facts.count) Bilder") }
         let tag = FrameStore.archiveTag(conditionTag(package: package, codec: codec), film.map, fields: film.fields)
         let store = try FrameStore.open(filmID: id, model: package, count: film.facts.count, condition: tag)
