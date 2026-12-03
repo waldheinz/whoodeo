@@ -37,6 +37,11 @@ int source_time(const SourceFile *file, int index, int64_t *value, int32_t *time
 // 8-bit sources use the 0..255 steps. Wider sources use the 0..65535 steps.
 int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *width, int *height);
 
+// Block QPs of the picture source_frame decoded last: the H.264 luma QP of every 16x16 macroblock,
+// row by row, (width+15)/16 by (height+15)/16 bytes. -1 with source_error when that picture has none
+// (another codec, or a frame the decoder gave no parameters for).
+int source_qp(SourceFile *file, uint8_t *qp, int capacity, int *mbWidth, int *mbHeight);
+
 // Writes 8-bit luma of every `step`-th sample in both directions, row by row, for cheap frame
 // comparisons. width and height are those of the written grid. Reading in order does not seek.
 int source_luma(SourceFile *file, int index, uint8_t *luma, int capacity, int step, int *width, int *height);

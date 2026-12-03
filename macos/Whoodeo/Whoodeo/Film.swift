@@ -43,6 +43,8 @@ nonisolated struct Decoded {
     var width: Int
     var height: Int
     var rgb: [Float]
+    /// H.264 block QPs of the source picture, nil for other codecs and for pictures a time plan computes.
+    var qp: QPMap? = nil
 }
 
 /// One film as the rest of the app sees it: indexes, times and pictures after preprocessing.
@@ -241,9 +243,11 @@ nonisolated final class Film {
 
     /// Previous, current, next frame around the frame behind index `i`; with fields both
     /// pictures of a frame share one window. `frames` names the source frame of each plane.
-    func window(at index: Int, frames: Int) async throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
-        guard fields > 1 else { return try plainWindow(at: index, frames: frames) }
-        var window = try plainWindow(at: frameIndex(index), frames: frames)
+    /// With `qp` the stack carries one more plane per frame after the color planes: its block QPs (QP/51),
+    /// for a net with `qp_map`. A picture without them is an error, not a blank plane.
+    func window(at index: Int, frames: Int, qp: Bool = false) async throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
+        guard fields > 1 else { return try plainWindow(at: index, frames: frames, qp: qp) }
+        var window = try plainWindow(at: frameIndex(index), frames: frames, qp: qp)
         let clamped = min(max(index, 0), max(facts.count - 1, 0))
         window.current.index = clamped
         window.current.time = time(for: clamped)
@@ -412,7 +416,8 @@ nonisolated final class Film {
             time: Film.stamp(clamped, reader),
             width: pictureWidth,
             height: pictureHeight,
-            rgb: rgb
+            rgb: rgb,
+            qp: try? QPMap.read(from: reader)
         )
         remember(decoded)
         return decoded
@@ -421,9 +426,10 @@ nonisolated final class Film {
     /// Previous, current, next. The same edge repeat as `iter_reconstructions`.
     /// `frames` names the source frame of each plane (the edge repeats the first or last one).
     /// With a frame map the neighbors are the kept frames, so a repeat never stands in for one.
-    private func plainWindow(at index: Int, frames: Int) throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
+    private func plainWindow(at index: Int, frames: Int, qp: Bool) throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
         let radius = frames / 2
         var planes: [[Float]] = []
+        var qpPlanes: [[Float]] = []
         var slots: [Int] = []
         var variants: [Int] = []
         var current: Decoded?
@@ -431,12 +437,18 @@ nonisolated final class Film {
             let slot = min(max(index + dt, 0), max(plain.count - 1, 0))
             let decoded = try plainDecode(at: slot)
             planes.append(decoded.rgb)
+            if qp {
+                guard let map = decoded.qp else {
+                    throw CLIError("Bild \(slot + 1): keine H.264-Block-QPs. Ein Modell mit QP-Karte braucht H.264-Material ohne Zeitplan-Rekonstruktion.")
+                }
+                qpPlanes.append(map.plane(x: 0, y: 0, width: decoded.width, height: decoded.height))
+            }
             slots.append(plainSourceIndex(slot))
             variants.append(map?.variant(at: slot) ?? 0)
             if dt == 0 { current = decoded }
         }
         guard let current else { throw CLIError("Bild \(index) fehlt") }
-        return (Pixels.stack(planes), current, FrameKeys(film: plain.url, slots: slots, variants: variants))
+        return (Pixels.stack(planes + qpPlanes), current, FrameKeys(film: plain.url, slots: slots, variants: variants))
     }
 
     private func remember(_ decoded: Decoded) {

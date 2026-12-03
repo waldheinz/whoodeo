@@ -274,7 +274,7 @@ enum ValPreview {
         if !FileManager.default.fileExists(atPath: shared.appendingPathComponent(lowName).path) {
             eval(lowIn)
             guard let image = upscaledInput(
-                lowIn.asArray(Float.self), channels: lowIn.dim(3), width: lowW, height: lowH,
+                lowIn.asArray(Float.self), channels: lowIn.dim(3), frames: model.inFrames, width: lowW, height: lowH,
                 targetWidth: highW, targetHeight: highH
             ) else { throw CLIError("Val-Bild \(index) lässt sich nicht schreiben") }
             writer.save(image, to: shared.appendingPathComponent(lowName))
@@ -345,9 +345,9 @@ enum ValPreview {
     }
 
     /// Middle low frame of the stack, drawn to the master size.
-    private static func upscaledInput(_ lowNHWC: [Float], channels: Int, width: Int, height: Int, targetWidth: Int, targetHeight: Int) -> CGImage? {
+    private static func upscaledInput(_ lowNHWC: [Float], channels: Int, frames: Int, width: Int, height: Int, targetWidth: Int, targetHeight: Int) -> CGImage? {
         let plane = width * height
-        let center = 3 * (channels / 3 / 2)
+        let center = 3 * (frames / 2)
         var planar = [Float](repeating: 0, count: plane * 3)
         for i in 0..<plane {
             planar[i] = lowNHWC[i * channels + center]

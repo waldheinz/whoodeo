@@ -160,7 +160,7 @@ nonisolated enum Export {
     static func predictPictures(
         _ index: Int, film: Film, predictor: Predictor
     ) async throws -> [(index: Int, rgb: [Float], width: Int, height: Int)] {
-        let window = try await film.window(at: index, frames: predictor.info.inFrames)
+        let window = try await film.window(at: index, frames: predictor.info.inFrames, qp: predictor.info.qpMap)
         let predicted = try predictor.predict(
             stack: window.stack,
             width: window.current.width,

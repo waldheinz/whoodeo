@@ -97,6 +97,9 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             \.frameChannels, 0...256, only: "simple"),
         int("frame_blocks", "frame-blocks", .architecture, .newOnly, "Blöcke je Bild",
             "Residual-Blöcke des Extraktors je Bild, nur mit frame-channels", \.frameBlocks, 0...16, only: "simple"),
+        bool("qp_map", "qp-map", .architecture, .newOnly, "QP-Karte",
+             "Jedes Eingangsbild bekommt seine H.264-Block-QPs (16×16, QP/51) als vierten Kanal in den Extraktor; nur H.264-Lows, braucht frame-channels",
+             \.qpMap, only: "simple"),
         choice("dtype", "dtype", .architecture, .newOnly, "Rechen-Datentyp",
                "fp32 oder bf16 im Training", \.dtype, ["fp32", "bf16"]),
 

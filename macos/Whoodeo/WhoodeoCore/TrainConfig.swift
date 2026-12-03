@@ -22,8 +22,11 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     /// U-Net levels of simple, outermost first; empty is the flat net.
     var levels: [SimpleSR.Level] = []
     /// Shared per-frame extractor of simple (late fusion); 0 stacks the frames (early fusion).
-    var frameChannels: Int = 0
+    var frameChannels: Int = 32
     var frameBlocks: Int = 2
+    /// The extractor of each input frame also gets that frame's H.264 block QPs (QP/51, 16×16 blocks) as a
+    /// fourth plane. Needs frameChannels > 0 and H.264 lows. A different model, not a switch at inference.
+    var qpMap: Bool = false
     /// Master crop side in pixels. `nil` is the full frame. Must be 0 or a multiple of 32.
     var cropSize: Int? = 384
     var rungs: [String] = ["480", "720"]
@@ -111,6 +114,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         var text = "\(midBlocks)×\(channels)"
         if !levels.isEmpty { text += ", U-Net " + levels.map(\.text).joined(separator: ",") }
         if frameChannels > 0 { text += ", je Bild \(frameChannels)x\(frameBlocks)" }
+        if qpMap { text += ", QP-Karte" }
         return text
     }
 
@@ -207,6 +211,9 @@ nonisolated struct TrainConfig: Equatable, Sendable {
             if copy.frameChannels < 0 || copy.frameBlocks < 0 {
                 throw CLIError("frame-channels und frame-blocks dürfen nicht negativ sein")
             }
+            if copy.qpMap && copy.frameChannels == 0 {
+                throw CLIError("qp-map braucht den Extraktor je Bild (frame-channels größer als 0)")
+            }
             // No latent: the latent term does not exist for this net.
             copy.latentWeight = 0
         case "latent_up":
@@ -214,6 +221,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
             copy.outFrames = 1
             copy.levels = []
             copy.frameChannels = 0
+            if copy.qpMap { throw CLIError("qp-map gibt es nur für arch simple") }
         default:
             throw CLIError("arch muss latent_up oder simple sein, nicht \(copy.arch)")
         }

@@ -67,6 +67,10 @@ final class TrainDataset {
                 skipped += 1
                 continue
             }
+            // Block QPs exist for H.264 only; a net with qp_map gets no stand-in for other codecs.
+            if config.qpMap, SourceCodec.detect(ffmpegName: pair.codec) != .h264 {
+                throw CLIError("qp-map braucht H.264-Lows, \(pair.preset) ist \(pair.codec)")
+            }
             kept.append(pair)
         }
         for pattern in config.presets where !kept.contains(where: { fnmatch(pattern, $0.preset, 0) == 0 }) {
@@ -106,9 +110,10 @@ final class TrainDataset {
         TrainPrefetcher(dataset: self, workers: workers, batchSize: batch, capacity: max(5, 2 * workers), seed: seed)
     }
 
-    static func packLow(_ planes: [[Float]], width: Int, height: Int) -> [Float] {
+    /// NHWC with the color of all frames first (3 channels each), then, with `qp`, one QP plane per frame.
+    static func packLow(_ planes: [[Float]], qp: [[Float]]? = nil, width: Int, height: Int) -> [Float] {
         let plane = width * height
-        let channels = 3 * planes.count
+        let channels = 3 * planes.count + (qp?.count ?? 0)
         var out = [Float](repeating: 0, count: height * width * channels)
         for y in 0..<height {
             for x in 0..<width {
@@ -119,6 +124,10 @@ final class TrainDataset {
                         out[(pix * channels) + channel] = frame[c * plane + pix]
                         channel += 1
                     }
+                }
+                for map in qp ?? [] {
+                    out[(pix * channels) + channel] = map[pix]
+                    channel += 1
                 }
             }
         }
@@ -198,7 +207,7 @@ final class TrainCursor {
         let origURL = root.appendingPathComponent(pair.origRelPath)
         let lowURL = root.appendingPathComponent(pair.lowRelPath)
         let orig = try handles.open(origURL, frames: pair.frames)
-        let low = try handles.open(lowURL, frames: pair.lowFrames)
+        let low = try handles.open(lowURL, frames: pair.lowFrames, qp: config.qpMap)
         // Interior low frames only, so all neighbours L[t±radius] are real, and every target
         // M[target ..< target + outFrames] exists in the master. Low frame k of the clip
         // trains against master frame startFrame + k·num/den (2 outputs on 2/1: M[2k], M[2k+1]).
@@ -230,7 +239,14 @@ final class TrainCursor {
         if low.width < lx + lw || low.height < ly + lh { return nil }
         // Sequential frames on the same low handle: one seek, then decode forward.
         let tLow = Date()
-        let lowPlanes = try window.map { try low.crop(frame: $0, x: lx, y: ly, width: lw, height: lh) }
+        // The QP plane is cut from the same window as the picture (blocks spread to pixels first, then cropped).
+        var lowPlanes: [[Float]] = []
+        var qpPlanes: [[Float]] = []
+        for frame in window {
+            let cut = try low.cropWithQP(frame: frame, x: lx, y: ly, width: lw, height: lh)
+            lowPlanes.append(cut.rgb)
+            if let qp = cut.qp { qpPlanes.append(qp) }
+        }
         ValClock.decodeLow += Date().timeIntervalSince(tLow)
         let targets = (0..<config.outFrames).map { target + $0 }
         let tMaster = Date()
@@ -239,13 +255,13 @@ final class TrainCursor {
         }
         ValClock.decodeMaster += Date().timeIntervalSince(tMaster)
         let tPrep = Date()
-        let lowNHWC = TrainDataset.packLow(lowPlanes, width: lw, height: lh)
+        let lowNHWC = TrainDataset.packLow(lowPlanes, qp: config.qpMap ? qpPlanes : nil, width: lw, height: lh)
         let detected = SourceCodec.detect(ffmpegName: pair.codec)
         let unknown = unknownChance > 0 && rng.unit() < unknownChance
         let codec: SourceCodec = unknown ? .unknown : detected
         let vector = codec.vector(size: config.conditionSize)
         let sample = TrainSample(
-            low: MLXArray(lowNHWC, [1, lh, lw, 3 * window.count]),
+            low: MLXArray(lowNHWC, [1, lh, lw, (config.qpMap ? 4 : 3) * window.count]),
             high: MLXArray(highNHWC, [targets.count, cropH, cropW, 3]),
             condition: MLXArray(vector, [1, config.conditionSize]),
             unknown: unknown,
@@ -394,14 +410,14 @@ final class LRUHandleCache {
 
     init(limit: Int) { self.limit = limit }
 
-    func open(_ url: URL, frames: Int? = nil) throws -> SourceHandle {
+    func open(_ url: URL, frames: Int? = nil, qp: Bool = false) throws -> SourceHandle {
         let key = url.path
         if let hit = maps[key] {
             order.removeAll { $0 == key }
             order.append(key)
             return hit
         }
-        let handle = try SourceHandle(url: url, expectedCount: frames)
+        let handle = try SourceHandle(url: url, expectedCount: frames, qp: qp)
         maps[key] = handle
         order.append(key)
         while maps.count > limit, let oldest = order.first {
@@ -425,11 +441,15 @@ final class SourceHandle {
     let count: Int
     private var reader: OpaquePointer?
     private var frames: [Int: [Float]] = [:]
+    private var maps: [Int: QPMap] = [:]
     private var frameOrder: [Int] = []
     private let frameLimit = 6
+    /// Also read the block QPs of every decoded picture (H.264 only, else reading a picture throws).
+    let qp: Bool
 
-    init(url: URL, expectedCount: Int? = nil) throws {
+    init(url: URL, expectedCount: Int? = nil, qp: Bool = false) throws {
         self.url = url
+        self.qp = qp
         var message = [CChar](repeating: 0, count: 512)
         let opened = message.withUnsafeMutableBufferPointer { buffer in
             url.path.withCString { source_open_fast($0, buffer.baseAddress, Int32(buffer.count)) }
@@ -456,7 +476,13 @@ final class SourceHandle {
     }
 
     func crop(frame: Int, x: Int, y: Int, width cropW: Int, height cropH: Int) throws -> [Float] {
+        try cropWithQP(frame: frame, x: x, y: y, width: cropW, height: cropH).rgb
+    }
+
+    /// The same window of the picture and, when this handle reads them, of its QP plane (QP/51 per pixel).
+    func cropWithQP(frame: Int, x: Int, y: Int, width cropW: Int, height cropH: Int) throws -> (rgb: [Float], qp: [Float]?) {
         let rgb = try decode(frame)
+        let qpPlane = maps[min(max(frame, 0), max(count - 1, 0))]?.plane(x: x, y: y, width: cropW, height: cropH)
         let plane = width * height
         var out = [Float](repeating: 0, count: cropW * cropH * 3)
         let outPlane = cropW * cropH
@@ -467,7 +493,7 @@ final class SourceHandle {
                 out.replaceSubrange(dst ..< dst + cropW, with: rgb[src ..< src + cropW])
             }
         }
-        return out
+        return (out, qpPlane)
     }
 
     private func decode(_ index: Int) throws -> [Float] {
@@ -484,11 +510,19 @@ final class SourceHandle {
         guard status == 0, Int(outW) == width, Int(outH) == height else {
             throw CLIError(String(cString: source_error(reader)))
         }
+        if qp {
+            do {
+                maps[clamped] = try QPMap.read(from: reader)
+            } catch {
+                throw CLIError("\(url.lastPathComponent): \(error)")
+            }
+        }
         frames[clamped] = rgb
         frameOrder.append(clamped)
         if frameOrder.count > frameLimit, let oldest = frameOrder.first {
             frameOrder.removeFirst()
             frames.removeValue(forKey: oldest)
+            maps.removeValue(forKey: oldest)
         }
         return rgb
     }
@@ -499,6 +533,7 @@ final class SourceHandle {
             self.reader = nil
         }
         frames.removeAll()
+        maps.removeAll()
     }
 
     deinit { close() }

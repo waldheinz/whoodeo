@@ -5,6 +5,42 @@ nonisolated struct FrameSize: Hashable {
     var height: Int
 }
 
+/// The H.264 quantizer of every 16×16 macroblock of one picture (luma QP, row by row). A net with
+/// `qp_map` gets it as one more plane per input frame: QP / 51, each block spread over its 16×16 pixels.
+nonisolated struct QPMap: Sendable {
+    static let maxQP: Float = 51
+
+    let mbWidth: Int
+    let mbHeight: Int
+    let values: [UInt8]
+
+    /// The map of the picture `source_frame` decoded last. Throws when it came without one.
+    static func read(from reader: OpaquePointer) throws -> QPMap {
+        let blocks = ((Int(source_width(reader)) + 15) / 16) * ((Int(source_height(reader)) + 15) / 16)
+        var values = [UInt8](repeating: 0, count: blocks)
+        var mbWidth: Int32 = 0
+        var mbHeight: Int32 = 0
+        let status = values.withUnsafeMutableBufferPointer { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return -1 }
+            return source_qp(reader, base, Int32(buffer.count), &mbWidth, &mbHeight)
+        }
+        guard status == 0 else { throw CLIError(String(cString: source_error(reader))) }
+        return QPMap(mbWidth: Int(mbWidth), mbHeight: Int(mbHeight), values: values)
+    }
+
+    /// QP / 51 of the pixels of a window of the picture, row by row. Blocks are copied, not interpolated.
+    func plane(x: Int, y: Int, width: Int, height: Int) -> [Float] {
+        var out = [Float](repeating: 0, count: width * height)
+        for row in 0..<height {
+            let block = min((y + row) / 16, mbHeight - 1) * mbWidth
+            for column in 0..<width {
+                out[row * width + column] = Float(values[block + min((x + column) / 16, mbWidth - 1)]) / Self.maxQP
+            }
+        }
+        return out
+    }
+}
+
 /// What the app knows about a loaded `.mlxmodel`.
 nonisolated struct PackageInfo {
     var arch: String
@@ -16,6 +52,8 @@ nonisolated struct PackageInfo {
     var conditionSize: Int
     /// Pictures per source frame: 2 for a net that splits a blend into both fields (double rate).
     var outFrames: Int = 1
+    /// The net takes the H.264 block QPs of every input frame as an extra plane (see `QPMap`).
+    var qpMap: Bool = false
 
     var takesCondition: Bool { conditionSize > 0 }
 
@@ -69,7 +107,8 @@ nonisolated final class Predictor {
             let c = simple.config
             info = PackageInfo(
                 arch: SimpleSR.arch, blocks: c.blocks, channels: c.channels,
-                step: c.step, inFrames: c.in_frames, conditionSize: 0, outFrames: simple.outFrames
+                step: c.step, inFrames: c.in_frames, conditionSize: 0, outFrames: simple.outFrames,
+                qpMap: simple.qpMap
             )
         case let align as MLXAlignModel:
             let c = align.config
@@ -97,7 +136,7 @@ nonisolated final class Predictor {
         if let problem = info.shapeError(width: width, height: height) {
             throw CLIError(problem)
         }
-        let count = info.inFrames * 3 * height * width
+        let count = info.inFrames * (info.qpMap ? 4 : 3) * height * width
         guard stack.count == count else {
             throw CLIError("Stapel hat \(stack.count) Werte, erwartet \(count)")
         }

@@ -159,6 +159,10 @@ enum TrainCLI {
             try valPreview(rest)
         case "lr-find":
             try lrFind(rest)
+        case "audit":
+            try TrainAudit.run(rest)
+        case "qp-check":
+            try TrainQPCheck.run(rest)
         case "run":
             try runCommand(rest)
         case "-h", "--help", "help":

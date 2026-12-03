@@ -7,6 +7,7 @@
 #include <libavutil/channel_layout.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/video_enc_params.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
@@ -64,6 +65,12 @@ struct SourceFile {
     // The index already has one slot per display picture; frame timestamps after
     // a seek are not a reliable display index, so position() counts from the key.
     int packed;
+    // Block QPs of the picture source_frame decoded last, one byte per 16x16 macroblock.
+    uint8_t *qp;
+    int qpCapacity;
+    int qpWidth;
+    int qpHeight;
+    int qpValid;
     char error[512];
 };
 
@@ -286,6 +293,7 @@ static int open_decoder(SourceFile *file, AVStream *stream, char *error, int err
     file->dec->pkt_timebase = stream->time_base;
     // One thread. Frame threading would add pictures the index count does not expect.
     file->dec->thread_count = 1;
+    file->dec->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
     if (file->packed) {
         // Coded order, then a one-frame I/P delay in decode_one, so a seek
         // emits the same display order as a sequential read.
@@ -460,6 +468,7 @@ SourceFile *source_open_fast(const char *path, char *error, int errorLength) {
 void source_close(SourceFile *file) {
     if (file == NULL) return;
     sws_freeContext(file->sws);
+    av_free(file->qp);
     av_freep(&file->rgb);
     av_frame_free(&file->reorderHeld);
     av_frame_free(&file->held);
@@ -798,6 +807,7 @@ static int reset_mpeg_decoder(SourceFile *file) {
     if (status < 0) return status;
     file->dec->pkt_timebase = stream->time_base;
     file->dec->thread_count = 1;
+    file->dec->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
     if (file->packed) {
         file->dec->flags |= AV_CODEC_FLAG_LOW_DELAY;
         file->dec->has_b_frames = 0;
@@ -1105,8 +1115,40 @@ static int clip_unreadable_tail(SourceFile *file) {
     return -1;
 }
 
+// Keeps the block QPs of `frame` (H.264 luma QP: base QP plus the block's delta) for source_qp,
+// or marks the picture as having none. Other codecs scale their quantizer differently, so only H.264 counts.
+static void capture_qp(SourceFile *file, const AVFrame *frame) {
+    file->qpValid = 0;
+    if (file->dec->codec_id != AV_CODEC_ID_H264) return;
+    const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_VIDEO_ENC_PARAMS);
+    if (side == NULL || frame->width <= 0 || frame->height <= 0) return;
+    const AVVideoEncParams *params = (const AVVideoEncParams *)side->data;
+    int mbWidth = (frame->width + 15) / 16;
+    int mbHeight = (frame->height + 15) / 16;
+    int bytes = mbWidth * mbHeight;
+    if (file->qpCapacity < bytes) {
+        uint8_t *grown = av_realloc(file->qp, (size_t)bytes);
+        if (grown == NULL) return;
+        file->qp = grown;
+        file->qpCapacity = bytes;
+    }
+    // Skipped blocks may be missing from the list; they keep the base QP.
+    memset(file->qp, params->qp < 0 ? 0 : params->qp > 255 ? 255 : params->qp, (size_t)bytes);
+    for (unsigned i = 0; i < params->nb_blocks; i++) {
+        const AVVideoBlockParams *block = av_video_enc_params_block(params, i);
+        int x = block->src_x / 16, y = block->src_y / 16;
+        if (x < 0 || y < 0 || x >= mbWidth || y >= mbHeight) continue;
+        int value = params->qp + block->delta_qp;
+        file->qp[y * mbWidth + x] = (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
+    }
+    file->qpWidth = mbWidth;
+    file->qpHeight = mbHeight;
+    file->qpValid = 1;
+}
+
 int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *width, int *height) {
     if (arrive(file, index) != 0) return -1;
+    capture_qp(file, file->frame);
     int status = convert(file, file->frame, rgb, capacity, width, height);
     av_frame_unref(file->frame);
     if (status != 0) {
@@ -1115,6 +1157,22 @@ int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *wid
     }
     file->nextIndex = index + 1;
     file->positioned = 1;
+    return 0;
+}
+
+int source_qp(SourceFile *file, uint8_t *qp, int capacity, int *mbWidth, int *mbHeight) {
+    if (!file->qpValid) {
+        snprintf(file->error, sizeof file->error, "keine Block-QPs: nur H.264 liefert sie");
+        return -1;
+    }
+    *mbWidth = file->qpWidth;
+    *mbHeight = file->qpHeight;
+    int bytes = file->qpWidth * file->qpHeight;
+    if (capacity < bytes) {
+        snprintf(file->error, sizeof file->error, "QP-Puffer ist zu klein");
+        return -1;
+    }
+    memcpy(qp, file->qp, (size_t)bytes);
     return 0;
 }
 

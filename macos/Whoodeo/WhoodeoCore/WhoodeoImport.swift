@@ -214,6 +214,7 @@ nonisolated extension WhoodeoDB {
                 "arch": SimpleSR.arch, "in_frames": simple.in_frames, "channels": simple.channels,
                 "blocks": simple.blocks, "out_frames": simple.out_frames ?? 1, "condition_size": 0, "compute": simple.compute ?? "float16", "imported": true,
                 "levels": (simple.levels ?? []).map(\.text), "frame_channels": simple.frame_channels ?? 0, "frame_blocks": simple.frame_blocks ?? 0,
+                "qp_map": simple.qp_map ?? false,
             ]
             return PackageMeta(
                 step: simple.step ?? 0, channels: simple.channels, blocksJSON: "[\(simple.blocks)]",

@@ -195,7 +195,7 @@ nonisolated enum CLI {
         let last = min(count + 2, film.facts.count)
         for index in 0..<last {
             let decodeStart = CFAbsoluteTimeGetCurrent()
-            let window = try wait { try await film.window(at: index, frames: predictor.info.inFrames) }
+            let window = try wait { try await film.window(at: index, frames: predictor.info.inFrames, qp: predictor.info.qpMap) }
             let decode = (CFAbsoluteTimeGetCurrent() - decodeStart) * 1000
             let modelStart = CFAbsoluteTimeGetCurrent()
             let predicted = try predictor.predict(

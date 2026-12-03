@@ -11,11 +11,11 @@ nonisolated protocol UpscaleNet: AnyObject {
     /// Length of the codec condition vector, 0 when the net has none.
     var conditionSize: Int { get }
     func replaceWeights(_ weights: [String: MLXArray])
-    /// `low` (B, H, W, 3·inFrames) in [0, 1]. `z` is the normalized latent in fp32 when the net has one
+    /// `low` (B, H, W, 3·inFrames) in [0, 1], 4·inFrames for a net with `qp_map` (QP planes after the color). `z` is the normalized latent in fp32 when the net has one
     /// and `latent` is set; `rgb` is (B·outFrames, 2H, 2W, 3) in fp32, unclipped, when `pixels` is set.
     /// The outputs of one window follow each other in the batch axis.
     func forward(_ low: MLXArray, condition: MLXArray, latent: Bool, pixels: Bool) -> (z: MLXArray?, rgb: MLXArray?)
-    /// Planar 3·inFrames × H × W in, planar outFrames × 3 × 2H × 2W out.
+    /// Planar 3·inFrames × H × W in (4·inFrames with `qp_map`), planar outFrames × 3 × 2H × 2W out.
     func predict(stack: [Float], width: Int, height: Int, condition: [Float], frames: FrameKeys?) -> [Float]
 }
 
@@ -38,6 +38,7 @@ nonisolated func loadUpscaleNet(url: URL) throws -> UpscaleNet {
 /// a 3×3 conv to outFrames·3·2² channels, pixel shuffle to 2× per output picture, plus the
 /// bilinearly upscaled center frame for each. With 2 outputs the net yields both fields of a blend.
 /// A size that does not divide by 2^levels is edge-padded and the output cropped back.
+/// With `qp_map` the extractor of each frame gets a fourth input plane: the frame's H.264 block QPs (QP/51).
 /// Without levels and extractor this is exactly the original early-fusion net.
 nonisolated final class SimpleSR: UpscaleNet {
     struct Config: Codable {
@@ -54,6 +55,8 @@ nonisolated final class SimpleSR: UpscaleNet {
         /// Shared per-frame extractor (late fusion); missing or 0: the frames go stacked into the stem.
         var frame_channels: Int? = nil
         var frame_blocks: Int? = nil
+        /// The input holds one QP plane per frame after the 3·in_frames color planes (extractor input 4 wide); missing: none.
+        var qp_map: Bool? = nil
     }
 
     struct Level: Codable, Equatable, Sendable {
@@ -90,6 +93,7 @@ nonisolated final class SimpleSR: UpscaleNet {
     var conditionSize: Int { 0 }
     private var levels: [Level] { config.levels ?? [] }
     private var frameChannels: Int { config.frame_channels ?? 0 }
+    var qpMap: Bool { config.qp_map ?? false }
 
     init(url: URL) throws {
         let data = try Data(contentsOf: url.appendingPathComponent("config.json"))
@@ -115,7 +119,7 @@ nonisolated final class SimpleSR: UpscaleNet {
         var w: [String: MLXArray] = [:]
         let fc = c.frame_channels ?? 0
         if fc > 0 {
-            TrainModel.addConv("frame.stem", out: fc, inCh: 3, into: &w)
+            TrainModel.addConv("frame.stem", out: fc, inCh: c.qp_map == true ? 4 : 3, into: &w)
             for index in 0..<(c.frame_blocks ?? 0) {
                 TrainModel.addResidual("frame.blocks.\(index)", channels: fc, into: &w)
             }
@@ -167,19 +171,35 @@ nonisolated final class SimpleSR: UpscaleNet {
         return x.reshaped([b, h, w, n, s, s, 3]).transposed(0, 3, 1, 4, 2, 5, 6).reshaped([b * n, h * s, w * s, 3])
     }
 
-    /// `low` (B, H, W, 3·inFrames) in [0, 1] -> (B·outFrames, 2H, 2W, 3) in fp32, unclipped.
-    func callAsFunction(_ low: MLXArray) -> MLXArray {
-        let low = low.asType(.float32)
+    /// `low` (B, H, W, 3·inFrames) in [0, 1], with `qp_map` 4·inFrames: the color of all frames, then
+    /// their QP planes -> (B·outFrames, 2H, 2W, 3) in fp32, unclipped.
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        var low = input.asType(.float32)
+        var qp: MLXArray?
+        if qpMap {
+            let colors = 3 * config.in_frames
+            precondition(low.dim(3) == colors + config.in_frames, "SimpleSR: qp_map braucht \(colors + config.in_frames) Kanäle, nicht \(low.dim(3))")
+            qp = low[0..., 0..., 0..., colors...]
+            low = low[0..., 0..., 0..., 0 ..< colors]
+        }
         let height = low.dim(1), width = low.dim(2)
         let multiple = 1 << levels.count
         let padH = (multiple - height % multiple) % multiple, padW = (multiple - width % multiple) % multiple
         var x = low.asType(dtype)
+        var qpPlanes = qp?.asType(dtype)
         if padH > 0 || padW > 0 {
-            x = padded(x, widths: [0, .init((0, padH)), .init((0, padW)), 0], mode: .edge)
+            let widths: [IntOrPair] = [0, .init((0, padH)), .init((0, padW)), 0]
+            x = padded(x, widths: widths, mode: .edge)
+            if let planes = qpPlanes { qpPlanes = padded(planes, widths: widths, mode: .edge) }
         }
         if frameChannels > 0 {
             let b = x.dim(0), h = x.dim(1), w = x.dim(2), f = config.in_frames
-            var frames = x.reshaped([b, h, w, f, 3]).transposed(0, 3, 1, 2, 4).reshaped([b * f, h, w, 3])
+            var colored = x.reshaped([b, h, w, f, 3])
+            if let planes = qpPlanes {
+                colored = concatenated([colored, planes.reshaped([b, h, w, f, 1])], axis: 4)
+            }
+            let inputChannels = colored.dim(4)
+            var frames = colored.transposed(0, 3, 1, 2, 4).reshaped([b * f, h, w, inputChannels])
             frames = conv("frame.stem", frames)
             for index in 0..<(config.frame_blocks ?? 0) {
                 frames = residual("frame.blocks.\(index)", frames)
@@ -221,7 +241,8 @@ nonisolated final class SimpleSR: UpscaleNet {
     }
 
     func predict(stack: [Float], width: Int, height: Int, condition: [Float], frames: FrameKeys?) -> [Float] {
-        let low = MLXArray(stack, [1, 3 * config.in_frames, height, width]).transposed(0, 2, 3, 1)
+        let planes = (qpMap ? 4 : 3) * config.in_frames
+        let low = MLXArray(stack, [1, planes, height, width]).transposed(0, 2, 3, 1)
         let key = FrameSize(width: width, height: height)
         let run: (MLXArray) -> MLXArray
         if let held = compiledPredict[key] {

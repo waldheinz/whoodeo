@@ -1,0 +1,112 @@
+import Foundation
+import MLX
+
+/// `whoodeo-train qp-check`: draws training crops of a qp-map run the way the loader cuts them, to check the
+/// QP plane lines up with the picture. Prints the shape and the QP range of every sample, and writes
+/// `NN-low.png` (center frame), `NN-qp.png` (QP plane, blue is low, red is high) and `NN-overlay.png` to `--out`.
+/// `--file <low.mkv> --frame N` instead reads one low frame whole and a window of it, and checks that the window's
+/// QP plane is the same cut of the full plane; the sum of the full plane (QP/51 · 51) is for comparing with other tools.
+/// With `--model <dir>` (a `.mlxmodel` with qp_map) it also runs the net and prints how much the output changes
+/// when the QP planes are set to a constant, so a net that ignores them shows 0.
+enum TrainQPCheck {
+    static func run(_ args: [String]) throws {
+        var flags = FlagParser(args)
+        let count = flags.int("count") ?? 4
+        let crop = flags.int("crop") ?? 256
+        let seed = flags.uint64("seed") ?? 7
+        let split = flags.string("split") ?? "train"
+        let presets = flags.string("presets").map { TrainConfig.intList($0) } ?? []
+        let out = flags.string("out").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        let modelPath = flags.string("model")
+        let file = flags.string("file")
+        let frame = flags.int("frame") ?? 0
+        try flags.finish()
+        if let file {
+            try checkFile(URL(fileURLWithPath: (file as NSString).expandingTildeInPath), frame: frame)
+            return
+        }
+        var config = TrainConfig(name: "qp-check")
+        config.arch = SimpleSR.arch
+        config.qpMap = true
+        config.inFrames = 5
+        config.cropSize = crop == 0 ? nil : crop
+        config.presets = presets
+        config = try config.validated()
+        let net = try modelPath.map { try loadUpscaleNet(url: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
+        let db = try WhoodeoDB.openDefault()
+        let data = try TrainDataset(db: db, split: split, config: config, seed: seed)
+        let samples = try data.previewSamples(count)
+        if let out { try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true) }
+        let f = config.inFrames
+        for (index, sample) in samples.enumerated() {
+            let low = sample.low
+            eval(low)
+            let height = low.dim(1), width = low.dim(2), channels = low.dim(3)
+            let values = low.asArray(Float.self)
+            let finite = values.allSatisfy { $0.isFinite }
+            var line = "\(sample.meta.preset) \(width)x\(height)x\(channels)"
+            line += finite ? "" : " NICHT ENDLICH"
+            for frame in 0..<f {
+                let channel = 3 * f + frame
+                var lo = Float.infinity, hi = -Float.infinity, sum: Float = 0
+                for pix in 0..<(width * height) {
+                    let v = values[pix * channels + channel]
+                    lo = min(lo, v); hi = max(hi, v); sum += v
+                }
+                line += String(format: " | QP%d %.0f..%.0f (mittel %.1f)", frame, lo * 51, hi * 51, sum / Float(width * height) * 51)
+            }
+            if let net {
+                let constant = MLX.concatenated(
+                    [low[0..., 0..., 0..., 0 ..< 3 * f], MLXArray.full([1, height, width, f], values: MLXArray(Float(0.5)))], axis: 3
+                )
+                let a = net.forward(low, condition: sample.condition, latent: false, pixels: true).rgb!
+                let b = net.forward(constant, condition: sample.condition, latent: false, pixels: true).rgb!
+                let change = abs(a - b).mean()
+                let size = abs(a).mean()
+                eval(change, size)
+                line += String(format: " | Ausgabe %dx%d, Änderung bei konstanter Karte %.6f (Betrag %.3f)", a.dim(2), a.dim(1), change.item(Float.self), size.item(Float.self))
+                if !a.asArray(Float.self).allSatisfy({ $0.isFinite }) { line += " AUSGABE NICHT ENDLICH" }
+            }
+            print(line)
+            guard let out else { continue }
+            let plane = width * height
+            let center = 3 * (f / 2)
+            var color = [Float](repeating: 0, count: plane * 3)
+            var heat = [Float](repeating: 0, count: plane * 3)
+            var overlay = [Float](repeating: 0, count: plane * 3)
+            for pix in 0..<plane {
+                let t = min(max((values[pix * channels + 3 * f + f / 2] * 51 - 6) / 36, 0), 1)
+                let rgb = [t, 1 - abs(2 * t - 1), 1 - t]
+                for c in 0..<3 {
+                    let v = values[pix * channels + center + c]
+                    color[c * plane + pix] = v
+                    heat[c * plane + pix] = rgb[c]
+                    overlay[c * plane + pix] = 0.55 * v + 0.45 * rgb[c]
+                }
+            }
+            for (name, planar) in [("low", color), ("qp", heat), ("overlay", overlay)] {
+                guard let image = PlaygroundImage.image(planar: planar, width: width, height: height) else {
+                    throw CLIError("Bild \(index) lässt sich nicht schreiben")
+                }
+                try PlaygroundImage.savePNG(image, to: out.appendingPathComponent(String(format: "%02d-%@.png", index, name)))
+            }
+        }
+    }
+
+    private static func checkFile(_ url: URL, frame: Int) throws {
+        let handle = try SourceHandle(url: url, qp: true)
+        let w = handle.width, h = handle.height
+        let full = try handle.cropWithQP(frame: frame, x: 0, y: 0, width: w, height: h)
+        guard let plane = full.qp else { throw CLIError("keine QP-Ebene") }
+        let sum = plane.reduce(0) { $0 + Double($1) * 51 }
+        print("\(w)x\(h) Bild \(frame): QP-Summe \(Int(sum.rounded())) mittel \(String(format: "%.3f", sum / Double(w * h)))")
+        let x = 38, y = 22, cw = min(100, w - x), ch = min(60, h - y)
+        let part = try handle.cropWithQP(frame: frame, x: x, y: y, width: cw, height: ch)
+        guard let cut = part.qp else { throw CLIError("keine QP-Ebene") }
+        var same = true
+        for row in 0..<ch {
+            for column in 0..<cw where cut[row * cw + column] != plane[(y + row) * w + x + column] { same = false }
+        }
+        print("Ausschnitt \(cw)x\(ch) bei (\(x), \(y)): \(same ? "gleich dem Schnitt der ganzen Ebene" : "ABWEICHUNG")")
+    }
+}
