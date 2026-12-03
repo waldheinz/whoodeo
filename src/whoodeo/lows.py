@@ -2,9 +2,9 @@
 
 A master is cut on a fixed grid of `settings.clip_frames` frames (the last
 clip takes the rest). A low file covers master frames
-[start_frame, start_frame + frame_count) for one preset and is named by a
-hash of its parameters, `low/ab/cd/<hash>.mkv`. Older rows may cover a whole
-master under any path; a row counts for every grid clip inside its range.
+[start_frame, start_frame + frame_count) for one preset and lives at
+`low/<preset>/<title>.<rung>/<start frame, 6 digits>.mkv`. Some rows cover
+several grid clips; a row counts for every grid clip inside its range.
 
 The planner goes wide first: each job picks the preset with the least
 material, then the next clip in one seeded shuffle that this preset still
@@ -13,7 +13,7 @@ spread across masters. Up to `fanout - 1` other presets that lack the same
 clip (least material first) share the decode.
 """
 
-import hashlib
+import fnmatch
 import json
 import random
 import re
@@ -61,11 +61,18 @@ def load_presets(conn, names=None):
         )
     ]
     if names:
-        by_name = {p.name: p for p in presets}
-        missing = [n for n in names if n not in by_name]
+        chosen, seen, missing = [], set(), []
+        for pattern in names:
+            hit = [p for p in presets if p.name not in seen and fnmatch.fnmatchcase(p.name, pattern)]
+            if not hit:
+                missing.append(pattern)
+                continue
+            for preset in hit:
+                seen.add(preset.name)
+                chosen.append(preset)
         if missing:
-            raise SystemExit("unknown or disabled preset: " + ", ".join(missing))
-        presets = [by_name[n] for n in names]
+            raise SystemExit("no enabled preset matches: " + ", ".join(missing))
+        presets = chosen
     for preset in presets:
         split_args(preset.args, 4, 4)  # fail early on a broken recipe
     return presets
@@ -85,13 +92,9 @@ def clip_grid(frames, size):
     return [(i * size, size if i < n - 1 else frames - i * size) for i in range(n)]
 
 
-def clip_path(master, start, count, preset):
-    key = "|".join([
-        master.title, master.rung, str(start), str(count),
-        preset.name, preset.args, f"{preset.num}/{preset.den}",
-    ])
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-    return f"low/{digest[:2]}/{digest[2:4]}/{digest}.mkv"
+def clip_path(master, start, preset):
+    """One file per (preset, master, start frame); the database allows one row for that triple."""
+    return f"low/{preset.name}/{master.title}.{master.rung}/{start:06d}.mkv"
 
 
 def split_args(args, w2, h2):
@@ -256,35 +259,31 @@ def encode_clip(root, master, clock, start, count, presets, paths):
 class Plan:
     """Breadth-first job list over (master, clip, preset)."""
 
-    def __init__(self, conn, masters, presets, clip_frames, seed, fanout, reencode=False):
+    def __init__(self, conn, masters, presets, clip_frames, seed, fanout):
         self.masters = {m.id: m for m in masters}
         self.presets = presets
         self.fanout = fanout
-        self.reencode = reencode
         self.grid = {m.id: clip_grid(m.frames, clip_frames) for m in masters}
-        self.pieces = {}  # (master id, preset) -> [(start, count, rel_path, fresh)]
+        self.pieces = {}  # (master id, preset) -> [(start, count)]
         names = {p.name: p for p in presets}
-        for r in conn.execute("SELECT master_id, preset, start_frame, frame_count, rel_path FROM source_variants"):
+        for r in conn.execute("SELECT master_id, preset, start_frame, frame_count FROM source_variants"):
             master = self.masters.get(r["master_id"])
             preset = names.get(r["preset"])
             if master is None or preset is None:
                 continue
-            fresh = r["rel_path"] == clip_path(master, r["start_frame"], r["frame_count"], preset)
-            self.pieces.setdefault((master.id, preset.name), []).append(
-                (r["start_frame"], r["frame_count"], r["rel_path"], fresh)
-            )
+            self.pieces.setdefault((master.id, preset.name), []).append((r["start_frame"], r["frame_count"]))
         self.order = [(m.id, i) for m in masters for i in range(len(self.grid[m.id]))]
         random.Random(seed).shuffle(self.order)
         self.turn = 0  # next search start in `order`, so jobs do not stick on one clip
         self.planned = set()
         self.material = {p.name: 0 for p in presets}
         for (mid, name), pieces in self.pieces.items():
-            self.material[name] += sum(c for s, c, _, fresh in pieces if fresh or not reencode)
+            self.material[name] += sum(c for _, c in pieces)
 
     def covered(self, mid, name, start, count):
         return any(
-            s <= start and start + count <= s + c and (fresh or not self.reencode)
-            for s, c, _, fresh in self.pieces.get((mid, name), [])
+            s <= start and start + count <= s + c
+            for s, c in self.pieces.get((mid, name), [])
         )
 
     def missing(self, mid, index, name):
@@ -327,23 +326,8 @@ class Plan:
             self.turn = (pos + 1) % len(self.order)
             yield self.masters[mid], index, group
 
-    def add(self, master, start, count, preset, rel):
-        self.pieces.setdefault((master.id, preset.name), []).append((start, count, rel, True))
-
-    def stale_done(self, master, preset):
-        """Stale pieces of this master/preset whose grid clips all exist fresh now."""
-        done = []
-        for piece in self.pieces.get((master.id, preset.name), []):
-            s, c, rel, fresh = piece
-            if fresh:
-                continue
-            inside = [(gs, gc) for gs, gc in self.grid[master.id] if s <= gs and gs + gc <= s + c]
-            if all(
-                any(fs <= gs and gs + gc <= fs + fc for fs, fc, _, f in self.pieces[(master.id, preset.name)] if f)
-                for gs, gc in inside
-            ):
-                done.append(piece)
-        return done
+    def add(self, master, start, count, preset):
+        self.pieces.setdefault((master.id, preset.name), []).append((start, count))
 
 
 def remember(conn, master, preset, start, count, rel):
@@ -362,12 +346,12 @@ def stamp():
 
 
 def run_lows(conn, root, args):
-    presets = load_presets(conn, [n for n in (args.presets or "").split(",") if n.strip()])
+    presets = load_presets(conn, [n for n in re.split(r"[,\s]+", args.presets or "") if n])
     masters = load_masters(conn)
     clip_frames = int(db.setting(conn, "clip_frames") or 0)
     if clip_frames < 2 or clip_frames % 12:
         raise SystemExit("settings.clip_frames must be a positive multiple of 12")
-    plan = Plan(conn, masters, presets, clip_frames, args.seed, args.fanout, reencode=args.reencode_stale)
+    plan = Plan(conn, masters, presets, clip_frames, args.seed, args.fanout)
     total = plan.remaining()
     print(f"{stamp()} {len(presets)} presets, {len(masters)} masters, clip {clip_frames} frames, "
           f"{total} clip encodes missing, fanout {args.fanout}, seed {args.seed}", flush=True)
@@ -398,7 +382,7 @@ def run_lows(conn, root, args):
                 if len(clocks) > 64:
                     clocks.clear()
                 clocks[master.id] = MasterClock(path, master.frames)
-            paths = [clip_path(master, start, count, p) for p in group]
+            paths = [clip_path(master, start, p) for p in group]
             results = encode_clip(root, master, clocks[master.id], start, count, group, paths)
         except (RuntimeError, OSError, ValueError) as exc:
             results = {p.name: str(exc) for p in group}
@@ -411,19 +395,9 @@ def run_lows(conn, root, args):
                 print(f"{stamp()} FAIL master {master.id} clip {index} {preset.name}: {error}", file=sys.stderr, flush=True)
                 continue
             remember(conn, master, preset, start, count, rel)
-            plan.add(master, start, count, preset, rel)
+            plan.add(master, start, count, preset)
             written += (root / rel).stat().st_size
             done += 1
-            if args.reencode_stale:
-                for piece in plan.stale_done(master, preset):
-                    conn.execute(
-                        "DELETE FROM source_variants WHERE master_id = ? AND preset = ? AND start_frame = ? AND rel_path = ?",
-                        (master.id, preset.name, piece[0], piece[2]),
-                    )
-                    conn.commit()
-                    (root / piece[2]).unlink(missing_ok=True)
-                    plan.pieces[(master.id, preset.name)].remove(piece)
-                    print(f"{stamp()} replaced {piece[2]}", flush=True)
         elapsed = time.monotonic() - started
         rate = done / elapsed * 3600 if elapsed > 0 else 0
         eta = (total - done - failed) / rate if rate > 0 else 0
@@ -456,12 +430,9 @@ def stats(conn):
 
 
 def add_low_options(parser):
-    parser.add_argument("--presets", help="comma-separated preset names; default is every enabled preset")
+    parser.add_argument("--presets", help="comma-separated preset names or patterns (fnmatch, e.g. blend-x264-*); default is every enabled preset")
     parser.add_argument("--fanout", type=int, default=5, help="presets encoded from one decode (default 5)")
     parser.add_argument("--seed", type=int, default=0, help="shuffle of the clip order (default 0)")
     parser.add_argument("--max-gb", type=float, default=None, help="stop after writing this many GB")
     parser.add_argument("--limit", type=int, default=None, help="stop after this many jobs (dry run: list this many, default 20)")
-    parser.add_argument("--reencode-stale", action="store_true",
-                        help="treat rows whose path does not match the current recipe hash as missing; "
-                             "a stale file is deleted once its clips exist fresh")
     parser.add_argument("-n", "--dry-run", action="store_true", help="print the first jobs and write nothing")
