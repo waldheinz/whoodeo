@@ -7,10 +7,12 @@ clip takes the rest). A low file covers master frames
 several grid clips; a row counts for every grid clip inside its range.
 
 The planner goes wide first: each job picks the preset with the least
-material, then the next clip in one seeded shuffle that this preset still
-lacks, starting after the clip of the previous job so consecutive jobs
-spread across masters. Up to `fanout - 1` other presets that lack the same
-clip (least material first) share the decode.
+material, then a clip that this preset still lacks. Among those it prefers
+a clip that as many of the next-poorest `fanout - 1` presets also lack, so
+the decode is shared; the seeded shuffle, starting after the previous
+job's clip, breaks ties so consecutive jobs spread across masters. Up to
+`fanout - 1` other presets that lack the chosen clip (least material
+first) share the decode.
 """
 
 import fnmatch
@@ -101,6 +103,8 @@ def split_args(args, w2, h2):
     """(filter chain, encoder tokens) of a preset. {w2}/{h2} become the low size.
 
     The chain is mandatory: it must scale the master to exactly w2 x h2.
+    {low_frames} is left as-is here and replaced in encode_clip with the expected
+    output length, so a chain may end with trim=end_frame={low_frames}.
     """
     tokens = shlex.split(args.replace("{w2}", str(w2)).replace("{h2}", str(h2)))
     vf = None
@@ -211,6 +215,8 @@ def encode_clip(root, master, clock, start, count, presets, paths):
     branches, outputs, temps = [], [], []
     for i, (preset, rel) in enumerate(zip(presets, paths)):
         vf, rest = split_args(preset.args, w2, h2)
+        want = preset.low_frames(count)
+        vf = vf.replace("{low_frames}", str(want))
         vf = re.sub(r"\[([A-Za-z0-9_]+)\]", rf"[b{i}_\1]", vf)
         if (preset.num, preset.den) == (1, 1):
             rate_args = ["-fps_mode", "passthrough"]
@@ -218,6 +224,7 @@ def encode_clip(root, master, clock, start, count, presets, paths):
             on, od = rn * preset.den, rd * preset.num
             vf += f",setpts=N/({on}/{od}*TB)"
             rate_args = ["-r", f"{on}/{od}", "-fps_mode", "cfr"]
+        rate_args += ["-frames:v", str(want)]
         branches.append(f"[s{i}]{vf}[v{i}]")
         out = root / rel
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -275,7 +282,12 @@ class Plan:
         self.order = [(m.id, i) for m in masters for i in range(len(self.grid[m.id]))]
         random.Random(seed).shuffle(self.order)
         self.turn = 0  # next search start in `order`, so jobs do not stick on one clip
-        self.planned = set()
+        self.lacking = {p.name: set() for p in presets}  # (master id, clip index)
+        for mid, i in self.order:
+            start, count = self.grid[mid][i]
+            for p in presets:
+                if not self.covered(mid, p.name, start, count):
+                    self.lacking[p.name].add((mid, i))
         self.material = {p.name: 0 for p in presets}
         for (mid, name), pieces in self.pieces.items():
             self.material[name] += sum(c for _, c in pieces)
@@ -287,41 +299,53 @@ class Plan:
         )
 
     def missing(self, mid, index, name):
-        start, count = self.grid[mid][index]
-        return (mid, index, name) not in self.planned and not self.covered(mid, name, start, count)
+        return (mid, index) in self.lacking[name]
 
     def remaining(self):
-        return sum(1 for mid, i in self.order for p in self.presets if self.missing(mid, i, p.name))
+        return sum(len(s) for s in self.lacking.values())
 
-    def next_clip(self, name, start):
-        """Next missing clip for `name` in the shuffle, starting at `start` and wrapping."""
+    def next_clip(self, name, start, want):
+        """Missing clip for `name` after `start`, preferring ones that also lack the most of `want`.
+
+        `want` are the partner candidates (least material first, at most
+        fanout-1). The score is how many of them also miss the clip. Ties keep
+        the first hit in the shuffle so jobs keep spreading across masters.
+        """
         n = len(self.order)
         if n == 0:
             return None
+        cap = len(want)
+        best = None
+        best_score = -1
         for k in range(n):
             pos = (start + k) % n
             mid, i = self.order[pos]
-            if self.missing(mid, i, name):
-                return mid, i, pos
-        return None
+            if not self.missing(mid, i, name):
+                continue
+            score = sum(1 for p in want if self.missing(mid, i, p.name))
+            if score > best_score:
+                best_score = score
+                best = (mid, i, pos)
+                if best_score >= cap:
+                    return best
+        return best
 
     def jobs(self):
         """Yield (master, clip index, [presets]) until every clip of every preset exists."""
         while True:
-            live = [p for p in self.presets if self.next_clip(p.name, 0) is not None]
+            live = [p for p in self.presets if self.lacking[p.name]]
             if not live:
                 return
-            first = min(live, key=lambda p: (self.material[p.name], p.name))
-            found = self.next_clip(first.name, self.turn)
+            live.sort(key=lambda p: (self.material[p.name], p.name))
+            first = live[0]
+            want = live[1 : self.fanout]
+            found = self.next_clip(first.name, self.turn, want)
             mid, index, pos = found
-            others = sorted(
-                (p for p in self.presets if p is not first and self.missing(mid, index, p.name)),
-                key=lambda p: (self.material[p.name], p.name),
-            )
+            others = [p for p in live[1:] if self.missing(mid, index, p.name)]
             group = [first, *others][: self.fanout]
             count = self.grid[mid][index][1]
             for p in group:
-                self.planned.add((mid, index, p.name))
+                self.lacking[p.name].remove((mid, index))
                 self.material[p.name] += count
             self.turn = (pos + 1) % len(self.order)
             yield self.masters[mid], index, group
