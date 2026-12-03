@@ -249,7 +249,8 @@ nonisolated final class SimpleSR: UpscaleNet {
             run = held
         } else {
             let compiled = compile { (low: MLXArray) in
-                clip(self(low), min: Float(0), max: Float(1)).transposed(0, 3, 1, 2)
+                // Planar layout, laid out in memory on the GPU: reading it back is one memcpy.
+                clip(self(low), min: Float(0), max: Float(1)).transposed(0, 3, 1, 2).contiguous()
             }
             compiledPredict[key] = compiled
             run = compiled

@@ -145,7 +145,9 @@ nonisolated final class Predictor {
         let values = condition ?? [Float](repeating: 0, count: info.conditionSize)
         let flat = mlx.predict(stack: stack, width: width, height: height, condition: values, frames: frames)
         let size = 3 * 4 * width * height
-        let images = stride(from: 0, to: flat.count, by: size).map { Array(flat[$0 ..< min($0 + size, flat.count)]) }
+        let images = flat.count <= size
+            ? [flat]
+            : stride(from: 0, to: flat.count, by: size).map { Array(flat[$0 ..< min($0 + size, flat.count)]) }
         return Prediction(
             images: images, width: 2 * width, height: 2 * height,
             milliseconds: (CFAbsoluteTimeGetCurrent() - started) * 1000

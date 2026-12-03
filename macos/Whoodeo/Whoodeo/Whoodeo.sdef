@@ -71,6 +71,18 @@
             <property name="filling" code="Wflg" type="integer" access="r" description="Bild, das der Hintergrund gerade rechnet. 0, wenn er steht.">
                 <cocoa key="scriptFilling"/>
             </property>
+            <property name="scale rate" code="Wscr" type="real" access="r" description="Bilder pro Sekunde, die das Modell in den letzten 10 s geliefert hat (Fill und Wiedergabe). Bilder aus dem Cache zählen nicht.">
+                <cocoa key="scriptScaleRate"/>
+            </property>
+            <property name="shown rate" code="Wshr" type="real" access="r" description="Wie schnell das Bild vorrückt, in Bildern pro Sekunde über die letzten 10 s (Filmrate im Cache, darunter an der Kante des Upscalers).">
+                <cocoa key="scriptShownRate"/>
+            </property>
+            <property name="shown gaps" code="Wshg" type="text" access="r" description="Abstand der Meldungen der Wiedergabeuhr über ein neues Bild in den letzten 10 s, zum Beispiel „n 240 · min 15 · Median 17 · p95 20 · max 120 ms“. Gleichmäßig heißt: Median und p95 liegen nah beieinander.">
+                <cocoa key="scriptShownGaps"/>
+            </property>
+            <property name="clock rate" code="Wclk" type="real" access="r" description="Tempo der Wiedergabeuhr: 1 im Cache mit Filmrate, darunter an der Kante des Upscalers, 0 beim Warten.">
+                <cocoa key="scriptClockRate"/>
+            </property>
             <property name="model" code="Wmod" type="text" access="rw" description="Das Upscale-Modell des offenen Films, zum Beispiel „flexibel · Schritt 21250“ (Anzeigename · Schritt). Leer bedeutet kein Upscaler: Vorschau und Export in Originalgröße. Die Wahl bleibt beim Film. Ohne offenen Film setzt der Wert die Vorgabe für neue Filme.">
                 <cocoa key="scriptModel"/>
             </property>

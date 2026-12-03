@@ -130,6 +130,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated { Session.current?.fillingBild ?? 0 }
     }
 
+    @objc var scriptScaleRate: Double {
+        MainActor.assumeIsolated { Session.current?.scaledPerSecond ?? 0 }
+    }
+
+    @objc var scriptShownRate: Double {
+        MainActor.assumeIsolated { Session.current?.shownMeasure.rate ?? 0 }
+    }
+
+    @objc var scriptShownGaps: String {
+        MainActor.assumeIsolated { Session.current?.shownMeasure.gaps ?? "keine" }
+    }
+
+    @objc var scriptClockRate: Double {
+        MainActor.assumeIsolated { Session.current?.clockRate ?? 0 }
+    }
+
     @objc var scriptModel: String {
         get { MainActor.assumeIsolated { Session.current?.scriptModelName ?? "" } }
         set {
@@ -260,6 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         "scriptFrame", "scriptFrameCount", "scriptPlaying", "scriptShowingOriginal", "scriptFillEnabled",
         "scriptShowingComparison", "scriptComparisonComputing", "scriptComparisonCached", "scriptComparisonModel",
         "scriptStatus", "scriptFillError", "scriptCachedFrames", "scriptFilling",
+        "scriptScaleRate", "scriptShownRate", "scriptShownGaps", "scriptClockRate",
         "scriptModel", "scriptModels",
         "scriptCodec", "scriptSourceCodec", "scriptActiveCodec", "scriptTiming", "scriptPipeline", "scriptPipelineShown", "scriptColorGrade", "scriptInPoint", "scriptOutPoint", "scriptExporting",
         "scriptCurrentFilm", "scriptFilms", "scriptMainPane", "scriptTrainerPath",

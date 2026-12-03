@@ -133,7 +133,9 @@ nonisolated final class Engine: @unchecked Sendable {
             self.cancelExport = false
             self.lock.unlock()
             MLXCache.beginWork()
+            ComputeActivity.begin()
             defer {
+                ComputeActivity.end()
                 MLXCache.endWork()
                 self.lock.lock()
                 self.hold = false
@@ -186,7 +188,9 @@ nonisolated final class Engine: @unchecked Sendable {
             self.cancelExport = false
             self.lock.unlock()
             MLXCache.beginWork()
+            ComputeActivity.begin()
             defer {
+                ComputeActivity.end()
                 MLXCache.endWork()
                 self.lock.lock()
                 self.hold = false
@@ -268,7 +272,11 @@ nonisolated final class Engine: @unchecked Sendable {
 
     private func drain() {
         MLXCache.beginWork()
-        defer { MLXCache.endWork() }
+        ComputeActivity.begin()
+        defer {
+            ComputeActivity.end()
+            MLXCache.endWork()
+        }
         while true {
             lock.lock()
             if closing {

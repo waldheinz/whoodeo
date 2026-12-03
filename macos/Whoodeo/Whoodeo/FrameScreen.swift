@@ -353,6 +353,7 @@ final class FrameScreen {
         lastShown = index
         enqueued = index
         failures.withLock { $0 = 0 }
+        cursorLock.withLock { $0.reset() }
         playing = true
         display.preventsDisplaySleepDuringVideoPlayback = true
         // The first sample shows as soon as it is decoded; the clock starts after the cushion.
@@ -443,9 +444,23 @@ final class FrameScreen {
         enqueued = cursorLock.withLock { $0.next }
         holding = false
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = preroll(enqueued)
-        synchronizer.rate = 1
+        synchronizer.rate = pacedRate(ahead: enqueued - lastShown)
         cursorLock.withLock { $0.wake = false }
     }
+
+    /// The clock's speed. In the cache it is the film's. At the upscaler's edge it follows the rate the
+    /// frames come in, so they show evenly instead of waiting and then showing a pair at once. A buffer
+    /// of three frames is the aim: more ahead speeds the clock up a little, less slows it down. The pull is weak: a pair arriving at once
+    /// moves `ahead` by two, and the speed should not follow that.
+    private func pacedRate(ahead: Int) -> Float {
+        let supply = cursorLock.withLock { $0.supply(now: ProcessInfo.processInfo.systemUptime) }
+        guard let supply else { return 1 }
+        let correction = min(1.3, max(0.7, 1 + 0.03 * Double(ahead - 3)))
+        return Float(min(1, max(0.05, supply / fps * correction)))
+    }
+
+    /// The speed of the clock, 1 at the film's rate. 0 while it waits.
+    var clockRate: Double { Double(synchronizer.rate) }
 
     private func consider(_ time: CMTime) {
         guard playing, clockStarted else { return }
@@ -464,6 +479,10 @@ final class FrameScreen {
         let shown = enqueued > startIndex ? min(raw, max(enqueued - 1, startIndex)) : startIndex
         lastShown = shown
         onEvent?(.show(shown))
+        if synchronizer.rate > 0 {
+            let target = pacedRate(ahead: enqueued - raw)
+            if abs(synchronizer.rate - target) > 0.02 { synchronizer.rate = target }
+        }
         if raw >= enqueued, enqueued < count {
             if synchronizer.rate > 0 {
                 synchronizer.rate = 0
@@ -518,18 +537,26 @@ final class FrameScreen {
     ) async {
         var cursor = start
         var strikes = 0
+        var asked: (frame: Int, time: TimeInterval) = (-1, 0)
         while !Task.isCancelled {
             if !tokenMatches(token) { return }
             if cursor >= reel.count { return }
             if !reel.has(cursor, source: source) {
-                let missing = cursor
-                await MainActor.run {
-                    guard tokenMatches(token) else { return }
-                    onEvent?(.needs(missing))
+                let now = ProcessInfo.processInfo.systemUptime
+                cursorLock.withLock { $0.starve(at: cursor, now: now) }
+                // Ask once per frame, and again a few times a second in case the first ask was passed over.
+                if asked.frame != cursor || now - asked.time > 0.25 {
+                    asked = (cursor, now)
+                    let missing = cursor
+                    await MainActor.run {
+                        guard tokenMatches(token) else { return }
+                        onEvent?(.needs(missing))
+                    }
                 }
                 try? await Task.sleep(for: .milliseconds(5))
                 continue
             }
+            cursorLock.withLock { $0.arrive(at: cursor, now: ProcessInfo.processInfo.systemUptime) }
             do {
                 let sample = try reel.sample(cursor, source: source)
                 let ready = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>(unsafeBuffer: sample)
@@ -609,6 +636,50 @@ private nonisolated struct FeedCursor: Sendable {
     var next = 0
     var wake = false
     var signaled = false
+    /// The feed has no frame to hand over: the upscaler has not delivered it yet.
+    var starved = false
+    var starvedAt: TimeInterval = 0
+    /// Where and when the last delivery after a starvation began. A negative cursor means none yet.
+    var arrivalCursor = -1
+    var arrival: TimeInterval = 0
+    /// Recent deliveries: when one began and how many frames it brought before the feed starved again.
+    /// A model with two pictures per run brings two at once.
+    var deliveries: [(time: TimeInterval, frames: Int)] = []
+
+    mutating func reset() {
+        starved = false
+        arrivalCursor = -1
+        deliveries.removeAll()
+    }
+
+    mutating func starve(at cursor: Int, now: TimeInterval) {
+        guard !starved else { return }
+        starved = true
+        starvedAt = now
+        guard arrivalCursor >= 0, cursor > arrivalCursor else { return }
+        deliveries.append((arrival, cursor - arrivalCursor))
+        if deliveries.count > 8 { deliveries.removeFirst() }
+        arrivalCursor = -1
+    }
+
+    mutating func arrive(at cursor: Int, now: TimeInterval) {
+        guard starved else { return }
+        starved = false
+        arrival = now
+        arrivalCursor = cursor
+    }
+
+    /// Frames per second the upscaler delivers at the edge: the frames of all deliveries but the last
+    /// over the time from the first to the last. Nil without two recent deliveries, or after a pause
+    /// in the supply.
+    func supply(now: TimeInterval) -> Double? {
+        guard starved || now - starvedAt < 1.5 else { return nil }
+        let recent = deliveries.filter { now - $0.time < 10 }
+        guard recent.count >= 2, let first = recent.first, let last = recent.last else { return nil }
+        let span = last.time - first.time
+        guard span > 0.2 else { return nil }
+        return Double(recent.dropLast().reduce(0) { $0 + $1.frames }) / span
+    }
 }
 
 private final class VideoHost: NSView {

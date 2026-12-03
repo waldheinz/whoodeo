@@ -170,7 +170,11 @@ final class Session: ObservableObject {
     private var playGeneration = 0
     private var epoch = 0
     private var scrubbing = false
-    private var filling: Int?
+    /// Frames handed to the engine for fill, oldest first. The running one and one queued behind it,
+    /// so the model never waits for the main actor to hand it the next frame.
+    private var fillInFlight: [Int] = []
+    private static let fillDepth = 2
+    private var filling: Int? { fillInFlight.first }
     /// Holes that failed once. One bad frame is skipped. Two failures in a row stop
     /// the walk until the next seek or until the switch is turned on again.
     private var fillSkipped: Set<Int> = []
@@ -289,9 +293,49 @@ final class Session: ObservableObject {
         return max(0, frameCount - known.filled - fillSkipped.count)
     }
 
+    /// When pictures were shown or computed, for the rates AppleScript reads. Measurement only.
+    private var shownLog: [(time: TimeInterval, frame: Int)] = []
+    private var scaledLog: [(time: TimeInterval, count: Int)] = []
+    private static let rateWindow: TimeInterval = 10
+
+    private func noteShown(_ frame: Int) {
+        guard shownLog.last?.frame != frame else { return }
+        shownLog.append((ProcessInfo.processInfo.systemUptime, frame))
+        if shownLog.count > 4000 { shownLog.removeFirst(1000) }
+    }
+
+    /// Pictures the model delivered per second over the last ten seconds.
+    var scaledPerSecond: Double {
+        let now = ProcessInfo.processInfo.systemUptime
+        let recent = scaledLog.filter { now - $0.time <= Self.rateWindow }
+        return Double(recent.reduce(0) { $0 + $1.count }) / Self.rateWindow
+    }
+
+    /// How fast the picture moves on, in pictures per second over the last ten seconds (negative after a seek back),
+    /// and the gaps between the clock's reports of a new picture.
+    var shownMeasure: (rate: Double, gaps: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let recent = shownLog.filter { now - $0.time <= Self.rateWindow }
+        guard recent.count >= 2, let first = recent.first, let last = recent.last, last.time > first.time else {
+            return (0, "keine")
+        }
+        let gaps = zip(recent.dropFirst(), recent).map { ($0.time - $1.time) * 1000 }.sorted()
+        let rate = Double(last.frame - first.frame) / (last.time - first.time)
+        let text = String(
+            format: "n %d · min %.0f · Median %.0f · p95 %.0f · max %.0f ms",
+            gaps.count, gaps[0], gaps[gaps.count / 2], gaps[min(gaps.count - 1, gaps.count * 95 / 100)], gaps[gaps.count - 1]
+        )
+        return (rate, text)
+    }
+
+    /// Speed of the playback clock, 1 at the film's rate. 0 when it waits or nothing plays.
+    var clockRate: Double { stage?.screenIfCreated()?.clockRate ?? 0 }
+
     /// Count frames the model just produced. Cache hits are not scaling.
     func noteScaled(_ count: Int) {
         guard count > 0 else { return }
+        scaledLog.append((ProcessInfo.processInfo.systemUptime, count))
+        if scaledLog.count > 4000 { scaledLog.removeFirst(1000) }
         let now = ContinuousClock.now
         if scaleOrigin == nil { scaleOrigin = now }
         scalePace.add(count, at: Self.seconds(now - scaleOrigin!))
@@ -792,6 +836,8 @@ final class Session: ObservableObject {
     }
 
     /// Resolve the open film's stored model, or apply the default when it has none yet.
+    /// A stored path that is not in the library yet is left as-is; the next library
+    /// update tries again. Only an empty path means no upscaler.
     private func adoptFilmUpscaler(from entry: OpenFilm?) {
         let path: String
         if let stored = entry?.upscaler {
@@ -800,10 +846,7 @@ final class Session: ObservableObject {
             } else if model(matching: stored) != nil {
                 path = stored
             } else {
-                path = ""
-                if let id = entry?.id {
-                    persistUpscaler(path, id: id)
-                }
+                return
             }
         } else {
             path = defaultUpscalerPath()
@@ -926,7 +969,7 @@ final class Session: ObservableObject {
         stopPlay(clear: true)
         scrubTask?.cancel()
         scrubbing = false
-        filling = nil
+        fillInFlight.removeAll()
         resetFillHolds()
         store?.flush()
         store = nil
@@ -1087,7 +1130,7 @@ final class Session: ObservableObject {
         guard frameCount > 0 else { return }
         stopPlay()
         scrubbing = true
-        filling = nil
+        fillInFlight.removeAll()
         index = min(max(next, 0), frameCount - 1)
         adoptStore()
         if modelURL == nil || store?.contains(index) == true {
@@ -1488,13 +1531,10 @@ final class Session: ObservableObject {
         if let selection, !library.contains(where: { $0.url == selection }) {
             self.selection = nil
         }
-        if let modelURL, !urls.contains(modelURL) {
-            if let id = shownFilmID {
-                persistUpscaler("", id: id)
-            }
-            clearModel()
-        }
         if let comparison, !library.contains(where: { $0.url == comparison }) { setComparison(nil) }
+        if let id = shownFilmID {
+            adoptFilmUpscaler(from: films.first { $0.id == id })
+        }
         if selection != nil, modelURL != nil, !loadingModel {
             syncCodecPackage()
         }
@@ -1561,7 +1601,7 @@ final class Session: ObservableObject {
         stopPlay(clear: true)
         scrubTask?.cancel()
         scrubbing = false
-        filling = nil
+        fillInFlight.removeAll()
         playFetching = false
         busy = false
         resetFillHolds()
@@ -1614,7 +1654,7 @@ final class Session: ObservableObject {
         if !hasPicture { status = "rechnet…" }
         let wanted = index
         let token = epoch
-        filling = nil
+        fillInFlight.removeAll()
         engine.request(wanted, store: store) { [weak self] result in
             Task { @MainActor in
                 guard let self, token == self.epoch else { return }
@@ -1679,6 +1719,7 @@ final class Session: ObservableObject {
         switch event {
         case .show(let frame):
             guard playing, frame >= 0, frame < frameCount else { return }
+            noteShown(frame)
             // The screen already shows the frame; the slider only needs about 10 Hz.
             if frame != index, allowUITick(.playhead) { index = frame }
             if modelURL == nil {
@@ -1707,7 +1748,7 @@ final class Session: ObservableObject {
     /// The frame under or just ahead of the playhead is missing. Store it, and let the video layer show the ProRes sample.
     private func ensureFrame(_ frame: Int) {
         guard playing, modelURL != nil, frame >= 0, frame < frameCount else { return }
-        if known.contains(frame) || playFetching || filling == frame { return }
+        if known.contains(frame) || playFetching || fillInFlight.contains(frame) { return }
         playFetching = true
         let generation = playGeneration
         let token = epoch
@@ -1826,9 +1867,13 @@ final class Session: ObservableObject {
     private func nextFillIndex() -> Int? {
         guard var hole = known.nextMissing(after: index) else { return nil }
         var steps = 0
-        while fillSkipped.contains(hole) {
+        // Frames the engine already has (both pictures of a frame come from one run) are not asked for twice.
+        let skipped = { (hole: Int) in
+            self.fillSkipped.contains(hole) || self.fillInFlight.contains { $0 / self.fields == hole / self.fields }
+        }
+        while skipped(hole) {
             steps += 1
-            if steps > fillSkipped.count { return nil }
+            if steps > fillSkipped.count + Self.fillDepth { return nil }
             guard let later = known.nextMissing(after: hole), later != hole else { return nil }
             hole = later
         }
@@ -1846,7 +1891,7 @@ final class Session: ObservableObject {
             }
             return
         }
-        if filling != nil || playFetching || exporting || scrubbing || busy { return }
+        if fillInFlight.count >= Self.fillDepth || playFetching || exporting || scrubbing || busy { return }
         if playing && !allowWhilePlaying { return }
         guard modelURL != nil, let next = nextFillIndex() else {
             if !fillReportedDone {
@@ -1861,7 +1906,7 @@ final class Session: ObservableObject {
             return
         }
         let token = epoch
-        filling = next
+        fillInFlight.append(next)
         fillReportedDone = false
         if fillAnnounced {
             Log.fill.debug("fill Bild \(next + 1, privacy: .public)")
@@ -1872,7 +1917,7 @@ final class Session: ObservableObject {
         engine.request(next, store: store, qos: .utility) { [weak self] result in
             Task { @MainActor in
                 guard let self else { return }
-                if self.filling == next { self.filling = nil }
+                self.fillInFlight.removeAll { $0 == next }
                 guard token == self.epoch else { return }
                 switch result {
                 case .success(let shown):
@@ -1908,6 +1953,8 @@ final class Session: ObservableObject {
                 }
             }
         }
+        // Queue the next one behind it, up to `fillDepth`.
+        scheduleFill(allowWhilePlaying: allowWhilePlaying)
     }
 
     private static let limitNote = "Cache-Limit erreicht – pausiert"
@@ -1987,7 +2034,7 @@ final class Session: ObservableObject {
         stopPlay()
         scrubTask?.cancel()
         scrubbing = false
-        filling = nil
+        fillInFlight.removeAll()
         exporting = true
         failure = nil
         if modelURL == nil {

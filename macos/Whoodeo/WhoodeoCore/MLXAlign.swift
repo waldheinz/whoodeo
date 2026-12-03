@@ -502,7 +502,7 @@ nonisolated final class MLXAlignModel {
             let feats = next[key] ?? held[key] ?? compute()
             next[key] = feats
             return feats
-        }.transposed(0, 3, 1, 2)
+        }.transposed(0, 3, 1, 2).contiguous()  // planar in memory, made on the GPU: reading it back is one memcpy
         let values = out.asArray(Float.self)
         held = next
         return values

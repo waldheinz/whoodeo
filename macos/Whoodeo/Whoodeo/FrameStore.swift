@@ -95,7 +95,7 @@ nonisolated struct Coverage: Equatable {
 
 /// Append-only ProRes frames, in the flavor recorded in `meta.json` (4444 for archives from before the setting). A slot table points at each frame, so a seek can fill one hole.
 /// The table in RAM follows every stored frame. `slots` on disk is updated from a patch of the
-/// runs that changed, about once a minute and again when the archive closes. `frames` is synchronized
+/// runs that changed, about once a minute and again when the archive closes. Each picture is synchronized in `append`,
 /// before that patch is renamed into place, so a published slot never points at bytes still in the cache.
 /// Playback reads through its own handle and decoder, so an append can proceed.
 /// `put` only encodes. The encoded picture waits in a short queue in RAM and counts as stored right away;
@@ -142,8 +142,6 @@ nonisolated final class FrameStore: @unchecked Sendable {
     private var dataHandle: FileHandle
     private var readHandle: FileHandle
     private var slotHandle: FileHandle
-    /// Separate from `dataHandle`, so a checkpoint can synchronize `frames` while another append writes.
-    private var syncHandle: FileHandle
     private var extensionsData: Data?
     private var format: CMVideoFormatDescription?
     private var encoder: VTCompressionSession?
@@ -381,7 +379,6 @@ nonisolated final class FrameStore: @unchecked Sendable {
         defer { publishLock.unlock() }
         guard !released else { return }
         released = true
-        try? syncHandle.close()
         try? dataHandle.close()
         try? slotHandle.close()
         readLock.lock()
@@ -525,7 +522,6 @@ nonisolated final class FrameStore: @unchecked Sendable {
         slotHandle = try FileHandle(forUpdating: slotURL)
         dataHandle = try FileHandle(forUpdating: dataURL)
         readHandle = try FileHandle(forReadingFrom: dataURL)
-        syncHandle = try FileHandle(forUpdating: dataURL)
         let raw = try Data(contentsOf: slotURL)
         guard raw.count == count * Slot.size else {
             throw CLIError("Cache-Index passt nicht zum Film")
@@ -544,8 +540,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
         decoder = nil
         decodeLock.unlock()
         if !released {
-            try? syncHandle.close()
-            try? dataHandle.close()
+                try? dataHandle.close()
             try? readHandle.close()
             try? slotHandle.close()
         }
@@ -575,6 +570,10 @@ nonisolated final class FrameStore: @unchecked Sendable {
         try dataHandle.seekToEnd()
         let offset = try dataHandle.offset()
         try dataHandle.write(contentsOf: data)
+        // Every picture goes to the disk now. Left to the kernel, dirty data piles up and its flush
+        // every 30 s holds `frames` for seconds: appends and reads of the archive wait together.
+        // A slot is only in the table after this, so a published slot never points at unwritten bytes.
+        try dataHandle.synchronize()
         CacheBudget.add(data.count)
         return Slot(offset: offset, length: UInt32(data.count), flags: 1)
     }
@@ -695,7 +694,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
     }
 
     /// Fold a leftover patch, then publish every slot that is already in RAM.
-    /// `frames` is synchronized before the patch is renamed, and the patch is only the runs
+    /// Every picture in `frames` is already synchronized (see `append`), and the patch is only the runs
     /// frozen at that moment. Frames that arrive while this is in progress stay dirty.
     private func publish(force: Bool) {
         publishLock.lock()
@@ -706,7 +705,6 @@ nonisolated final class FrameStore: @unchecked Sendable {
             let runs = copySnapshot(force: force)
             guard !runs.isEmpty else { return }
             let started = ProcessInfo.processInfo.systemUptime
-            try syncHandle.synchronize()
             try writePatchAtomically(runs)
             try foldExistingPatch()
             let published = runs.reduce(0) { $0 + $1.slots.count }
