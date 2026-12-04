@@ -238,31 +238,32 @@ nonisolated struct ColorGrade: Codable, Hashable, Sendable {
     }
 }
 
-/// Renders a grade into 16-bit RGBA frames for an export. Like the screen, Core Image works color
-/// managed: the frame's BT.709 profile into the linear working space and back into the same profile,
-/// so the export matches the preview and the values Auto measured.
+/// Renders a grade for an export. Like the screen, Core Image works color managed: the frame's
+/// BT.709 profile into the linear working space and back into the same profile, so the export
+/// matches the preview and the values Auto measured. The context and filters live for the export;
+/// the output buffer comes from the writer's pixel-buffer pool.
 nonisolated final class GradeRenderer {
     let grade: ColorGrade
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let context = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
+    private let filters: [CIFilter]
 
     init(_ grade: ColorGrade) {
         self.grade = grade
+        self.filters = grade.filters()
     }
 
-    /// A new buffer with the grade applied. The color tags of the input carry over.
-    func render(_ buffer: CVPixelBuffer) throws -> CVPixelBuffer {
-        let width = CVPixelBufferGetWidth(buffer)
-        let height = CVPixelBufferGetHeight(buffer)
+    /// Applies the grade into `output`. `output` is typically a buffer from the writer's pool.
+    func render(_ buffer: CVPixelBuffer, to output: CVPixelBuffer) throws {
         let space = ColorGrade.colorSpace(of: buffer)
         let image = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: space])
-        var output: CVPixelBuffer?
-        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
-        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_64RGBALE, attrs as CFDictionary, &output)
-        guard status == kCVReturnSuccess, let output else {
-            throw CLIError("Pixelpuffer \(width)×\(height) fehlt (\(status))")
+        let graded = filters.reduce(image) { picture, filter in
+            filter.setValue(picture, forKey: kCIInputImageKey)
+            return filter.outputImage ?? picture
         }
-        context.render(grade.apply(image), to: output, bounds: image.extent, colorSpace: space)
+        context.render(graded, to: output, bounds: image.extent, colorSpace: space)
         CVBufferPropagateAttachments(buffer, output)
-        return output
+        CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
     }
 }

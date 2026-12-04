@@ -239,6 +239,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         set { MainActor.assumeIsolated { Session.current?.setOutBild(newValue) } }
     }
 
+    /// "erstes-letztes", numbers from 1. Empty is the whole film; setting it empty clears the range.
+    @objc var scriptRange: String {
+        get { MainActor.assumeIsolated { Session.current?.scriptRange ?? "" } }
+        set {
+            MainActor.assumeIsolated {
+                guard let problem = Session.current?.setRange(text: newValue) else { return }
+                NSScriptCommand.current()?.scriptErrorNumber = errAECoercionFail
+                NSScriptCommand.current()?.scriptErrorString = problem
+            }
+        }
+    }
+
+    /// Folder of the automatic export. Empty switches it off.
+    @objc var scriptExportFolder: String {
+        get { ExportSettings.folder?.path ?? "" }
+        set {
+            let path = (newValue as NSString).expandingTildeInPath
+            if path.isEmpty {
+                ExportSettings.folder = nil
+                return
+            }
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue else {
+                NSScriptCommand.current()?.scriptErrorNumber = errAENoSuchObject
+                NSScriptCommand.current()?.scriptErrorString = "Der Ordner fehlt."
+                return
+            }
+            ExportSettings.folder = URL(fileURLWithPath: path, isDirectory: true)
+        }
+    }
+
+    @objc var scriptQueueFilm: String {
+        MainActor.assumeIsolated { Session.current?.queueFilmID ?? "" }
+    }
+
     @objc var scriptExporting: Bool {
         MainActor.assumeIsolated { Session.current?.exporting ?? false }
     }
@@ -256,7 +291,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc var scriptFilms: [WhoodeoFilm] {
         MainActor.assumeIsolated {
-            Session.current?.scriptFilmRecords().map(WhoodeoFilm.init(film:)) ?? []
+            guard let session = Session.current else { return [] }
+            return session.scriptFilmRecords().map {
+                WhoodeoFilm(film: $0, progress: session.progress[$0.id], export: session.exports[$0.id])
+            }
         }
     }
 
@@ -278,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         "scriptStatus", "scriptFillError", "scriptCachedFrames", "scriptFilling",
         "scriptScaleRate", "scriptShownRate", "scriptShownGaps", "scriptClockRate",
         "scriptModel", "scriptModels",
-        "scriptCodec", "scriptSourceCodec", "scriptActiveCodec", "scriptTiming", "scriptPipeline", "scriptPipelineShown", "scriptColorGrade", "scriptInPoint", "scriptOutPoint", "scriptExporting",
+        "scriptCodec", "scriptSourceCodec", "scriptActiveCodec", "scriptTiming", "scriptPipeline", "scriptPipelineShown", "scriptColorGrade", "scriptInPoint", "scriptOutPoint", "scriptRange", "scriptExportFolder", "scriptQueueFilm", "scriptExporting",
         "scriptCurrentFilm", "scriptFilms", "scriptMainPane", "scriptTrainerPath",
     ]
 }
@@ -292,14 +330,23 @@ final class WhoodeoFilm: NSObject {
     @objc let scriptWidth: Int
     @objc let scriptHeight: Int
     @objc let scriptFrameCount: Int
+    @objc let scriptProgress: Double
+    @objc let scriptExportState: String
 
-    nonisolated init(film: OpenFilm) {
+    nonisolated init(film: OpenFilm, progress: Double?, export: ExportState?) {
         scriptID = film.id
         scriptPath = film.path
         scriptName = film.name
         scriptWidth = film.width
         scriptHeight = film.height
         scriptFrameCount = film.frames
+        scriptProgress = progress ?? -1
+        switch export {
+        case .running(let fraction): scriptExportState = "läuft \(Int(fraction * 100)) %"
+        case .done(let name): scriptExportState = "fertig \(name)"
+        case .failed(let text): scriptExportState = "Fehler: \(text)"
+        case nil: scriptExportState = ""
+        }
     }
 
     override var objectSpecifier: NSScriptObjectSpecifier? {

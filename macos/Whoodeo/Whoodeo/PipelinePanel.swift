@@ -27,7 +27,7 @@ struct PipelinePanel: View {
             header("Quelle")
             Button("Automatisch einstellen") { session.detectTiming() }
                 .controlSize(.small)
-                .disabled(session.facts == nil || session.exporting || session.decimateProgress != nil)
+                .disabled(session.facts == nil || session.decimateProgress != nil)
                 .help("Misst den Film einmal und belegt die Zeitstruktur so gut wir es können: doppelte Bilder (6er- oder 5er-Takt) werden verworfen, sodass 5 von 6 (4 von 5) Bildern bleiben. Ohne klaren Takt bleibt der Film, wie er ist. Modell und Farbe bleiben unangetastet.")
             Picker("Zeitstruktur", selection: Binding(
                 get: { session.preprocess.timing },
@@ -38,7 +38,7 @@ struct PipelinePanel: View {
                 }
             }
             .pickerStyle(.segmented)
-            .disabled(session.facts == nil || session.exporting)
+            .disabled(session.facts == nil)
             .help("An folgt dem erkannten Zeitplan. Aus zeigt die Originaldatei, der Plan bleibt erhalten.")
             if let progress = session.decimateProgress {
                 ProgressView(value: progress) {
@@ -70,20 +70,41 @@ struct PipelinePanel: View {
     }
 
     private var upscaler: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let filmID = session.scriptCurrentFilmID
+        return VStack(alignment: .leading, spacing: 8) {
             header("Upscaler")
             Picker("Modell", selection: Binding(
-                get: { session.upscalerPath },
-                set: { session.chooseUpscaler(path: $0) }
+                get: { session.upscalerPath(for: filmID) },
+                set: { session.chooseUpscaler(path: $0, filmID: filmID) }
             )) {
                 Text("Kein Upscaler").tag("")
                 ForEach(session.library) { model in
                     Text(model.title).tag(WhoodeoDB.relativeModelPath(of: model.url))
                 }
+                if let path = session.unresolvedUpscalerPath(for: filmID) {
+                    Text("Modell wird geladen…").tag(path)
+                }
             }
             .pickerStyle(.menu)
-            .disabled(session.facts == nil || session.exporting)
+            .disabled(filmID.isEmpty || session.facts == nil)
+            .id("upscaler-\(filmID)")
             .help("Das Modell, mit dem dieser Film hochskaliert wird. Kein Upscaler zeigt und exportiert den Film in Originalgröße, zum Beispiel nur mit reparierter Zeitstruktur.")
+            Picker("Referenz", selection: Binding(
+                get: { session.referencePath(for: filmID) },
+                set: { session.chooseReference(path: $0, filmID: filmID) }
+            )) {
+                Text("Keine Referenz").tag("")
+                ForEach(session.library) { model in
+                    Text(model.title).tag(WhoodeoDB.relativeModelPath(of: model.url))
+                }
+                if let path = session.unresolvedReferencePath(for: filmID) {
+                    Text("Modell wird geladen…").tag(path)
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(filmID.isEmpty || session.facts == nil)
+            .id("reference-\(filmID)")
+            .help("Zum Vergleich nur für diesen Film: ein Klick ins Standbild zeigt die Hochskalierung dieses Modells statt des Originals. Nicht dasselbe wie das Upscale-Modell.")
             Picker("Quell-Codec", selection: Binding(
                 get: { session.codecChoice },
                 set: { session.changeCodec($0) }

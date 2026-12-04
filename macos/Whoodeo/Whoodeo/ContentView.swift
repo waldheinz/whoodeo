@@ -106,8 +106,8 @@ struct ContentView: View {
                 rate: session.scaleRate,
                 realtime: session.realtimeRate,
                 remaining: session.scaleRemaining,
-                work: session.exporting ? "Export" : "Cache",
-                note: session.exporting ? nil : session.cacheNote
+                work: "Cache",
+                note: session.cacheNote
             )
         }
         .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
@@ -187,6 +187,12 @@ struct ContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+            if let work = workLine(film) {
+                Text(work)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
         .tag(film.id)
         .contextMenu {
@@ -194,6 +200,24 @@ struct ContentView: View {
                 session.askRemoveFilm(film.id)
             }
         }
+    }
+
+    /// How far the film is computed and where its export stands, for example „Bereich 37 % · Export 12 %“.
+    /// Only lookups: the numbers are kept current by the session.
+    private func workLine(_ film: OpenFilm) -> String? {
+        var parts: [String] = []
+        if let done = session.progress[film.id] {
+            let percent = done >= 1 ? "fertig" : "\(min(99, Int(done * 100))) %"
+            parts.append(film.range == nil ? "Upscale \(percent)" : "Bereich \(percent)")
+        }
+        if session.queueFilmID == film.id { parts.append("rechnet") }
+        switch session.exports[film.id] {
+        case .running(let fraction): parts.append("Export \(Int(fraction * 100)) %")
+        case .done: parts.append("exportiert")
+        case .failed: parts.append("Export fehlgeschlagen")
+        case nil: if session.isExported(film) { parts.append("exportiert") }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// While the comparison is asked for: which model, or what keeps it from the screen.
@@ -335,7 +359,7 @@ struct ContentView: View {
 
     private var transportBar: some View {
         HStack(spacing: 8) {
-                transport("backward.end.fill") { session.scrub(0) }
+                transport("backward.end.fill") { session.scrub(session.inPoint) }
                 transport("backward.frame.fill") { session.step(-1) }
                 Button {
                     session.togglePlay()
@@ -345,12 +369,12 @@ struct ContentView: View {
                 .buttonStyle(.borderless)
                 .disabled(session.frameCount == 0)
                 transport("forward.frame.fill") { session.step(1) }
-                transport("forward.end.fill") { session.scrub(max(session.frameCount - 1, 0)) }
+                transport("forward.end.fill") { session.scrub(session.outPoint) }
                 FrameSlider(
-                    index: session.index,
-                    count: session.frameCount,
+                    index: session.index - session.inPoint,
+                    count: session.frameCount == 0 ? 0 : session.outPoint - session.inPoint + 1,
                     coverage: session.coverage,
-                    onPreview: { session.preview($0) },
+                    onPreview: { session.preview($0 + session.inPoint) },
                     onCommit: { session.endPreview() }
                 )
                 Text(session.frameCount == 0 ? "–" : "\(session.index + 1)/\(session.frameCount)")
@@ -366,9 +390,21 @@ struct ContentView: View {
                     .buttonStyle(.borderless)
                     .disabled(session.frameCount == 0)
                     .help("Out-Punkt (O)")
-                Text("\(session.inPoint + 1)–\(max(session.outPoint, session.inPoint) + 1)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if session.hasRange {
+                    Button {
+                        session.clearRange()
+                    } label: {
+                        Label("Bereich \(session.inPoint + 1)–\(session.outPoint + 1)", systemImage: "xmark.circle.fill")
+                            .font(.caption.monospacedDigit())
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.orange)
+                    .help("Die Zeitleiste zeigt nur diesen Bereich, nicht den ganzen Film. Cache füllen und Export arbeiten nur darin. Klicken hebt den Bereich auf.")
+                } else {
+                    Text("ganzer Film")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Divider()
                     .frame(height: 16)
                 Toggle("Cache füllen", isOn: $session.fillCache)

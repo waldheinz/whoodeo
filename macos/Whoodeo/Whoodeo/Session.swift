@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreMedia
 import CoreGraphics
 import Darwin
 import Foundation
@@ -56,11 +57,21 @@ final class Session: ObservableObject {
     @Published private(set) var activeCodec: SourceCodec?
     @Published var index = 0
     @Published var frameCount = 0
-    @Published var inPoint = 0
-    @Published var outPoint = 0
+    /// First and last picture of the film's range, or of the whole film without one.
+    @Published private(set) var inPoint = 0
+    @Published private(set) var outPoint = 0
+    /// The film has a range: the timeline shows only that part.
+    @Published private(set) var hasRange = false
     @Published var playing = false
     @Published var busy = false
-    @Published var exporting = false
+    /// Export per film: running with its fraction, done with the file name, or failed.
+    @Published private(set) var exports: [String: ExportState] = [:]
+    /// Some export is running.
+    var exporting: Bool { exports.values.contains { $0.isRunning } }
+    /// Share of each film's range (or whole film) in the archive, 0…1. Published in whole percents.
+    @Published private(set) var progress: [String: Double] = [:]
+    /// The film the background queue works on. Set by the queue.
+    @Published var queueFilmID: String?
     /// A frame of this film and model is on screen.
     @Published private(set) var hasPicture = false
     @Published var pixelWidth = 0
@@ -129,6 +140,7 @@ final class Session: ObservableObject {
                 resetFillHolds()
                 Log.fill.info("fill an")
                 scheduleFill()
+                queue.reset()
             } else {
                 Log.fill.info("fill aus")
             }
@@ -136,6 +148,10 @@ final class Session: ObservableObject {
     }
 
     private let engine = Engine()
+    /// Writes exports from the archives, beside the engines.
+    private let exporter = Exporter()
+    /// Fills the other films while this one needs no model work.
+    private(set) lazy var queue = FilmQueue(session: self)
     private var modelURL: URL?
     /// Length of the loaded package's condition input, 0 without one.
     private var conditionSize = 0
@@ -156,6 +172,7 @@ final class Session: ObservableObject {
     /// The cache folder is being moved or switched; no archive opens until it is done.
     private var cacheSuspended = false
     private var cacheObserver: NSObjectProtocol?
+    private var exportObserver: NSObjectProtocol?
     private var store: FrameStore?
     /// The open film's originals for the screen. Nil without a film.
     private var originals: Originals?
@@ -199,7 +216,6 @@ final class Session: ObservableObject {
     private var removeTarget: String?
     private var loadingFilmID: String?
     private static let fillCacheKey = "fillCache"
-    private static let lastModelKey = "lastModel"
     private static let mainPaneKey = "mainPane"
     /// Counts model loads. A load that finishes after a newer one started is dropped.
     private var modelLoad = 0
@@ -222,6 +238,12 @@ final class Session: ObservableObject {
             Log.fill.error("Cache-Ordner nicht erreichbar: \(CacheSettings.root.path, privacy: .public)")
         }
         reloadFilms()
+        for film in films {
+            if let done = film.progress { progress[film.id] = done }
+        }
+        exportObserver = NotificationCenter.default.addObserver(forName: ExportSettings.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.exportSettingsChanged() }
+        }
         DispatchQueue.global(qos: .utility).async {
             FrameStore.pruneCaches { id in
                 FilmLibrary.load().films.contains { $0.id == id }
@@ -268,15 +290,21 @@ final class Session: ObservableObject {
             try? await Task.sleep(for: .milliseconds(500))
             guard let self, !Task.isCancelled else { return }
             self.coverageFlush = nil
-            if self.coverage != self.known { self.coverage = self.known }
+            self.publishCoverage()
         }
+    }
+
+    /// The cache bar shows the range only.
+    private func publishCoverage() {
+        let shown = hasRange ? known.slice(from: inPoint, until: outPoint + 1) : known
+        if coverage != shown { coverage = shown }
     }
 
     /// A new film, model or archive, or fill is done: show the cache as it is right now.
     private func flushCoverage() {
         coverageFlush?.cancel()
         coverageFlush = nil
-        if coverage != known { coverage = known }
+        publishCoverage()
     }
 
     /// The open film's frame rate. Zero when no film is open. The gauge calls this realtime.
@@ -285,12 +313,8 @@ final class Session: ObservableObject {
     /// Frames the running job still has to scale. Zero when fill and export are idle.
     var scaleRemaining: Int {
         guard scaleRate > 0 else { return 0 }
-        if exporting {
-            guard modelURL != nil else { return 0 }
-            return known.missing(from: inPoint, until: outPoint + 1)
-        }
         guard fillCache, !fillHalted else { return 0 }
-        return max(0, frameCount - known.filled - fillSkipped.count)
+        return max(0, known.missing(from: inPoint, until: outPoint + 1) - fillSkipped.count)
     }
 
     /// When pictures were shown or computed, for the rates AppleScript reads. Measurement only.
@@ -392,15 +416,16 @@ final class Session: ObservableObject {
     /// Match the model name, for example "flexibel · Schritt 21250", the technical line, or a package name.
     /// Returns a message when nothing unique matches.
     func chooseModel(named query: String) -> String? {
+        guard let id = shownFilmID else { return "Kein Film offen." }
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            chooseUpscaler(nil)
+            chooseUpscaler(path: "", filmID: id)
             return nil
         }
         switch matchModel(query) {
         case .failure(let problem):
             return problem.message
         case .success(let model):
-            chooseUpscaler(model.url)
+            chooseUpscaler(path: WhoodeoDB.relativeModelPath(of: model.url), filmID: id)
             return nil
         }
     }
@@ -419,16 +444,20 @@ final class Session: ObservableObject {
 
     /// Like `chooseModel`. An empty name clears the comparison.
     func chooseComparison(named query: String) -> String? {
+        guard let id = shownFilmID else { return "Kein Film offen." }
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            setComparison(nil)
+            chooseReference(path: "", filmID: id)
             return nil
         }
         switch matchModel(query) {
         case .failure(let problem):
             return problem.message
         case .success(let model):
-            guard model.url != selection else { return "Das Hauptmodell kann nicht zugleich Vergleich sein." }
-            setComparison(model.url)
+            let path = WhoodeoDB.relativeModelPath(of: model.url)
+            if path == upscalerPath(for: id) {
+                return "Das Hauptmodell kann nicht zugleich Referenz sein."
+            }
+            chooseReference(path: path, filmID: id)
             return nil
         }
     }
@@ -528,12 +557,18 @@ final class Session: ObservableObject {
         guard FilmLibrary.load().films.contains(where: { $0.id == trimmed }) else {
             return "Kein Film mit dieser ID."
         }
-        if exporting && shownFilmID == trimmed { return "Ein Export läuft schon." }
+        if exports[trimmed]?.isRunning == true { return "Der Film wird gerade exportiert." }
         if shownFilmID == trimmed {
             let engines = [engine] + (comparisonEngine.map { [$0] } ?? [])
             closeShownFilm()
             settle(engines)
         }
+        if queue.activeFilmID == trimmed {
+            queue.stop()
+            settle([queue.engine])
+        }
+        progress[trimmed] = nil
+        exports[trimmed] = nil
         do {
             try FrameStore.removeCache(id: trimmed)
             try FilmLibrary.mutate { list in
@@ -555,8 +590,8 @@ final class Session: ObservableObject {
     func askRemoveFilm(_ id: String? = nil) {
         guard let id = id ?? filmSelection else { return }
         guard let film = films.first(where: { $0.id == id }) else { return }
-        if exporting && shownFilmID == id {
-            failure = "Ein Export läuft schon."
+        if exports[id]?.isRunning == true {
+            failure = "Der Film wird gerade exportiert."
             status = failure!
             return
         }
@@ -596,22 +631,119 @@ final class Session: ObservableObject {
     /// `bild` is the number shown in the window, starting at 1.
     func setInBild(_ bild: Int) {
         guard frameCount > 0 else { return }
-        inPoint = min(max(bild, 1), frameCount) - 1
-        if inPoint > outPoint { outPoint = inPoint }
+        let first = min(max(bild, 1), frameCount) - 1
+        setRange(first, max(first, outPoint))
     }
 
     /// `bild` is the number shown in the window, starting at 1.
     func setOutBild(_ bild: Int) {
         guard frameCount > 0 else { return }
-        outPoint = min(max(bild, 1), frameCount) - 1
-        if outPoint < inPoint { inPoint = outPoint }
+        let last = min(max(bild, 1), frameCount) - 1
+        setRange(min(inPoint, last), last)
     }
 
-    /// Start an export of the in/out range. Returns a message when it cannot start.
-    /// The write continues on the engine queue. A file already at `path` is replaced.
+    /// For scripts: "erstes-letztes" with numbers from 1, empty for the whole film.
+    var scriptRange: String { hasRange ? "\(inPoint + 1)-\(outPoint + 1)" : "" }
+
+    func setRange(text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            clearRange()
+            return nil
+        }
+        let parts = trimmed.split(separator: "-").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard parts.count == 2, parts[0] >= 1, parts[0] <= parts[1] else { return "Bereich ist „erstes-letztes“, zum Beispiel „100-250“." }
+        guard frameCount > 0 else { return "Film fehlt." }
+        setRange(min(parts[0], frameCount) - 1, min(parts[1], frameCount) - 1)
+        return nil
+    }
+
+    /// Make `first...last` the film's range and store it with the film. The timeline, fill and export follow.
+    func setRange(_ first: Int, _ last: Int) {
+        guard let facts, let id = shownFilmID, frameCount > 0, facts.starts.count > frameCount else { return }
+        let low = min(max(first, 0), frameCount - 1)
+        let high = min(max(last, low), frameCount - 1)
+        let range: FilmRange? = low == 0 && high == frameCount - 1
+            ? nil
+            : FilmRange(start: Self.clockSeconds(low, facts.starts), end: Self.clockSeconds(high + 1, facts.starts))
+        storeRange(range, id: id)
+    }
+
+    func clearRange() {
+        guard let id = shownFilmID, facts != nil else { return }
+        storeRange(nil, id: id)
+    }
+
+    private func storeRange(_ range: FilmRange?, id: String) {
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, range: range, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+        reloadFilms()
+        if exports[id]?.isRunning != true { exports[id] = nil }
+        applyRange()
+        flushCoverage()
+        resetFillHolds()
+        noteProgress()
+        // The playhead stays inside the range; the screen shows where it ended up.
+        if playing { stopPlay() }
+        showCurrent()
+        queue.pump()
+    }
+
+    /// Picture numbers of the stored range on the film as it is open now.
+    private func applyRange() {
+        let stored = films.first { $0.id == shownFilmID }?.range
+        guard let facts, frameCount > 0 else {
+            inPoint = 0
+            outPoint = 0
+            hasRange = stored != nil
+            return
+        }
+        // Without the clock the seconds range cannot be mapped yet. Keep it, do not look like the whole film.
+        guard stored == nil || facts.starts.count > frameCount else {
+            hasRange = true
+            return
+        }
+        let range = stored
+        let span = Self.span(range, starts: facts.starts, count: frameCount)
+        inPoint = span.lowerBound
+        outPoint = span.upperBound
+        hasRange = span.count < frameCount
+        index = min(max(index, inPoint), outPoint)
+    }
+
+    nonisolated static func clockSeconds(_ picture: Int, _ starts: [CMTime]) -> Double {
+        guard !starts.isEmpty else { return 0 }
+        return starts[min(max(picture, 0), starts.count - 1)].seconds
+    }
+
+    /// The pictures a range covers: the one its start falls in to the one its end falls in.
+    nonisolated static func span(_ range: FilmRange?, starts: [CMTime], count: Int) -> ClosedRange<Int> {
+        guard count > 0 else { return 0...0 }
+        guard let range, starts.count > count else { return 0...(count - 1) }
+        let epsilon = 1e-4
+        let first = picture(at: range.start + epsilon, starts: starts, count: count)
+        let last = picture(at: range.end - epsilon, starts: starts, count: count)
+        return first...max(first, last)
+    }
+
+    /// The picture whose time span holds `seconds`, clamped to the film.
+    nonisolated private static func picture(at seconds: Double, starts: [CMTime], count: Int) -> Int {
+        var low = 0
+        var high = count - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if starts[middle].seconds <= seconds { low = middle } else { high = middle - 1 }
+        }
+        return low
+    }
+
+    /// Start an export of the range. Returns a message when it cannot start.
+    /// The write continues on the export queue. A file already at `path` is replaced.
     func exportFilm(to path: String) -> String? {
         guard facts != nil, frameCount > 0 else { return "Film fehlt." }
-        guard !exporting else { return "Ein Export läuft schon." }
         let expanded = (path as NSString).expandingTildeInPath
         let url = URL(fileURLWithPath: expanded).standardizedFileURL
         var directory: ObjCBool = false
@@ -619,8 +751,7 @@ final class Session: ObservableObject {
         guard FileManager.default.fileExists(atPath: folder, isDirectory: &directory), directory.boolValue else {
             return "Der Ordner fehlt."
         }
-        startExport(url)
-        return nil
+        return startExport(url)
     }
 
     /// `bild` is the number shown in the window, starting at 1.
@@ -629,10 +760,13 @@ final class Session: ObservableObject {
         scrubTask?.cancel()
         scrubbing = false
         stopPlay()
-        go(min(max(bild, 1), frameCount) - 1)
+        go(bild - 1)
     }
 
-    var canExport: Bool { facts != nil && !exporting && frameCount > 0 }
+    var canExport: Bool {
+        guard facts != nil, frameCount > 0, let shownFilmID else { return false }
+        return exports[shownFilmID]?.isRunning != true
+    }
 
     var displayZoom: DisplayZoom {
         if zoomToFit { return .fit }
@@ -745,37 +879,80 @@ final class Session: ObservableObject {
         return responder is NSTextView || responder is NSTextField
     }
 
-    /// Empty path of the pipeline picker: no upscaler.
-    var upscalerPath: String {
-        selection.map { WhoodeoDB.relativeModelPath(of: $0) } ?? ""
+    /// Stored or applied upscaler path of `filmID`. Empty means no upscaler.
+    func upscalerPath(for filmID: String) -> String {
+        if filmID == shownFilmID, let selection {
+            return WhoodeoDB.relativeModelPath(of: selection)
+        }
+        return films.first(where: { $0.id == filmID })?.upscaler ?? ""
+    }
+
+    /// Stored or applied reference path of `filmID`. Empty means none.
+    func referencePath(for filmID: String) -> String {
+        if filmID == shownFilmID, let comparison {
+            return WhoodeoDB.relativeModelPath(of: comparison)
+        }
+        return films.first(where: { $0.id == filmID })?.reference ?? ""
+    }
+
+    func unresolvedUpscalerPath(for filmID: String) -> String? {
+        unresolvedModel(films.first(where: { $0.id == filmID })?.upscaler)
+    }
+
+    func unresolvedReferencePath(for filmID: String) -> String? {
+        unresolvedModel(films.first(where: { $0.id == filmID })?.reference)
+    }
+
+    private func unresolvedModel(_ stored: String?) -> String? {
+        guard let stored, !stored.isEmpty, model(matching: stored) == nil else { return nil }
+        return stored
     }
 
     /// What the picture shows when nothing is held down: the upscale, or the original without a model.
     var primarySource: ScreenSource { modelURL == nil ? .original : .upscale }
 
-    /// Picker and scripts: empty path means no upscaler, otherwise a relative model path.
-    func chooseUpscaler(path: String) {
+    /// Picker and scripts: write `path` only to `filmID`. Empty path means no upscaler.
+    func chooseUpscaler(path: String, filmID: String) {
+        guard !filmID.isEmpty else { return }
+        let stored = films.first(where: { $0.id == filmID })?.upscaler ?? ""
+        if path == stored { return }
         if path.isEmpty {
-            chooseUpscaler(nil)
+            // A menu picker writes the first tag when the current value is not in the list,
+            // or when the row is torn down after a film switch. That is not a user choice.
+            if shownFilmID != filmID { return }
+            if !stored.isEmpty, library.isEmpty || model(matching: stored) == nil { return }
+        } else if model(matching: path) == nil {
             return
         }
-        guard let model = model(matching: path) else { return }
-        chooseUpscaler(model.url)
+        persistUpscaler(path, id: filmID)
+        if path == referencePath(for: filmID) {
+            persistReference("", id: filmID)
+            if shownFilmID == filmID { applyReference("") }
+        }
+        if shownFilmID == filmID { applyUpscaler(path) }
     }
 
-    /// Assign the upscale model of the open film, or remember it as the default when none is open.
+    /// Training sidebar and scripts: the model of the film on screen, never a global default.
     func chooseUpscaler(_ url: URL?) {
-        if exporting {
-            failure = "Während des Exports bleibt das Modell."
-            status = failure!
+        guard let id = shownFilmID else { return }
+        chooseUpscaler(path: url.map { WhoodeoDB.relativeModelPath(of: $0) } ?? "", filmID: id)
+    }
+
+    /// Picker and scripts: write `path` only to `filmID`. Empty path means no reference.
+    func chooseReference(path: String, filmID: String) {
+        guard !filmID.isEmpty else { return }
+        let stored = films.first(where: { $0.id == filmID })?.reference ?? ""
+        if path == stored { return }
+        if path.isEmpty {
+            if shownFilmID != filmID { return }
+            if !stored.isEmpty, library.isEmpty || model(matching: stored) == nil { return }
+        } else if model(matching: path) == nil {
+            return
+        } else if path == upscalerPath(for: filmID) {
             return
         }
-        let path = url.map { WhoodeoDB.relativeModelPath(of: $0) } ?? ""
-        rememberLastUpscaler(path)
-        if let id = shownFilmID {
-            persistUpscaler(path, id: id)
-        }
-        applyUpscaler(path)
+        persistReference(path, id: filmID)
+        if shownFilmID == filmID { applyReference(path) }
     }
 
     private func model(matching path: String) -> LibraryModel? {
@@ -784,23 +961,11 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Last chosen model, or the first in the library, or none.
-    private func defaultUpscalerPath() -> String {
-        if let name = UserDefaults.standard.string(forKey: Self.lastModelKey) {
-            if name.isEmpty { return "" }
-            if model(matching: name) != nil { return name }
-        }
-        if let first = library.first {
-            return WhoodeoDB.relativeModelPath(of: first.url)
-        }
-        return ""
-    }
-
-    private func rememberLastUpscaler(_ path: String) {
-        UserDefaults.standard.set(path, forKey: Self.lastModelKey)
-    }
-
     private func persistUpscaler(_ path: String, id: String) {
+        if films.first(where: { $0.id == id })?.upscaler != path {
+            if exports[id]?.isRunning != true { exports[id] = nil }
+            forgetProgress(id)
+        }
         do {
             try FilmLibrary.mutate { FilmLibrary.remember(id, upscaler: path, in: &$0) }
         } catch {
@@ -809,11 +974,18 @@ final class Session: ObservableObject {
         reloadFilms()
     }
 
+    private func persistReference(_ path: String, id: String) {
+        guard films.first(where: { $0.id == id })?.reference ?? "" != path else { return }
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, reference: path, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+        reloadFilms()
+    }
+
     /// Load or drop the package for `path` without writing the film list. Empty path means no upscaler.
     private func applyUpscaler(_ path: String) {
-        if let comparison, let model = model(matching: path), comparison == model.url {
-            setComparison(nil)
-        }
         if path.isEmpty {
             selection = nil
             if modelURL != nil || loadingModel {
@@ -835,26 +1007,35 @@ final class Session: ObservableObject {
         loadModel(url, codec: codec)
     }
 
-    /// Resolve the open film's stored model, or apply the default when it has none yet.
-    /// A stored path that is not in the library yet is left as-is; the next library
-    /// update tries again. Only an empty path means no upscaler.
+    /// Apply the film's stored model. Missing or unknown packages stay stored; nothing is written.
     private func adoptFilmUpscaler(from entry: OpenFilm?) {
-        let path: String
-        if let stored = entry?.upscaler {
-            if stored.isEmpty {
-                path = ""
-            } else if model(matching: stored) != nil {
-                path = stored
-            } else {
-                return
-            }
+        let stored = entry?.upscaler ?? ""
+        if stored.isEmpty || model(matching: stored) != nil {
+            applyUpscaler(stored)
         } else {
-            path = defaultUpscalerPath()
-            if let id = entry?.id ?? shownFilmID {
-                persistUpscaler(path, id: id)
-            }
+            applyUpscaler("")
         }
-        applyUpscaler(path)
+    }
+
+    /// Apply the film's stored reference. Missing or unknown packages stay stored; nothing is written.
+    private func adoptFilmReference(from entry: OpenFilm?) {
+        let stored = entry?.reference ?? ""
+        if stored.isEmpty || model(matching: stored) != nil {
+            applyReference(stored)
+        } else {
+            applyReference("")
+        }
+    }
+
+    /// Set the comparison package of the film on screen without writing the film list.
+    private func applyReference(_ path: String) {
+        let next = path.isEmpty ? nil : model(matching: path)?.url
+        let nextURL = next == selection ? nil : next
+        guard nextURL != comparison else { return }
+        if wantedSource == .comparison { showSource(primarySource) }
+        comparison = nextURL
+        dropComparison()
+        Log.model.info("Referenz \(nextURL?.lastPathComponent ?? "-", privacy: .public)")
     }
 
     /// The sidebar line that is selected.
@@ -886,8 +1067,8 @@ final class Session: ObservableObject {
         return WhoodeoDB.relativeModelPath(of: a) == WhoodeoDB.relativeModelPath(of: b)
     }
 
-    /// The codec menu works for a latent_up with FiLM, and not while an export runs.
-    var codecSelectable: Bool { selectedModel?.hasCodecs == true && !exporting }
+    /// The codec menu works for a latent_up with FiLM.
+    var codecSelectable: Bool { selectedModel?.hasCodecs == true }
 
     /// The codec automatic would pick now: that of the open film, unknown without one.
     var automaticCodec: SourceCodec { filmCodec ?? .unknown }
@@ -922,11 +1103,6 @@ final class Session: ObservableObject {
 
     /// Menu: automatic or a fixed codec. Swaps the package or the vector; the frame cache follows.
     func changeCodec(_ next: CodecChoice) {
-        guard !exporting else {
-            failure = "Während des Exports bleibt der Codec."
-            status = failure!
-            return
-        }
         codecChoice = next
         Log.model.info("Codec-Wahl \(next.rawValue, privacy: .public)")
         if !syncCodecPackage() {
@@ -947,7 +1123,7 @@ final class Session: ObservableObject {
     /// condition vector of a `-cond` package. True when a load started.
     @discardableResult
     private func syncCodecPackage() -> Bool {
-        guard !exporting, let (url, codec) = resolvedPackage() else { return false }
+        guard let (url, codec) = resolvedPackage() else { return false }
         if url == modelURL {
             if conditionSize > 0, let codec, codec != activeCodec {
                 Log.model.info("Codec \(codec.rawValue, privacy: .public) am selben Paket")
@@ -1017,17 +1193,10 @@ final class Session: ObservableObject {
                     return
                 }
                 if removingCurrent {
-                    if let id = self.shownFilmID {
-                        self.persistUpscaler("", id: id)
-                    }
                     self.clearModel()
                 }
                 if removingSelection {
                     self.selection = nil
-                    let stored = UserDefaults.standard.string(forKey: Self.lastModelKey)
-                    if stored == target.lastPathComponent || stored == WhoodeoDB.relativeModelPath(of: target) {
-                        UserDefaults.standard.removeObject(forKey: Self.lastModelKey)
-                    }
                 }
                 self.deleteTarget = nil
                 self.reloadLibrary()
@@ -1115,7 +1284,10 @@ final class Session: ObservableObject {
         accessory.frame.size = accessory.fittingSize
         panel.accessoryView = accessory
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        startExport(url)
+        if let problem = startExport(url) {
+            failure = problem
+            status = problem
+        }
     }
 
     func scrub(_ next: Int) {
@@ -1131,7 +1303,7 @@ final class Session: ObservableObject {
         stopPlay()
         scrubbing = true
         fillInFlight.removeAll()
-        index = min(max(next, 0), frameCount - 1)
+        index = min(max(next, inPoint), outPoint)
         adoptStore()
         if modelURL == nil || store?.contains(index) == true {
             display()
@@ -1221,19 +1393,17 @@ final class Session: ObservableObject {
         }
     }
 
-    /// The option-click and the context menu of a sidebar line.
+    /// The option-click and the context menu of a sidebar line: the reference of the film on screen.
     func toggleComparison(_ url: URL) {
-        setComparison(comparison == url ? nil : url)
+        guard let id = shownFilmID else { return }
+        let path = WhoodeoDB.relativeModelPath(of: url)
+        chooseReference(path: referencePath(for: id) == path ? "" : path, filmID: id)
     }
 
-    /// The main model cannot be its own comparison. A comparison on screen gives way to the upscale.
+    /// Training sidebar: the reference of the film on screen, never a global one.
     func setComparison(_ url: URL?) {
-        let next = url == selection ? nil : url
-        guard next != comparison else { return }
-        if wantedSource == .comparison { showSource(primarySource) }
-        comparison = next
-        dropComparison()
-        Log.model.info("Vergleich \(next?.lastPathComponent ?? "-", privacy: .public)")
+        guard let id = shownFilmID else { return }
+        chooseReference(path: url.map { WhoodeoDB.relativeModelPath(of: $0) } ?? "", filmID: id)
     }
 
     /// Forget the comparison archive and its engine. Frames it stored stay on disk.
@@ -1325,13 +1495,11 @@ final class Session: ObservableObject {
     }
 
     func markIn() {
-        inPoint = index
-        if inPoint > outPoint { outPoint = inPoint }
+        setRange(index, max(index, outPoint))
     }
 
     func markOut() {
-        outPoint = index
-        if outPoint < inPoint { inPoint = outPoint }
+        setRange(min(inPoint, index), index)
     }
 
     private func loadModel(_ url: URL, codec: SourceCodec? = nil) {
@@ -1394,11 +1562,13 @@ final class Session: ObservableObject {
         shownFilmID = id
         loadingFilmID = id
         failure = nil
+        queue.pump()
         originals = nil
         let entry = films.first { $0.id == id }
         preprocess = entry?.preprocess ?? .none
         grade = entry?.grade ?? .neutral
         adoptFilmUpscaler(from: entry)
+        adoptFilmReference(from: entry)
         // A measurement from before resolves at once. The film checks that it was made for this file.
         frameMap = nil
         decimateNote = ""
@@ -1430,8 +1600,7 @@ final class Session: ObservableObject {
                     self.originals = Originals(url: facts.url, map: self.frameMap, fields: self.fields)
                     self.frameCount = facts.count
                     self.index = 0
-                    self.inPoint = 0
-                    self.outPoint = max(facts.count - 1, 0)
+                    self.applyRange()
                     self.busy = false
                     self.failure = nil
                     self.status = "\(facts.width)×\(facts.height) · \(facts.count) Bilder"
@@ -1491,6 +1660,7 @@ final class Session: ObservableObject {
         index = 0
         inPoint = 0
         outPoint = 0
+        hasRange = false
         busy = false
         failure = nil
         releaseArchive()
@@ -1531,13 +1701,15 @@ final class Session: ObservableObject {
         if let selection, !library.contains(where: { $0.url == selection }) {
             self.selection = nil
         }
-        if let comparison, !library.contains(where: { $0.url == comparison }) { setComparison(nil) }
         if let id = shownFilmID {
-            adoptFilmUpscaler(from: films.first { $0.id == id })
+            let entry = films.first { $0.id == id }
+            adoptFilmUpscaler(from: entry)
+            adoptFilmReference(from: entry)
         }
         if selection != nil, modelURL != nil, !loadingModel {
             syncCodecPackage()
         }
+        queue.pump()
     }
 
     private func clearModel() {
@@ -1576,10 +1748,13 @@ final class Session: ObservableObject {
         stopPlay()
         scrubTask?.cancel()
         cancelTimeScan()
-        let engines = [engine] + (comparisonEngine.map { [$0] } ?? [])
+        queue.stop()
+        let engines = [engine, queue.engine] + (comparisonEngine.map { [$0] } ?? [])
+        let exporter = exporter
         Log.fill.info("Beenden: warte auf das Modell")
         DispatchQueue.global(qos: .userInitiated).async {
             let started = CFAbsoluteTimeGetCurrent()
+            exporter.shutdown(timeout: 5)
             let idle = engines.map { $0.shutdown(timeout: 20) }.allSatisfy { $0 }
             let waited = String(format: "%.1f s", CFAbsoluteTimeGetCurrent() - started)
             Log.fill.info("Beenden: Modell \(idle ? "frei" : "noch beschäftigt", privacy: .public) nach \(waited, privacy: .public)")
@@ -1592,6 +1767,7 @@ final class Session: ObservableObject {
     /// Publish the open index before the process exits. Dropping the archive publishes as well.
     func flushStore() {
         store?.flush()
+        queue.target?.store.flush()
         comparisonStore?.flush()
     }
 
@@ -1620,6 +1796,7 @@ final class Session: ObservableObject {
         for picture in first ..< first + fields where picture == index || store?.contains(picture) == true {
             known.insert(picture)
         }
+        noteProgress()
     }
 
     private func adoptStore() {
@@ -1629,6 +1806,7 @@ final class Session: ObservableObject {
             store = opened
             known = opened.coverage()
             flushCoverage()
+            noteProgress()
         } catch {
             failure = error.localizedDescription
             status = failure!
@@ -1640,6 +1818,7 @@ final class Session: ObservableObject {
         if modelURL == nil {
             busy = false
             display()
+            queue.pump()
             return
         }
         resetFillHolds()
@@ -1665,7 +1844,7 @@ final class Session: ObservableObject {
 
     private func go(_ next: Int) {
         guard frameCount > 0 else { return }
-        index = min(max(next, 0), frameCount - 1)
+        index = min(max(next, inPoint), outPoint)
         showCurrent()
     }
 
@@ -1850,7 +2029,7 @@ final class Session: ObservableObject {
             guard originals != nil else { return nil }
         }
         adoptComparison()
-        return Reel(store: store, originals: originals, comparison: comparisonStore, fps: max(facts.fps, 1), starts: facts.starts, count: frameCount)
+        return Reel(store: store, originals: originals, comparison: comparisonStore, fps: max(facts.fps, 1), starts: facts.starts, count: outPoint + 1)
     }
 
     private func resetFillHolds() {
@@ -1865,7 +2044,8 @@ final class Session: ObservableObject {
     /// The next hole to the right of the slider, then holes in front of it.
     /// A frame that already failed is left out until the next seek.
     private func nextFillIndex() -> Int? {
-        guard var hole = known.nextMissing(after: index) else { return nil }
+        let upper = outPoint + 1
+        guard var hole = known.nextMissing(after: index, from: inPoint, until: upper) else { return nil }
         var steps = 0
         // Frames the engine already has (both pictures of a frame come from one run) are not asked for twice.
         let skipped = { (hole: Int) in
@@ -1874,7 +2054,7 @@ final class Session: ObservableObject {
         while skipped(hole) {
             steps += 1
             if steps > fillSkipped.count + Self.fillDepth { return nil }
-            guard let later = known.nextMissing(after: hole), later != hole else { return nil }
+            guard let later = known.nextMissing(after: hole, from: inPoint, until: upper), later != hole else { return nil }
             hole = later
         }
         return hole
@@ -1882,7 +2062,10 @@ final class Session: ObservableObject {
 
     private func scheduleFill(allowWhilePlaying: Bool = false) {
         guard fillCache, !quitting, !cacheSuspended else { return }
-        guard !fillHalted else { return }
+        guard !fillHalted else {
+            queue.pump()
+            return
+        }
         // At the limit the walk waits. Nothing is deleted; frames looked at on purpose are still stored.
         if CacheBudget.isFull {
             if cacheNote != Self.limitNote {
@@ -1891,9 +2074,10 @@ final class Session: ObservableObject {
             }
             return
         }
-        if fillInFlight.count >= Self.fillDepth || playFetching || exporting || scrubbing || busy { return }
+        if fillInFlight.count >= Self.fillDepth || playFetching || scrubbing || busy { return }
         if playing && !allowWhilePlaying { return }
         guard modelURL != nil, let next = nextFillIndex() else {
+            queue.pump()
             if !fillReportedDone {
                 fillReportedDone = true
                 flushCoverage()
@@ -1930,7 +2114,7 @@ final class Session: ObservableObject {
                         self.continuePlaybackWork()
                         return
                     }
-                    guard !self.scrubbing, !self.exporting, !self.busy else { return }
+                    guard !self.scrubbing, !self.busy else { return }
                     self.scheduleFill()
                 case .failure(let error):
                     if error is CancellationError {
@@ -1986,7 +2170,9 @@ final class Session: ObservableObject {
         cacheSuspended = true
         store?.flush()
         comparisonStore?.flush()
-        let engines = [engine] + (comparisonEngine.map { [$0] } ?? [])
+        queue.target?.store.flush()
+        queue.stop()
+        let engines = [engine, queue.engine] + (comparisonEngine.map { [$0] } ?? [])
         releaseArchive()
         status = "Cache wird umgestellt…"
         let group = DispatchGroup()
@@ -2013,13 +2199,18 @@ final class Session: ObservableObject {
     /// Delete one film's frame caches; the film stays in the list. A message means nothing was deleted.
     func clearCache(filmID: String) -> String? {
         let shown = shownFilmID == filmID
-        if shown, exporting { return "Ein Export läuft gerade." }
+        if exports[filmID]?.isRunning == true { return "Der Film wird gerade exportiert." }
         if shown {
             let engines = [engine] + (comparisonEngine.map { [$0] } ?? [])
             cancelTimeScan()
             releaseArchive()
             settle(engines)
         }
+        if queue.activeFilmID == filmID {
+            queue.stop()
+            settle([queue.engine])
+        }
+        progress[filmID] = nil
         defer { if shown { showCurrent() } }
         do {
             try FrameStore.removeCache(id: filmID)
@@ -2030,88 +2221,181 @@ final class Session: ObservableObject {
         }
     }
 
-    private func startExport(_ url: URL) {
-        stopPlay()
-        scrubTask?.cancel()
-        scrubbing = false
-        fillInFlight.removeAll()
-        exporting = true
-        failure = nil
-        if modelURL == nil {
-            startSourceExport(url)
-            return
-        }
-        adoptStore()
-        guard let store else {
-            exporting = false
-            failure = "Cache fehlt"
-            status = failure!
-            return
-        }
+    /// Export the range of the film on screen. Nothing is computed for it: with a model the range
+    /// must be in the archive already, which the fill takes care of. Returns a message when it cannot start.
+    @discardableResult
+    private func startExport(_ url: URL, done: (@MainActor () -> Void)? = nil) -> String? {
+        guard let facts, let id = shownFilmID, frameCount > 0 else { return "Film fehlt." }
+        if exports[id]?.isRunning == true { return "Der Film wird gerade exportiert." }
         let range = inPoint..<(outPoint + 1)
-        let token = epoch
-        status = "exportiert 0 / \(range.count)"
-        engine.export(url: url, codec: codec, range: range, grade: grade, store: store, progress: { [weak self] done, total in
-            Task { @MainActor in
-                guard let self else { return }
-                let text = "exportiert \(done) / \(total)"
-                if done >= total || self.allowUITick(.export), self.status != text {
-                    self.status = text
-                }
+        var archive: FrameStore?
+        if modelURL != nil {
+            adoptStore()
+            guard let store else { return "Cache fehlt" }
+            let missing = known.missing(from: range.lowerBound, until: range.upperBound)
+            if missing > 0 {
+                return "Im Bereich fehlen noch \(missing) Bilder. Cache füllen rechnet sie, dann geht der Export."
             }
-        }, stored: { [weak self] index in
+            archive = store
+        }
+        let job = ExportJob(
+            filmID: id, source: facts.url, map: frameMap, fields: fields, store: archive,
+            url: url, codec: codec, range: range, grade: grade
+        )
+        runExport(job, done: done)
+        return nil
+    }
+
+    /// Hand a job to the export queue and follow it in `exports`. `done` runs on success.
+    private func runExport(_ job: ExportJob, done: (@MainActor () -> Void)? = nil) {
+        let id = job.filmID
+        exports[id] = .running(0)
+        failure = nil
+        status = "exportiert \(job.url.lastPathComponent)"
+        Log.fill.info("Export startet: \(job.range.count, privacy: .public) Bilder")
+        exporter.run(job, progress: { [weak self] fraction in
             Task { @MainActor in
-                guard let self, token == self.epoch else { return }
-                self.known.insert(index)
-                self.noteScaled(1)
+                guard let self, self.exports[id]?.isRunning == true else { return }
+                self.exports[id] = .running(fraction)
             }
         }, done: { [weak self] result in
             Task { @MainActor in
                 guard let self else { return }
-                self.exporting = false
                 switch result {
                 case .success:
-                    self.failure = nil
-                    self.status = "geschrieben \(url.lastPathComponent)"
+                    self.exports[id] = .done(job.url.lastPathComponent)
+                    self.status = "geschrieben \(job.url.lastPathComponent)"
+                    Log.fill.info("Export fertig")
+                    done?()
                 case .failure(let error):
-                    self.failure = error.localizedDescription
-                    self.status = self.failure!
+                    let text = error.localizedDescription
+                    self.exports[id] = .failed(text)
+                    self.failure = text
+                    self.status = text
+                    Log.fill.error("Export: \(text, privacy: .public)")
                 }
-                self.scheduleFill()
+                self.queue.pump()
             }
         })
     }
 
-    /// Export the open film at source size, without a model or a frame cache.
-    private func startSourceExport(_ url: URL) {
-        let range = inPoint..<(outPoint + 1)
-        status = "exportiert 0 / \(range.count)"
-        engine.exportSource(url: url, codec: codec, range: range, grade: grade, progress: { [weak self] done, total in
-            Task { @MainActor in
-                guard let self else { return }
-                let text = "exportiert \(done) / \(total)"
-                if done >= total || self.allowUITick(.export), self.status != text {
-                    self.status = text
-                }
-            }
-        }, done: { [weak self] result in
-            Task { @MainActor in
-                guard let self else { return }
-                self.exporting = false
-                switch result {
-                case .success:
-                    self.failure = nil
-                    self.status = "geschrieben \(url.lastPathComponent)"
-                case .failure(let error):
-                    self.failure = error.localizedDescription
-                    self.status = self.failure!
-                }
-            }
-        })
+    // MARK: Progress, auto-export, queue
+
+    /// The film on screen: how much of its range the archive holds. A finished range exports itself.
+    private func noteProgress() {
+        guard let id = shownFilmID, modelURL != nil, store != nil, frameCount > 0 else { return }
+        let missing = known.missing(from: inPoint, until: outPoint + 1)
+        noteProgress(id: id, missing: missing, total: outPoint - inPoint + 1)
+        if missing == 0 { autoExportShown() }
     }
+
+    /// Publish and store a film's progress when its whole percent changes. 100 only when nothing is missing.
+    func noteProgress(id: String, missing: Int, total: Int) {
+        guard total > 0 else { return }
+        let fraction = Double(total - max(missing, 0)) / Double(total)
+        let percent = { (value: Double) in missing == 0 && value >= 1 ? 100 : min(99, Int(value * 100)) }
+        if let old = progress[id], percent(old) == percent(fraction), (old >= 1) == (fraction >= 1) { return }
+        progress[id] = fraction
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, progress: fraction, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Another model or none: the old share no longer says anything.
+    private func forgetProgress(_ id: String) {
+        guard progress[id] != nil || films.first(where: { $0.id == id })?.progress != nil else { return }
+        progress[id] = nil
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, progress: nil, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// What an automatic export of this film would write: model, range and codec.
+    private func exportMark(_ film: OpenFilm) -> String {
+        let range = film.range.map { "\($0.start)-\($0.end)" } ?? "ganz"
+        return "\(film.upscaler ?? "")|\(range)|\(codec.rawValue)"
+    }
+
+    /// The automatic export wrote this film as it is set now: model, range and codec.
+    func isExported(_ film: OpenFilm) -> Bool {
+        film.exported != nil && film.exported == exportMark(film)
+    }
+
+    /// An export folder is set and this film's finished range was not written there in this form yet.
+    func wantsAutoExport(_ film: OpenFilm) -> Bool {
+        ExportSettings.folder != nil && film.exported != exportMark(film)
+    }
+
+    private func autoExportURL(_ film: OpenFilm, folder: URL) -> URL {
+        let name = URL(fileURLWithPath: film.path).deletingPathExtension().lastPathComponent
+        return folder.appendingPathComponent(name).appendingPathExtension("mov")
+    }
+
+    private func autoExportReady(_ film: OpenFilm) -> URL? {
+        guard wantsAutoExport(film), let folder = ExportSettings.folder else { return nil }
+        if let state = exports[film.id], !state.isDone { return nil }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory), directory.boolValue else {
+            exports[film.id] = .failed("Export-Ordner fehlt")
+            return nil
+        }
+        return autoExportURL(film, folder: folder)
+    }
+
+    private func autoExportShown() {
+        guard let id = shownFilmID, let film = films.first(where: { $0.id == id }), let url = autoExportReady(film) else { return }
+        let mark = exportMark(film)
+        Log.fill.info("Auto-Export des gezeigten Films")
+        if let problem = startExport(url, done: { [weak self] in self?.rememberExport(mark, id: id) }) {
+            exports[id] = .failed(problem)
+        }
+    }
+
+    /// The queue finished a film's range.
+    func queuedFilmFinished(_ target: QueuedFilm) {
+        Log.fill.info("Warteschlange: Film fertig gerechnet")
+        guard let film = films.first(where: { $0.id == target.id }), let url = autoExportReady(film) else { return }
+        let mark = exportMark(film)
+        let job = ExportJob(
+            filmID: target.id, source: target.source, map: target.map, fields: target.fields, store: target.store,
+            url: url, codec: codec, range: target.range, grade: film.grade ?? .neutral
+        )
+        Log.fill.info("Auto-Export aus der Warteschlange")
+        runExport(job) { [weak self] in self?.rememberExport(mark, id: target.id) }
+    }
+
+    private func rememberExport(_ mark: String, id: String) {
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, exported: mark, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+        reloadFilms()
+    }
+
+    private func exportSettingsChanged() {
+        for (id, state) in exports where !state.isRunning { exports[id] = nil }
+        noteProgress()
+        queue.reset()
+    }
+
+    /// The queue may use the GPU: fill is on and the film on screen needs no model work.
+    var queueMayRun: Bool {
+        guard fillCache, !quitting, !cacheSuspended, !CacheBudget.isFull else { return false }
+        guard !busy, !loadingModel, loadingFilmID == nil, !playFetching, !scrubbing, fillInFlight.isEmpty else { return false }
+        guard shownFilmID != nil, facts != nil, modelURL != nil, !fillHalted else { return true }
+        guard store != nil else { return false }
+        return known.missing(from: inPoint, until: outPoint + 1) == 0
+    }
+
+    func libraryModel(path: String) -> LibraryModel? { model(matching: path) }
 
     func cancelExport() {
-        engine.cancelExportNow()
+        exporter.cancel()
     }
 
     // MARK: Pipeline
@@ -2120,11 +2404,6 @@ final class Session: ObservableObject {
     /// as it is and keeps the plan. On follows it, and measures the film when needed.
     func setTiming(_ mode: TimingMode) {
         guard mode != preprocess.timing else { return }
-        guard !exporting else {
-            failure = "Während des Exports bleibt die Vorverarbeitung."
-            status = failure!
-            return
-        }
         preprocess.timing = mode
         Log.model.info("Zeitstruktur \(mode.rawValue, privacy: .public)")
         savePreprocess()
@@ -2134,11 +2413,6 @@ final class Session: ObservableObject {
     /// "Automatisch einstellen": measure once (or reuse the cache), apply every clear stretch,
     /// leave the rest original, and turn the plan on. Model and color stay as they are.
     func detectTiming() {
-        guard !exporting else {
-            failure = "Während des Exports bleibt die Vorverarbeitung."
-            status = failure!
-            return
-        }
         if preprocess.timing != .on {
             preprocess.timing = .on
             savePreprocess()
@@ -2319,8 +2593,7 @@ final class Session: ObservableObject {
                     self.frameCount = facts.count
                     let frame = self.frameMap?.index(forSource: sourceFrame) ?? sourceFrame
                     self.index = min(frame * self.fields + part, max(facts.count - 1, 0))
-                    self.inPoint = 0
-                    self.outPoint = max(facts.count - 1, 0)
+                    self.applyRange()
                     self.known = Coverage(count: facts.count)
                     self.flushCoverage()
                     self.status = "\(facts.width)×\(facts.height) · \(facts.count) Bilder"
@@ -2500,5 +2773,22 @@ struct ExportAccessory: View {
         }
         .padding(8)
         .frame(width: 240)
+    }
+}
+
+/// Where the export of one film stands.
+enum ExportState: Equatable {
+    case running(Double)
+    case done(String)
+    case failed(String)
+
+    var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+
+    var isDone: Bool {
+        if case .done = self { return true }
+        return false
     }
 }

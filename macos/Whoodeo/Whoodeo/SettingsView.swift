@@ -9,6 +9,7 @@ struct SettingsView: View {
     @AppStorage(CacheSettings.directoryKey) private var directory = ""
     @AppStorage(CacheSettings.limitEnabledKey) private var limitEnabled = false
     @AppStorage(CacheSettings.limitGBKey) private var limitGB = CacheSettings.defaultLimitGB
+    @AppStorage(ExportSettings.folderKey) private var exportFolder = ""
     /// The folder waiting for "Verschieben" or "Nur wechseln". `.some(nil)` is the default folder.
     @State private var pending: URL??
     @State private var clearTarget: CacheBudget.Entry?
@@ -19,6 +20,7 @@ struct SettingsView: View {
             locationSection
             limitSection
             usageSection
+            exportSection
         }
         .formStyle(.grouped)
         .frame(width: 560)
@@ -66,6 +68,42 @@ struct SettingsView: View {
             Text("Gilt für neu angelegte Caches. Bestehende Caches behalten ihr Format und bleiben lesbar. Der Export in ProRes 4444 oder ProRes 422 HQ kopiert die Bilder nur dann unverändert, wenn der Cache dasselbe Format hat; sonst wird neu kodiert.")
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private var exportSection: some View {
+        Section {
+            LabeledContent("Ordner") {
+                Text(exportFolder.isEmpty ? "Kein automatischer Export" : exportFolder)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(exportFolder.isEmpty ? .secondary : .primary)
+            }
+            HStack {
+                Spacer()
+                Button("Aus") { ExportSettings.folder = nil }
+                    .disabled(exportFolder.isEmpty)
+                Button("Ändern …") { pickExportFolder() }
+            }
+        } header: {
+            Text("Automatischer Export")
+        } footer: {
+            Text("Ist der Bereich eines Films (oder der ganze Film) fertig gerechnet, wird er in diesen Ordner exportiert, als „Filmname.mov“ im gewählten Export-Codec. Eine Datei gleichen Namens wird überschrieben. Ändern sich Modell, Bereich oder Codec, wird erneut exportiert.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func pickExportFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Auswählen"
+        panel.message = "Ordner für den automatischen Export wählen."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        ExportSettings.folder = url
     }
 
     private var locationSection: some View {

@@ -21,10 +21,8 @@ nonisolated final class Engine: @unchecked Sendable {
     private var handler: ((Result<Shown, Error>) -> Void)?
     private var store: FrameStore?
     private var busy = false
-    private var hold = false
     private var film: Film?
     private var predictor: Predictor?
-    private var cancelExport = false
     /// Set when the app quits: no new model work starts, so MLX is idle before `exit` tears down Metal.
     private var closing = false
 
@@ -102,7 +100,7 @@ nonisolated final class Engine: @unchecked Sendable {
         wanted = index
         handler = done
         self.store = store
-        let start = !busy && !hold
+        let start = !busy
         if start { busy = true }
         lock.unlock()
         if let displaced {
@@ -117,122 +115,13 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    func export(
-        url: URL,
-        codec: Codec,
-        range: Range<Int>,
-        grade: ColorGrade = .neutral,
-        store: FrameStore,
-        progress: @escaping (Int, Int) -> Void,
-        stored: @escaping (Int) -> Void,
-        done: @escaping (Result<Void, Error>) -> Void
-    ) {
-        queue.async(qos: .userInitiated, flags: .enforceQoS) {
-            self.lock.lock()
-            self.hold = true
-            self.cancelExport = false
-            self.lock.unlock()
-            MLXCache.beginWork()
-            ComputeActivity.begin()
-            defer {
-                ComputeActivity.end()
-                MLXCache.endWork()
-                self.lock.lock()
-                self.hold = false
-                let resume = self.wanted != nil && !self.busy
-                if resume { self.busy = true }
-                self.lock.unlock()
-                if resume { self.drain() }
-            }
-            guard let film = self.film, let predictor = self.predictor else {
-                done(.failure(CLIError("Modell und Film fehlen")))
-                return
-            }
-            do {
-                try Export.write(
-                    film: film,
-                    predictor: predictor,
-                    store: store,
-                    url: url,
-                    codec: codec,
-                    range: range,
-                    grade: grade,
-                    progress: progress,
-                    stored: stored,
-                    cancelled: {
-                        self.lock.lock()
-                        let stop = self.cancelExport
-                        self.lock.unlock()
-                        return stop
-                    }
-                )
-                done(.success(()))
-            } catch {
-                done(.failure(error))
-            }
-        }
-    }
-
-    /// Write the open film as it is, without a model: source frames after preprocessing, at their own size.
-    func exportSource(
-        url: URL,
-        codec: Codec,
-        range: Range<Int>,
-        grade: ColorGrade = .neutral,
-        progress: @escaping (Int, Int) -> Void,
-        done: @escaping (Result<Void, Error>) -> Void
-    ) {
-        queue.async(qos: .userInitiated, flags: .enforceQoS) {
-            self.lock.lock()
-            self.hold = true
-            self.cancelExport = false
-            self.lock.unlock()
-            MLXCache.beginWork()
-            ComputeActivity.begin()
-            defer {
-                ComputeActivity.end()
-                MLXCache.endWork()
-                self.lock.lock()
-                self.hold = false
-                let resume = self.wanted != nil && !self.busy
-                if resume { self.busy = true }
-                self.lock.unlock()
-                if resume { self.drain() }
-            }
-            guard let film = self.film else {
-                done(.failure(CLIError("Film fehlt")))
-                return
-            }
-            do {
-                try Export.writeSource(
-                    film: film,
-                    url: url,
-                    codec: codec,
-                    range: range,
-                    grade: grade,
-                    progress: progress,
-                    cancelled: {
-                        self.lock.lock()
-                        let stop = self.cancelExport
-                        self.lock.unlock()
-                        return stop
-                    }
-                )
-                done(.success(()))
-            } catch {
-                done(.failure(error))
-            }
-        }
-    }
-
-    /// Stop for quitting: drop the waiting request, cancel an export, and refuse new work.
+    /// Stop for quitting: drop the waiting request and refuse new work.
     /// Returns once the model queue has finished what it was running, or after `timeout` seconds.
     /// Call it off the main thread; work on the queue may still report to the main actor.
     @discardableResult
     func shutdown(timeout: TimeInterval) -> Bool {
         lock.lock()
         closing = true
-        cancelExport = true
         wanted = nil
         handler = nil
         store = nil
@@ -240,12 +129,6 @@ nonisolated final class Engine: @unchecked Sendable {
         let idle = DispatchSemaphore(value: 0)
         queue.async { idle.signal() }
         return idle.wait(timeout: .now() + timeout) == .success
-    }
-
-    func cancelExportNow() {
-        lock.lock()
-        cancelExport = true
-        lock.unlock()
     }
 
     /// Forget the frame store and return once both queues have finished work that already holds one.
@@ -314,7 +197,7 @@ nonisolated final class Engine: @unchecked Sendable {
         }
         guard let film, let predictor else { throw CLIError("kein Modell") }
         // With two fields per frame one run yields both pictures; both go to the archive.
-        let pictures = try Self.wait { try await Export.predictPictures(index, film: film, predictor: predictor) }
+        let pictures = try Self.wait { try await Self.predictPictures(index, film: film, predictor: predictor) }
         guard let mine = pictures.first(where: { $0.index == index }) else { throw CLIError("Bild \(index + 1) fehlt") }
         var stored = false
         if let store {
@@ -331,6 +214,27 @@ nonisolated final class Engine: @unchecked Sendable {
             fromCache: false,
             stored: stored
         )
+    }
+
+    /// Runs the model once for the frame behind `index` and returns every picture of that frame:
+    /// one, or both fields when the film shows two pictures per frame. A net with fewer outputs
+    /// than the film has fields repeats its last one.
+    static func predictPictures(
+        _ index: Int, film: Film, predictor: Predictor
+    ) async throws -> [(index: Int, rgb: [Float], width: Int, height: Int)] {
+        let window = try await film.window(at: index, frames: predictor.info.inFrames, qp: predictor.info.qpMap)
+        let predicted = try predictor.predict(
+            stack: window.stack,
+            width: window.current.width,
+            height: window.current.height,
+            frames: window.frames
+        )
+        let first = index - film.field(index)
+        let end = min(first + film.fields, film.facts.count)
+        return (first ..< end).map { picture in
+            let rgb = predicted.images[min(picture - first, predicted.images.count - 1)]
+            return (picture, rgb, predicted.width, predicted.height)
+        }
     }
 
     private static func wait<T>(_ body: @escaping () async throws -> T) throws -> T {

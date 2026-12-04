@@ -47,12 +47,27 @@ nonisolated struct Coverage: Equatable {
         return missing
     }
 
-    /// The next hole after `index`, then anything earlier. Nil when every frame is present.
-    func nextMissing(after index: Int) -> Int? {
-        if count == 0 { return nil }
-        let start = min(max(index + 1, 0), count)
-        if let hole = firstEmpty(from: start, until: count) { return hole }
-        return firstEmpty(from: 0, until: min(index, count))
+    /// Inside `lower..<upper`: the next hole after `index`, then anything up to and including it.
+    /// Nil when every frame there is present.
+    func nextMissing(after index: Int, from lower: Int, until upper: Int) -> Int? {
+        let low = max(lower, 0)
+        let high = min(upper, count)
+        guard low < high else { return nil }
+        if let hole = firstEmpty(from: min(max(index + 1, low), high), until: high) { return hole }
+        return firstEmpty(from: low, until: min(max(index + 1, low), high))
+    }
+
+    /// The frames of `lower..<upper`, counted from `lower`.
+    func slice(from lower: Int, until upper: Int) -> Coverage {
+        let low = max(lower, 0)
+        let high = min(upper, count)
+        var part = Coverage(count: max(high - low, 0))
+        var index = low
+        while index < high {
+            if contains(index) { part.insert(index - low) }
+            index += 1
+        }
+        return part
     }
 
     /// True when any frame in `lower..<upper` is present. An empty span checks `lower`.
@@ -113,6 +128,8 @@ nonisolated final class FrameStore: @unchecked Sendable {
     private static let queueDepth = 16
     /// A wait or a write longer than this is logged.
     private static let slowSeconds: TimeInterval = 0.2
+    /// Contiguous space reserved ahead of the written end of `frames`, in these steps.
+    private static let reserveChunk: UInt64 = 1 << 30
 
     private let directory: URL
     /// A condition so a caller can wait for room in `pending`. Used as a plain lock elsewhere.
@@ -142,6 +159,8 @@ nonisolated final class FrameStore: @unchecked Sendable {
     private var dataHandle: FileHandle
     private var readHandle: FileHandle
     private var slotHandle: FileHandle
+    /// Physical end of reserved space in `frames`. F_PREALLOCATE does not move the logical size.
+    private var reservedEnd: UInt64 = 0
     private var extensionsData: Data?
     private var format: CMVideoFormatDescription?
     private var encoder: VTCompressionSession?
@@ -193,6 +212,12 @@ nonisolated final class FrameStore: @unchecked Sendable {
         gate.lock()
         defer { gate.unlock() }
         guard !isBlocked(root) else { throw CLIError("Dieser Cache wird gerade gelöscht") }
+        // One archive, one object: the viewer, an export and the background fill share it, so no
+        // second writer publishes an older index over the first one's.
+        let path = root.standardizedFileURL.path
+        if let shared = live.allObjects.first(where: { $0.directory.standardizedFileURL.path == path && $0.count == count && $0.isOpen }) {
+            return shared
+        }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = try FrameStore(directory: root, count: count)
         live.add(store)
@@ -336,6 +361,13 @@ nonisolated final class FrameStore: @unchecked Sendable {
         return marks
     }
 
+    /// False once `close` ran.
+    var isOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !closed
+    }
+
     func dimensions() -> (width: Int, height: Int)? {
         lock.lock()
         defer { lock.unlock() }
@@ -379,6 +411,10 @@ nonisolated final class FrameStore: @unchecked Sendable {
         defer { publishLock.unlock() }
         guard !released else { return }
         released = true
+        // Logical size is already the written end; truncate releases unused preallocated space.
+        if let end = try? dataHandle.seekToEnd() {
+            try? dataHandle.truncate(atOffset: end)
+        }
         try? dataHandle.close()
         try? slotHandle.close()
         readLock.lock()
@@ -405,6 +441,116 @@ nonisolated final class FrameStore: @unchecked Sendable {
         let slot = slots[index]
         lock.unlock()
         return try read(slot)
+    }
+
+    /// A sequential reader of stored picture bytes for a long pass such as export.
+    /// It has its own handle, so a preview or fill read is not held behind a multi-megabyte pread.
+    func cursor() throws -> Cursor {
+        lock.lock()
+        defer { lock.unlock() }
+        if closed { throw CLIError("Der Cache ist geschlossen") }
+        return try Cursor(store: self, url: directory.appendingPathComponent("frames"))
+    }
+
+    /// Reads upcoming frames in large contiguous preads so the disk stays busy.
+    final class Cursor: @unchecked Sendable {
+        private let store: FrameStore
+        private let handle: FileHandle
+        private let fd: Int32
+
+        fileprivate init(store: FrameStore, url: URL) throws {
+            self.store = store
+            let handle = try FileHandle(forReadingFrom: url)
+            self.handle = handle
+            self.fd = handle.fileDescriptor
+        }
+
+        deinit {
+            try? handle.close()
+        }
+
+        /// Frames from `start` up to `end`, at least one picture and at most about `limit` bytes.
+        func fill(from start: Int, until end: Int, upToBytes limit: Int) throws -> [Int: Data] {
+            struct Piece {
+                let index: Int
+                let offset: UInt64
+                let length: Int
+            }
+            var pending: [Int: Data] = [:]
+            var pieces: [Piece] = []
+            var bytes = 0
+            store.lock.lock()
+            if store.closed {
+                store.lock.unlock()
+                throw CLIError("Der Cache ist geschlossen")
+            }
+            var index = start
+            while index < end {
+                let size: Int
+                let piece: Piece?
+                let waiting: Data?
+                if let data = store.pending[index] {
+                    size = data.count
+                    piece = nil
+                    waiting = data
+                } else {
+                    guard store.slots.indices.contains(index), store.slots[index].present else {
+                        store.lock.unlock()
+                        throw CLIError("Bild \(index + 1) fehlt im Cache")
+                    }
+                    let slot = store.slots[index]
+                    size = Int(slot.length)
+                    piece = Piece(index: index, offset: slot.offset, length: size)
+                    waiting = nil
+                }
+                if bytes >= limit && (!pieces.isEmpty || !pending.isEmpty) { break }
+                if let waiting { pending[index] = waiting }
+                if let piece { pieces.append(piece) }
+                bytes += size
+                index += 1
+            }
+            store.lock.unlock()
+
+            var result = pending
+            guard !pieces.isEmpty else { return result }
+
+            var runs: [(offset: UInt64, length: Int, frames: [(index: Int, offset: UInt64, length: Int)])] = []
+            for piece in pieces.sorted(by: { $0.offset < $1.offset }) {
+                let frame = (index: piece.index, offset: piece.offset, length: piece.length)
+                if var last = runs.last, last.offset + UInt64(last.length) == piece.offset {
+                    last.length += piece.length
+                    last.frames.append(frame)
+                    runs[runs.count - 1] = last
+                } else {
+                    runs.append((piece.offset, piece.length, [frame]))
+                }
+            }
+            for run in runs {
+                let data = try Self.read(fd: fd, offset: run.offset, count: run.length)
+                var cursor = 0
+                for frame in run.frames {
+                    result[frame.index] = data.subdata(in: cursor ..< cursor + frame.length)
+                    cursor += frame.length
+                }
+            }
+            return result
+        }
+
+        private static func read(fd: Int32, offset: UInt64, count: Int) throws -> Data {
+            var data = Data(count: count)
+            let got = data.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                var done = 0
+                while done < count {
+                    let n = Darwin.pread(fd, base.advanced(by: done), count - done, off_t(offset) + off_t(done))
+                    if n <= 0 { return n < 0 ? -1 : done }
+                    done += n
+                }
+                return done
+            }
+            guard got == count else { throw CLIError("Cachebild ist abgeschnitten") }
+            return data
+        }
     }
 
     /// One stored ProRes access unit, timed on the film clock. The display layer decodes it.
@@ -529,6 +675,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
         slots = (0..<count).map { Slot(raw, at: $0) }
         extensionsData = try? Data(contentsOf: directory.appendingPathComponent("format.plist"))
         try recoverIndex()
+        reservedEnd = try dataHandle.seekToEnd()
     }
 
     deinit {
@@ -569,6 +716,7 @@ nonisolated final class FrameStore: @unchecked Sendable {
         }
         try dataHandle.seekToEnd()
         let offset = try dataHandle.offset()
+        reserve(upTo: offset + UInt64(data.count))
         try dataHandle.write(contentsOf: data)
         // Every picture goes to the disk now. Left to the kernel, dirty data piles up and its flush
         // every 30 s holds `frames` for seconds: appends and reads of the archive wait together.
@@ -576,6 +724,39 @@ nonisolated final class FrameStore: @unchecked Sendable {
         try dataHandle.synchronize()
         CacheBudget.add(data.count)
         return Slot(offset: offset, length: UInt32(data.count), flags: 1)
+    }
+
+    /// Reserve disk space past the logical end of `frames`, in 1 GB steps. The logical size stays
+    /// put, so slot offsets and `recoverIndex` keep using the written end. If a contiguous
+    /// allocation is not possible, the same request is tried without that flag; if that fails too,
+    /// writes continue without a reservation.
+    private func reserve(upTo needed: UInt64) {
+        guard needed > reservedEnd else { return }
+        var length = Self.reserveChunk
+        while reservedEnd + length < needed {
+            length += Self.reserveChunk
+        }
+        var store = fstore_t(
+            fst_flags: UInt32(F_ALLOCATECONTIG | F_ALLOCATEALL),
+            fst_posmode: F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: off_t(length),
+            fst_bytesalloc: 0
+        )
+        let fd = dataHandle.fileDescriptor
+        if fcntl(fd, F_PREALLOCATE, &store) == -1 {
+            store.fst_flags = UInt32(F_ALLOCATEALL)
+            store.fst_bytesalloc = 0
+            if fcntl(fd, F_PREALLOCATE, &store) == -1 {
+                reservedEnd = max(reservedEnd + length, needed)
+                return
+            }
+        }
+        if store.fst_bytesalloc > 0 {
+            reservedEnd += UInt64(store.fst_bytesalloc)
+        } else {
+            reservedEnd = max(reservedEnd + length, needed)
+        }
     }
 
     /// A picture that is stored or still waiting for the disk. Nil when neither.

@@ -329,7 +329,7 @@ nonisolated enum CLI {
             fputs("Bild \(index + 1): aus dem Cache\n", stdout)
         } else {
             let started = CFAbsoluteTimeGetCurrent()
-            let pictures = try wait { try await Export.predictPictures(index, film: film, predictor: predictor) }
+            let pictures = try wait { try await Engine.predictPictures(index, film: film, predictor: predictor) }
             guard let mine = pictures.first(where: { $0.index == index }) else {
                 throw CLIError("Bild \(index + 1) fehlt in der Ausgabe des Modells")
             }
@@ -374,15 +374,22 @@ nonisolated enum CLI {
         let tag = FrameStore.archiveTag(conditionTag(package: modelURL, codec: sourceCodec), film.map, fields: film.fields)
         let store = try FrameStore.open(filmID: id, model: modelURL, count: film.facts.count, condition: tag)
         let count = frames > 0 ? min(frames, film.facts.count) : film.facts.count
+        // The export only copies from the archive, so the missing frames are computed first.
+        for index in 0..<count where !store.contains(index) {
+            let pictures = try wait { try await Engine.predictPictures(index, film: film, predictor: predictor) }
+            for picture in pictures where !store.contains(picture.index) {
+                try store.put(rgb: picture.rgb, width: picture.width, height: picture.height, index: picture.index)
+            }
+            fputs("\rrechnet \(index + 1)/\(count)", stdout)
+        }
+        store.flush()
         try Export.write(
             film: film,
-            predictor: predictor,
             store: store,
             url: URL(fileURLWithPath: paths[2]),
             codec: codec,
             range: 0..<count,
             progress: { done, total in fputs("\r\(done)/\(total)", stdout) },
-            stored: { _ in },
             cancelled: { false }
         )
         fputs("\nwrote \(count) \(paths[2])\n", stdout)
