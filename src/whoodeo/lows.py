@@ -99,14 +99,26 @@ def clip_path(master, start, preset):
     return f"low/{preset.name}/{master.title}.{master.rung}/{start:06d}.mkv"
 
 
-def split_args(args, w2, h2):
+_KBPS = re.compile(r"\{kbps:([0-9]*\.?[0-9]+)\}")
+
+
+def bitrate_kbps(width, height, fps, bpp):
+    """kbit/s for a rate-control preset: bits-per-pixel times pixels and frame rate."""
+    return max(1, int(round(width * height * fps * bpp / 1000)))
+
+
+def split_args(args, w2, h2, fps=25.0):
     """(filter chain, encoder tokens) of a preset. {w2}/{h2} become the low size.
 
     The chain is mandatory: it must scale the master to exactly w2 x h2.
     {low_frames} is left as-is here and replaced in encode_clip with the expected
     output length, so a chain may end with trim=end_frame={low_frames}.
+    {kbps:0.18} becomes a kbit/s bitrate from those pixels, fps, and the given
+    bits-per-pixel, so a rate-control preset stays comparable across sizes.
     """
-    tokens = shlex.split(args.replace("{w2}", str(w2)).replace("{h2}", str(h2)))
+    text = args.replace("{w2}", str(w2)).replace("{h2}", str(h2))
+    text = _KBPS.sub(lambda m: str(bitrate_kbps(w2, h2, fps, float(m.group(1)))), text)
+    tokens = shlex.split(text)
     vf = None
     rest = []
     i = 0
@@ -214,17 +226,17 @@ def encode_clip(root, master, clock, start, count, presets, paths):
     rn, rd = clock.rate
     branches, outputs, temps = [], [], []
     for i, (preset, rel) in enumerate(zip(presets, paths)):
-        vf, rest = split_args(preset.args, w2, h2)
+        # Constant output rate for every preset. Passthrough would copy the
+        # master's timestamps; a 1 kHz container time base rounds 59.94 fps
+        # to 16 or 17 ms, and mpeg4 refuses a repeated PTS.
+        on, od = rn * preset.den, rd * preset.num
+        fps = on / od
+        vf, rest = split_args(preset.args, w2, h2, fps)
         want = preset.low_frames(count)
         vf = vf.replace("{low_frames}", str(want))
         vf = re.sub(r"\[([A-Za-z0-9_]+)\]", rf"[b{i}_\1]", vf)
-        if (preset.num, preset.den) == (1, 1):
-            rate_args = ["-fps_mode", "passthrough"]
-        else:
-            on, od = rn * preset.den, rd * preset.num
-            vf += f",setpts=N/({on}/{od}*TB)"
-            rate_args = ["-r", f"{on}/{od}", "-fps_mode", "cfr"]
-        rate_args += ["-frames:v", str(want)]
+        vf += f",setpts=N/({on}/{od}*TB)"
+        rate_args = ["-r", f"{on}/{od}", "-fps_mode", "cfr", "-frames:v", str(want)]
         branches.append(f"[s{i}]{vf}[v{i}]")
         out = root / rel
         out.parent.mkdir(parents=True, exist_ok=True)

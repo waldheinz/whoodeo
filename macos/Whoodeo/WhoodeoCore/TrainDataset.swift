@@ -57,10 +57,20 @@ final class TrainDataset {
                 skipped += 1
                 continue
             }
+            // out-frames 2 needs ratio 2/1 (both master fields). out-frames 1 uses
+            // masterIndex for any ratio, so 1/1 and 2/1 can share one run.
+            // latent_up with 2/1 crashed in the compiled step, so only that is refused.
             if config.outFrames > 1, (pair.frameRatioNum, pair.frameRatioDen) != (config.outFrames, 1) {
                 throw CLIError(
                     "out-frames \(config.outFrames) braucht Presets mit frame_ratio \(config.outFrames)/1 (ein Low-Bild aus \(config.outFrames) Master-Bildern); "
                         + "\(pair.preset) hat \(pair.frameRatioNum)/\(pair.frameRatioDen)"
+                )
+            }
+            if !config.isSimple, (pair.frameRatioNum, pair.frameRatioDen) != (1, 1) {
+                throw CLIError(
+                    "arch \(config.arch) braucht Presets mit frame_ratio 1/1; "
+                        + "\(pair.preset) hat \(pair.frameRatioNum)/\(pair.frameRatioDen). "
+                        + "Für 2/1-Presets: --arch simple (out-frames 1, oder 2 zum Verdoppeln)"
                 )
             }
             if pair.lowFrames < config.inFrames {

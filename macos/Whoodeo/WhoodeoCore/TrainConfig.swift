@@ -14,7 +14,8 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     /// Low frames per window, centered on the target. latent_up is fixed at 3.
     var inFrames: Int = 3
     /// Pictures the net yields per window. 2 needs presets with frame ratio 2/1: both master
-    /// frames M[2k], M[2k+1] behind low frame k (both fields of a 50i → 25p blend). simple only.
+    /// frames M[2k], M[2k+1] behind low frame k (both fields of a 50i → 25p blend). 1 takes
+    /// any ratio (target = masterIndex of the center low frame). simple only.
     var outFrames: Int = 1
     var channels: Int = 64
     var encoderBlocks: [Int] = [2, 4]

@@ -66,7 +66,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         int("in_frames", "in-frames", .architecture, .newOnly, "Eingangsbilder",
             "Low-Bilder pro Fenster, ungerade, zentriert auf das Ziel", \.inFrames, 1...9, only: "simple"),
         int("out_frames", "out-frames", .architecture, .newOnly, "Ausgabebilder",
-            "1, oder 2 für beide Halbbilder eines Blends (nur Presets mit frame_ratio 2/1): 25 → 50 Bilder/s",
+            "1 (Ziel = Master-Bild zum Low-Bild, jedes frame_ratio), oder 2 für beide Halbbilder (nur frame_ratio 2/1): 25 → 50 Bilder/s",
             \.outFrames, 1...2, only: "simple"),
         int("channels", "channels", .architecture, .newOnly, "Kanäle",
             "Breite der Feature-Maps", \.channels, 8...512),
