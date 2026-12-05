@@ -1139,40 +1139,49 @@ static int clip_unreadable_tail(SourceFile *file) {
     return -1;
 }
 
-// Keeps the block QPs of `frame` (H.264 luma QP: base QP plus the block's delta) for source_qp,
-// or marks the picture as having none. Other codecs scale their quantizer differently, so only H.264 counts.
-static void capture_qp(SourceFile *file, const AVFrame *frame) {
+// Keeps the block QPs of `frame` for source_qp, on the H.264 luma QP scale, or marks the picture as having none.
+// H.264: base QP plus the block's delta. MPEG-4 Part 2 and MPEG-1/2 (the mpegvideo decoders) give the quantiser
+// scale of every macroblock (base QP 0), in MPEG-2 units, which is twice the 1..31 qscale of MPEG-4. A step of
+// about 2 * qscale against H.264's 0.625 * 2^(QP/6) makes QP = 10 + 6 * log2(qscale).
+// Returns 1 when a codec that gives block QPs delivered the picture without them (see source_frame), else 0.
+static int capture_qp(SourceFile *file, const AVFrame *frame) {
     file->qpValid = 0;
-    if (file->dec->codec_id != AV_CODEC_ID_H264) return;
+    enum AVCodecID id = file->dec->codec_id;
+    int mpeg = id == AV_CODEC_ID_MPEG4 || id == AV_CODEC_ID_MPEG2VIDEO || id == AV_CODEC_ID_MPEG1VIDEO
+        || id == AV_CODEC_ID_MSMPEG4V1 || id == AV_CODEC_ID_MSMPEG4V2 || id == AV_CODEC_ID_MSMPEG4V3;
+    if (id != AV_CODEC_ID_H264 && !mpeg) return 0;
     const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_VIDEO_ENC_PARAMS);
-    if (side == NULL || frame->width <= 0 || frame->height <= 0) return;
+    if (side == NULL || frame->width <= 0 || frame->height <= 0) return 1;
     const AVVideoEncParams *params = (const AVVideoEncParams *)side->data;
+    if (mpeg != (params->type == AV_VIDEO_ENC_PARAMS_MPEG2)) return 0;
     int mbWidth = (frame->width + 15) / 16;
     int mbHeight = (frame->height + 15) / 16;
     int bytes = mbWidth * mbHeight;
     if (file->qpCapacity < bytes) {
         uint8_t *grown = av_realloc(file->qp, (size_t)bytes);
-        if (grown == NULL) return;
+        if (grown == NULL) return 0;
         file->qp = grown;
         file->qpCapacity = bytes;
     }
     // Skipped blocks may be missing from the list; they keep the base QP.
-    memset(file->qp, params->qp < 0 ? 0 : params->qp > 255 ? 255 : params->qp, (size_t)bytes);
+    memset(file->qp, mpeg ? 0 : params->qp < 0 ? 0 : params->qp > 255 ? 255 : params->qp, (size_t)bytes);
     for (unsigned i = 0; i < params->nb_blocks; i++) {
         const AVVideoBlockParams *block = av_video_enc_params_block(params, i);
         int x = block->src_x / 16, y = block->src_y / 16;
         if (x < 0 || y < 0 || x >= mbWidth || y >= mbHeight) continue;
         int value = params->qp + block->delta_qp;
-        file->qp[y * mbWidth + x] = (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
+        if (mpeg) value = (int)lround(10.0 + 6.0 * log2(fmax((double)value / 2.0, 1.0)));
+        file->qp[y * mbWidth + x] = (uint8_t)(value < 0 ? 0 : value > 51 ? 51 : value);
     }
     file->qpWidth = mbWidth;
     file->qpHeight = mbHeight;
     file->qpValid = 1;
+    return 0;
 }
 
 int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *width, int *height) {
     if (arrive(file, index) != 0) return -1;
-    capture_qp(file, file->frame);
+    int bare = capture_qp(file, file->frame);
     int status = convert(file, file->frame, rgb, capacity, width, height);
     av_frame_unref(file->frame);
     if (status != 0) {
@@ -1181,12 +1190,20 @@ int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *wid
     }
     file->nextIndex = index + 1;
     file->positioned = 1;
+    if (bare && index > 0 && arrive(file, index - 1) == 0) {
+        // The MPEG-4 decoder gives the last picture of a stream with B-frames out of its flush without
+        // parameters. Its blocks are not known, so it takes the map of the picture before it.
+        capture_qp(file, file->frame);
+        av_frame_unref(file->frame);
+        file->positioned = 0;
+        file->nextIndex = -1;
+    }
     return 0;
 }
 
 int source_qp(SourceFile *file, uint8_t *qp, int capacity, int *mbWidth, int *mbHeight) {
     if (!file->qpValid) {
-        snprintf(file->error, sizeof file->error, "keine Block-QPs: nur H.264 liefert sie");
+        snprintf(file->error, sizeof file->error, "keine Block-QPs: nur H.264, MPEG-4 und MPEG-1/2 liefern sie");
         return -1;
     }
     *mbWidth = file->qpWidth;

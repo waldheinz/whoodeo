@@ -98,8 +98,11 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         int("frame_blocks", "frame-blocks", .architecture, .newOnly, "Blöcke je Bild",
             "Residual-Blöcke des Extraktors je Bild, nur mit frame-channels", \.frameBlocks, 0...16, only: "simple"),
         bool("qp_map", "qp-map", .architecture, .newOnly, "QP-Karte",
-             "Jedes Eingangsbild bekommt seine H.264-Block-QPs (16×16, QP/51) als vierten Kanal in den Extraktor; nur H.264-Lows, braucht frame-channels",
+             "Jedes Eingangsbild bekommt seine Block-QPs (16×16, QP/51; MPEG-qscale auf die H.264-Skala umgerechnet) als vierten Kanal in den Extraktor; nur Lows aus H.264, MPEG-4 oder MPEG-2, braucht frame-channels",
              \.qpMap, only: "simple"),
+        bool("codec_cond", "codec-cond", .architecture, .newOnly, "Codec-FiLM",
+             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2, unbekannt) und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
+             \.codecCond, only: "simple"),
         choice("dtype", "dtype", .architecture, .newOnly, "Rechen-Datentyp",
                "fp32 oder bf16 im Training", \.dtype, ["fp32", "bf16"]),
 
@@ -183,7 +186,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         stringList("val_presets", "val-presets", .data, .always, "Val-Presets",
                    "Degradations-Presets der Validierung (auch mit *), leer = die Trainings-Presets", \.valPresets),
         float("codec_unknown", "codec-unknown", .data, .always, "Codec unbekannt",
-              "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“", \.codecUnknown, 0...1, only: "latent_up"),
+              "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“ (alle Slots null)", \.codecUnknown, 0...1),
         int("workers", "workers", .data, .always, "Prefetch-Threads",
             "0 = synchron ohne Hintergrund-Queue", \.workers, 0...32),
         TrainParameterSpec(
@@ -401,6 +404,8 @@ nonisolated extension TrainConfig {
             }
             // Older runs stored no rungs key; they trained on 480 and 720, the former default.
             if object["rungs"] == nil { rungs = ["480", "720"] }
+            // Runs from before the codec FiLM trained without it.
+            if object["codec_cond"] == nil { codecCond = false }
         }
     }
 

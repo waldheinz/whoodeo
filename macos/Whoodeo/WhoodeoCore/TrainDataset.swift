@@ -78,9 +78,9 @@ final class TrainDataset {
                 skipped += 1
                 continue
             }
-            // Block QPs exist for H.264 only; a net with qp_map gets no stand-in for other codecs.
-            if config.qpMap, SourceCodec.detect(ffmpegName: pair.codec) != .h264 {
-                throw CLIError("qp-map braucht H.264-Lows, \(pair.preset) ist \(pair.codec)")
+            // Block QPs come from H.264, MPEG-4 and MPEG-1/2 only; a net with qp_map gets no stand-in for other codecs.
+            if config.qpMap, !SourceCodec.detect(ffmpegName: pair.codec).givesQP {
+                throw CLIError("qp-map braucht Lows aus H.264, MPEG-4 oder MPEG-2, \(pair.preset) ist \(pair.codec)")
             }
             kept.append(pair)
         }
@@ -240,8 +240,8 @@ final class TrainCursor {
         let pair = pickPair()
         let origURL = root.appendingPathComponent(pair.origRelPath)
         let lowURL = root.appendingPathComponent(pair.lowRelPath)
-        let orig = try handles.open(origURL, frames: pair.frames)
-        let low = try handles.open(lowURL, frames: pair.lowFrames, qp: config.qpMap)
+        let orig = try handles.open(origURL, label: pair.origRelPath, frames: pair.frames)
+        let low = try handles.open(lowURL, label: pair.lowRelPath, frames: pair.lowFrames, qp: config.qpMap)
         // Interior low frames only, so all neighbours L[t±radius] are real, and every target
         // M[target ..< target + outFrames] exists in the master. Low frame k of the clip
         // trains against master frame startFrame + k·num/den (2 outputs on 2/1: M[2k], M[2k+1]).
@@ -293,11 +293,11 @@ final class TrainCursor {
         let detected = SourceCodec.detect(ffmpegName: pair.codec)
         let unknown = unknownChance > 0 && rng.unit() < unknownChance
         let codec: SourceCodec = unknown ? .unknown : detected
-        let vector = codec.vector(size: config.conditionSize)
+        let vector = codec.vector(size: config.netConditionSize)
         let sample = TrainSample(
             low: MLXArray(lowNHWC, [1, lh, lw, (config.qpMap ? 4 : 3) * window.count]),
             high: MLXArray(highNHWC, [targets.count, cropH, cropW, 3]),
-            condition: MLXArray(vector, [1, config.conditionSize]),
+            condition: MLXArray(vector, [1, config.netConditionSize]),
             unknown: unknown,
             meta: TrainSampleMeta(
                 name: pair.name, frame: target, lowFrame: t, rung: pair.rung, preset: pair.preset, codec: pair.codec
@@ -468,14 +468,14 @@ final class LRUHandleCache {
 
     init(limit: Int) { self.limit = limit }
 
-    func open(_ url: URL, frames: Int? = nil, qp: Bool = false) throws -> SourceHandle {
+    func open(_ url: URL, label: String? = nil, frames: Int? = nil, qp: Bool = false) throws -> SourceHandle {
         let key = url.path
         if let hit = maps[key] {
             order.removeAll { $0 == key }
             order.append(key)
             return hit
         }
-        let handle = try SourceHandle(url: url, expectedCount: frames, qp: qp)
+        let handle = try SourceHandle(url: url, label: label, expectedCount: frames, qp: qp)
         maps[key] = handle
         order.append(key)
         while maps.count > limit, let oldest = order.first {
@@ -494,6 +494,8 @@ final class LRUHandleCache {
 /// Thin wrapper around `source_open_fast` / `source_frame` for training.
 final class SourceHandle {
     let url: URL
+    /// What errors call the file: its path relative to the dataset root, else the full path.
+    let label: String
     let width: Int
     let height: Int
     let count: Int
@@ -502,11 +504,12 @@ final class SourceHandle {
     private var maps: [Int: QPMap] = [:]
     private var frameOrder: [Int] = []
     private let frameLimit = 6
-    /// Also read the block QPs of every decoded picture (H.264 only, else reading a picture throws).
+    /// Also read the block QPs of every decoded picture (H.264, MPEG-4 and MPEG-2, else reading a picture throws).
     let qp: Bool
 
-    init(url: URL, expectedCount: Int? = nil, qp: Bool = false) throws {
+    init(url: URL, label: String? = nil, expectedCount: Int? = nil, qp: Bool = false) throws {
         self.url = url
+        self.label = label ?? url.path
         self.qp = qp
         var message = [CChar](repeating: 0, count: 512)
         let opened = message.withUnsafeMutableBufferPointer { buffer in
@@ -514,7 +517,7 @@ final class SourceHandle {
         }
         guard let opened else {
             let detail = String(cString: message)
-            throw CLIError(detail.isEmpty ? "kein Bild in \(url.lastPathComponent)" : detail)
+            throw CLIError(detail.isEmpty ? "kein Bild in \(label)" : "\(label): \(detail)")
         }
         var count = Int(source_count(opened))
         if let expected = expectedCount, expected > 0 {
@@ -525,7 +528,7 @@ final class SourceHandle {
         let height = Int(source_height(opened))
         guard count > 0, width > 0, height > 0 else {
             source_close(opened)
-            throw CLIError("keine Bilder in \(url.lastPathComponent)")
+            throw CLIError("keine Bilder in \(label)")
         }
         self.reader = opened
         self.width = width
@@ -560,19 +563,19 @@ final class SourceHandle {
         var rgb = [Float](repeating: 0, count: width * height * 3)
         var outW: Int32 = 0
         var outH: Int32 = 0
-        guard let reader else { throw CLIError("Quelle schon geschlossen: \(url.lastPathComponent)") }
+        guard let reader else { throw CLIError("Quelle schon geschlossen: \(label)") }
         let status = rgb.withUnsafeMutableBufferPointer { buffer -> Int32 in
             guard let base = buffer.baseAddress else { return -1 }
             return source_frame(reader, Int32(clamped), base, Int32(buffer.count), &outW, &outH)
         }
         guard status == 0, Int(outW) == width, Int(outH) == height else {
-            throw CLIError(String(cString: source_error(reader)))
+            throw CLIError("\(label): \(String(cString: source_error(reader)))")
         }
         if qp {
             do {
                 maps[clamped] = try QPMap.read(from: reader)
             } catch {
-                throw CLIError("\(url.lastPathComponent): \(error)")
+                throw CLIError("\(label) Bild \(clamped): \(error)")
             }
         }
         frames[clamped] = rgb

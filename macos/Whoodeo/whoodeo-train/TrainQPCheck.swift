@@ -20,9 +20,10 @@ enum TrainQPCheck {
         let modelPath = flags.string("model")
         let file = flags.string("file")
         let frame = flags.int("frame") ?? 0
+        let random = flags.int("random")
         try flags.finish()
         if let file {
-            try checkFile(URL(fileURLWithPath: (file as NSString).expandingTildeInPath), frame: frame)
+            try checkFile(URL(fileURLWithPath: (file as NSString).expandingTildeInPath), frame: frame, random: random)
             return
         }
         var config = TrainConfig(name: "qp-check")
@@ -93,13 +94,33 @@ enum TrainQPCheck {
         }
     }
 
-    private static func checkFile(_ url: URL, frame: Int) throws {
+    private static func checkFile(_ url: URL, frame: Int, random: Int?) throws {
         let handle = try SourceHandle(url: url, qp: true)
+        if let random {
+            // Random access the way the loader reads (a seek per picture): names every picture without QPs.
+            var rng = SplitMix64(seed: UInt64(frame) &+ 1)
+            var missing = 0
+            for _ in 0 ..< random {
+                let index = Int(rng.next() % UInt64(handle.count))
+                do { _ = try handle.cropWithQP(frame: index, x: 0, y: 0, width: 16, height: 16) } catch {
+                    missing += 1
+                    print("FEHLT \(error)")
+                }
+            }
+            print("\(random) zufällige Bilder, \(missing) ohne QPs")
+            return
+        }
         let w = handle.width, h = handle.height
         let full = try handle.cropWithQP(frame: frame, x: 0, y: 0, width: w, height: h)
         guard let plane = full.qp else { throw CLIError("keine QP-Ebene") }
         let sum = plane.reduce(0) { $0 + Double($1) * 51 }
         print("\(w)x\(h) Bild \(frame): QP-Summe \(Int(sum.rounded())) mittel \(String(format: "%.3f", sum / Double(w * h)))")
+        // QP range of the next frames (H.264 scale), to see the codec's scale and whether it varies across the picture.
+        for index in frame ..< min(frame + 12, handle.count) {
+            guard let values = try handle.cropWithQP(frame: index, x: 0, y: 0, width: w, height: h).qp else { continue }
+            let qp = values.map { $0 * 51 }
+            print(String(format: "  Bild %d: QP %.0f..%.0f mittel %.1f", index, qp.min() ?? 0, qp.max() ?? 0, qp.reduce(0, +) / Float(qp.count)))
+        }
         let x = 38, y = 22, cw = min(100, w - x), ch = min(60, h - y)
         let part = try handle.cropWithQP(frame: frame, x: x, y: y, width: cw, height: ch)
         guard let cut = part.qp else { throw CLIError("keine QP-Ebene") }

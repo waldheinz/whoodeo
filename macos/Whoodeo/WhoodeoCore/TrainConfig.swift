@@ -25,9 +25,12 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     /// Shared per-frame extractor of simple (late fusion); 0 stacks the frames (early fusion).
     var frameChannels: Int = 32
     var frameBlocks: Int = 2
-    /// The extractor of each input frame also gets that frame's H.264 block QPs (QP/51, 16×16 blocks) as a
-    /// fourth plane. Needs frameChannels > 0 and H.264 lows. A different model, not a switch at inference.
+    /// The extractor of each input frame also gets that frame's block QPs (QP/51, 16×16 blocks) as a
+    /// fourth plane. Needs frameChannels > 0 and lows from H.264, MPEG-4 or MPEG-2 (MPEG qscale on the H.264 scale). A different model, not a switch at inference.
     var qpMap: Bool = false
+    /// The net is told the codec of the low (one-hot vector, `conditionSize` long, all zero for unknown) and every
+    /// residual block gets a FiLM from it. simple only; stored runs without the key trained without it.
+    var codecCond: Bool = true
     /// Master crop side in pixels. `nil` is the full frame. Must be 0 or a multiple of 32.
     var cropSize: Int? = 384
     /// Empty means every rung in the catalog (`settings.rungs` / the pairs that exist).
@@ -61,6 +64,8 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var hidden: Bool = false
     var codecUnknown: Float = 0.2
     var conditionSize: Int = 11
+    /// Length of the codec vector the net takes: latent_up always, simple only with `codecCond`.
+    var netConditionSize: Int { isSimple && !codecCond ? 0 : conditionSize }
     var latentWeight: Float = 1
     var oklabWeight: Float = 4.5
     var oklabChannels: [Float] = [1, 1, 1]
@@ -119,6 +124,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         if !levels.isEmpty { text += ", U-Net " + levels.map(\.text).joined(separator: ",") }
         if frameChannels > 0 { text += ", je Bild \(frameChannels)x\(frameBlocks)" }
         if qpMap { text += ", QP-Karte" }
+        if codecCond { text += ", Codec-FiLM" }
         return text
     }
 
@@ -165,13 +171,13 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var configJSON: String {
         var object: [String: Any] = [
             "activation": "relu",
-            "condition_size": isSimple ? 0 : conditionSize,
+            "condition_size": netConditionSize,
             "compute": dtype == "bf16" ? "bfloat16" : "float32",
         ]
         if !isSimple {
             object["align"] = "feature"
-            object["condition"] = "codec"
         }
+        if netConditionSize > 0 { object["condition"] = "codec" }
         for spec in TrainParameterSpec.all {
             object[spec.key] = spec.json(self)
         }

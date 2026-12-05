@@ -5,7 +5,7 @@ nonisolated struct FrameSize: Hashable {
     var height: Int
 }
 
-/// The H.264 quantizer of every 16×16 macroblock of one picture (luma QP, row by row). A net with
+/// The quantizer of every 16×16 macroblock of one picture (H.264 luma QP, or MPEG qscale converted to that scale, row by row). A net with
 /// `qp_map` gets it as one more plane per input frame: QP / 51, each block spread over its 16×16 pixels.
 nonisolated struct QPMap: Sendable {
     static let maxQP: Float = 51
@@ -52,7 +52,7 @@ nonisolated struct PackageInfo {
     var conditionSize: Int
     /// Pictures per source frame: 2 for a net that splits a blend into both fields (double rate).
     var outFrames: Int = 1
-    /// The net takes the H.264 block QPs of every input frame as an extra plane (see `QPMap`).
+    /// The net takes the block QPs of every input frame as an extra plane (see `QPMap`).
     var qpMap: Bool = false
 
     var takesCondition: Bool { conditionSize > 0 }
@@ -107,7 +107,7 @@ nonisolated final class Predictor {
             let c = simple.config
             info = PackageInfo(
                 arch: SimpleSR.arch, blocks: c.blocks, channels: c.channels,
-                step: c.step, inFrames: c.in_frames, conditionSize: 0, outFrames: simple.outFrames,
+                step: c.step, inFrames: c.in_frames, conditionSize: simple.conditionSize, outFrames: simple.outFrames,
                 qpMap: simple.qpMap
             )
         case let align as MLXAlignModel:

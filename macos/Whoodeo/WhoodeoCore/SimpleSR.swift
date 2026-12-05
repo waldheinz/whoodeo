@@ -38,7 +38,10 @@ nonisolated func loadUpscaleNet(url: URL) throws -> UpscaleNet {
 /// a 3×3 conv to outFrames·3·2² channels, pixel shuffle to 2× per output picture, plus the
 /// bilinearly upscaled center frame for each. With 2 outputs the net yields both fields of a blend.
 /// A size that does not divide by 2^levels is edge-padded and the output cropped back.
-/// With `qp_map` the extractor of each frame gets a fourth input plane: the frame's H.264 block QPs (QP/51).
+/// With `qp_map` the extractor of each frame gets a fourth input plane: the frame's block QPs (QP/51).
+/// With `condition_size` the codec vector goes through a small MLP (`film.inner`, ReLU, `film.outer`) to a gamma and
+/// beta per channel of every residual block (extractor, U-Net levels, full size) and each block's output becomes
+/// x·(1 + gamma) + beta, as in latent_up. `film.outer` starts at zero, so FiLM is the identity at first.
 /// Without levels and extractor this is exactly the original early-fusion net.
 nonisolated final class SimpleSR: UpscaleNet {
     struct Config: Codable {
@@ -57,6 +60,9 @@ nonisolated final class SimpleSR: UpscaleNet {
         var frame_blocks: Int? = nil
         /// The input holds one QP plane per frame after the 3·in_frames color planes (extractor input 4 wide); missing: none.
         var qp_map: Bool? = nil
+        /// Length of the codec vector behind the FiLM of every residual block (`condition` is "codec"); missing or 0: no FiLM.
+        var condition_size: Int? = nil
+        var condition: String? = nil
     }
 
     struct Level: Codable, Equatable, Sendable {
@@ -86,11 +92,11 @@ nonisolated final class SimpleSR: UpscaleNet {
     private(set) var p: [String: MLXArray]
     /// Compiled forward for app inference, one function per input size.
     /// `forward` / `callAsFunction` stay eager so the compiled training step can nest them.
-    private var compiledPredict: [FrameSize: (MLXArray) -> MLXArray] = [:]
+    private var compiledPredict: [FrameSize: (MLXArray, MLXArray) -> MLXArray] = [:]
 
     var inFrames: Int { config.in_frames }
     var outFrames: Int { config.out_frames ?? 1 }
-    var conditionSize: Int { 0 }
+    var conditionSize: Int { config.condition_size ?? 0 }
     private var levels: [Level] { config.levels ?? [] }
     private var frameChannels: Int { config.frame_channels ?? 0 }
     var qpMap: Bool { config.qp_map ?? false }
@@ -139,7 +145,19 @@ nonisolated final class SimpleSR: UpscaleNet {
             TrainModel.addResidual("blocks.\(index)", channels: c.channels, into: &w)
         }
         TrainModel.addConv("tail", out: (c.out_frames ?? 1) * 3 * scale * scale, inCh: c.channels, into: &w, zero: true)
+        if let size = c.condition_size, size > 0 {
+            TrainModel.addLinear("film.inner", out: TrainModel.filmHidden, inCh: size, into: &w, zero: false)
+            TrainModel.addLinear("film.outer", out: 2 * filmWidths(c).reduce(0, +), inCh: TrainModel.filmHidden, into: &w, zero: true)
+        }
         return w
+    }
+
+    /// Channels of every residual block in the order the forward pass runs them: extractor, levels, full size.
+    static func filmWidths(_ c: Config) -> [Int] {
+        var widths: [Int] = []
+        if let fc = c.frame_channels, fc > 0 { widths += Array(repeating: fc, count: c.frame_blocks ?? 0) }
+        for l in c.levels ?? [] { widths += Array(repeating: l.channels, count: l.blocks) }
+        return widths + Array(repeating: c.channels, count: c.blocks)
     }
 
     func replaceWeights(_ weights: [String: MLXArray]) {
@@ -159,6 +177,25 @@ nonisolated final class SimpleSR: UpscaleNet {
         x + conv(name + ".conv2", maximum(conv(name + ".conv1", x), Float(0)))
     }
 
+    /// (gamma, beta) per residual block, each (B, 1, 1, width), from the codec vector (B, condition_size).
+    private func film(_ condition: MLXArray) -> [(MLXArray, MLXArray)] {
+        guard let innerW = p["film.inner.weight"], let innerB = p["film.inner.bias"],
+              let outerW = p["film.outer.weight"], let outerB = p["film.outer.bias"]
+        else { fatalError("SimpleSR: film fehlt") }
+        let hidden = maximum(matmul(condition.asType(dtype), innerW.T) + innerB, Float(0))
+        let out = matmul(hidden, outerW.T) + outerB
+        let b = condition.dim(0)
+        var pairs: [(MLXArray, MLXArray)] = []
+        var start = 0
+        for width in Self.filmWidths(config) {
+            let gamma = out[0..., start ..< start + width].reshaped([b, 1, 1, width])
+            let beta = out[0..., (start + width) ..< (start + 2 * width)].reshaped([b, 1, 1, width])
+            pairs.append((gamma, beta))
+            start += 2 * width
+        }
+        return pairs
+    }
+
     /// (B, H, W, 4·C) -> (B, 2H, 2W, C).
     private static func shuffleUp(_ x: MLXArray) -> MLXArray {
         let b = x.dim(0), h = x.dim(1), w = x.dim(2), c = x.dim(3) / 4
@@ -173,7 +210,21 @@ nonisolated final class SimpleSR: UpscaleNet {
 
     /// `low` (B, H, W, 3·inFrames) in [0, 1], with `qp_map` 4·inFrames: the color of all frames, then
     /// their QP planes -> (B·outFrames, 2H, 2W, 3) in fp32, unclipped.
-    func callAsFunction(_ input: MLXArray) -> MLXArray {
+    func callAsFunction(_ input: MLXArray, condition: MLXArray? = nil) -> MLXArray {
+        var pairs: ArraySlice<(MLXArray, MLXArray)> = []
+        if conditionSize > 0 {
+            guard let condition, condition.dim(1) == conditionSize else {
+                fatalError("SimpleSR: das Modell braucht den Codec-Vektor (\(conditionSize) Werte)")
+            }
+            pairs = ArraySlice(film(condition))
+        }
+        /// A residual block, then its FiLM. `copies` repeats the per-sample pair for a batch of that many pictures per sample.
+        func block(_ name: String, _ x: MLXArray, copies: Int = 1) -> MLXArray {
+            let y = self.residual(name, x)
+            guard let (gamma, beta) = pairs.popFirst() else { return y }
+            if copies == 1 { return y * (1 + gamma) + beta }
+            return y * (1 + repeated(gamma, count: copies, axis: 0)) + repeated(beta, count: copies, axis: 0)
+        }
         var low = input.asType(.float32)
         var qp: MLXArray?
         if qpMap {
@@ -202,7 +253,7 @@ nonisolated final class SimpleSR: UpscaleNet {
             var frames = colored.transposed(0, 3, 1, 2, 4).reshaped([b * f, h, w, inputChannels])
             frames = conv("frame.stem", frames)
             for index in 0..<(config.frame_blocks ?? 0) {
-                frames = residual("frame.blocks.\(index)", frames)
+                frames = block("frame.blocks.\(index)", frames, copies: f)
             }
             x = frames.reshaped([b, f, h, w, frameChannels]).transposed(0, 2, 3, 1, 4).reshaped([b, h, w, f * frameChannels])
         }
@@ -212,14 +263,14 @@ nonisolated final class SimpleSR: UpscaleNet {
             skips.append(x)
             x = maximum(conv("levels.\(level).down", x, stride: 2), Float(0))
             for index in 0..<l.blocks {
-                x = residual("levels.\(level).blocks.\(index)", x)
+                x = block("levels.\(level).blocks.\(index)", x)
             }
         }
         for level in levels.indices.reversed() {
             x = skips[level] + Self.shuffleUp(conv("levels.\(level).up", x))
         }
         for index in 0..<config.blocks {
-            x = residual("blocks.\(index)", x)
+            x = block("blocks.\(index)", x)
         }
         if padH > 0 || padW > 0 {
             x = x[0..., 0 ..< height, 0 ..< width, 0...]
@@ -237,24 +288,24 @@ nonisolated final class SimpleSR: UpscaleNet {
     }
 
     func forward(_ low: MLXArray, condition: MLXArray, latent: Bool, pixels: Bool) -> (z: MLXArray?, rgb: MLXArray?) {
-        (nil, self(low))
+        (nil, self(low, condition: condition))
     }
 
     func predict(stack: [Float], width: Int, height: Int, condition: [Float], frames: FrameKeys?) -> [Float] {
         let planes = (qpMap ? 4 : 3) * config.in_frames
         let low = MLXArray(stack, [1, planes, height, width]).transposed(0, 2, 3, 1)
         let key = FrameSize(width: width, height: height)
-        let run: (MLXArray) -> MLXArray
+        let run: (MLXArray, MLXArray) -> MLXArray
         if let held = compiledPredict[key] {
             run = held
         } else {
-            let compiled = compile { (low: MLXArray) in
+            let compiled = compile { (low: MLXArray, condition: MLXArray) in
                 // Planar layout, laid out in memory on the GPU: reading it back is one memcpy.
-                clip(self(low), min: Float(0), max: Float(1)).transposed(0, 3, 1, 2).contiguous()
+                clip(self(low, condition: condition), min: Float(0), max: Float(1)).transposed(0, 3, 1, 2).contiguous()
             }
             compiledPredict[key] = compiled
             run = compiled
         }
-        return run(low).asArray(Float.self)
+        return run(low, MLXArray(condition, [1, conditionSize])).asArray(Float.self)
     }
 }

@@ -82,7 +82,9 @@ enum TrainModel {
             out_frames: train.outFrames, levels: train.levels.isEmpty ? nil : train.levels,
             frame_channels: train.frameChannels > 0 ? train.frameChannels : nil,
             frame_blocks: train.frameChannels > 0 ? train.frameBlocks : nil,
-            qp_map: train.qpMap ? true : nil
+            qp_map: train.qpMap ? true : nil,
+            condition_size: train.netConditionSize > 0 ? train.netConditionSize : nil,
+            condition: train.netConditionSize > 0 ? "codec" : nil
         )
     }
 
@@ -98,7 +100,7 @@ enum TrainModel {
                   config.blocks == train.midBlocks, config.in_frames == train.inFrames,
                   (config.out_frames ?? 1) == train.outFrames, config.levels ?? [] == train.levels,
                   config.frame_channels ?? 0 == train.frameChannels, (config.frame_channels ?? 0) == 0 || config.frame_blocks ?? 0 == train.frameBlocks,
-                  (config.qp_map ?? false) == train.qpMap
+                  (config.qp_map ?? false) == train.qpMap, (config.condition_size ?? 0) == train.netConditionSize
             else {
                 throw CLIError("Checkpoint passt nicht zum Lauf (simple \(train.inFrames)→\(train.outFrames) Bilder, \(train.simpleShape))")
             }

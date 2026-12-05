@@ -43,7 +43,7 @@ nonisolated struct Decoded {
     var width: Int
     var height: Int
     var rgb: [Float]
-    /// H.264 block QPs of the source picture, nil for other codecs.
+    /// Block QPs of the source picture (H.264 scale), nil for codecs without.
     var qp: QPMap? = nil
 }
 
@@ -395,7 +395,7 @@ nonisolated final class Film {
             planes.append(decoded.rgb)
             if qp {
                 guard let map = decoded.qp else {
-                    throw CLIError("Bild \(slot + 1): keine H.264-Block-QPs. Ein Modell mit QP-Karte braucht H.264-Material.")
+                    throw CLIError("Bild \(slot + 1): keine Block-QPs. Ein Modell mit QP-Karte braucht H.264-, MPEG-4- oder MPEG-2-Material.")
                 }
                 qpPlanes.append(map.plane(x: 0, y: 0, width: decoded.width, height: decoded.height))
             }

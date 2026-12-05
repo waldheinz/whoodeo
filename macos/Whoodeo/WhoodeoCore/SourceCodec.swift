@@ -28,6 +28,9 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
         return values
     }
 
+    /// The decoder delivers block QPs (converted to the H.264 scale, see `source_qp`).
+    var givesQP: Bool { self != .unknown }
+
     /// Suffix of a `-cond` package's frame cache for this codec vector.
     var cacheTag: String { rawValue }
 

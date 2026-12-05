@@ -38,8 +38,9 @@ int source_time(const SourceFile *file, int index, int64_t *value, int32_t *time
 int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *width, int *height);
 
 // Block QPs of the picture source_frame decoded last: the H.264 luma QP of every 16x16 macroblock,
-// row by row, (width+15)/16 by (height+15)/16 bytes. -1 with source_error when that picture has none
-// (another codec, or a frame the decoder gave no parameters for).
+// row by row, (width+15)/16 by (height+15)/16 bytes. MPEG-4 and MPEG-1/2 quantiser scales come converted
+// to the H.264 scale, 0..51. -1 with source_error when that picture has none (another codec, or a frame
+// the decoder gave no parameters for).
 int source_qp(SourceFile *file, uint8_t *qp, int capacity, int *mbWidth, int *mbHeight);
 
 // Writes 8-bit luma of every `step`-th sample in both directions, row by row, for cheap frame
