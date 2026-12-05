@@ -7,7 +7,9 @@ closed GOP, so training seeks stay cheap. A source that already sits on a
 rung is remuxed as it is: the video bitstream stays, and the audio is
 dropped. Smaller rungs are still encoded from that same source. Nothing is
 upscaled. The file is <title>.<rung>.mkv. `whoodeo-make-low masters` writes
-the rungs that the stored origin files can still supply.
+the rungs that the stored origin files can still supply. A piece rung (1080) is
+not written here: the plain command writes one piece of it, half the source
+size with a box filter, when a clip of it is first needed (see PieceMaker).
 
 The plain command writes low clips of the masters, breadth first (see
 lows.py). `whoodeo-make-low stats` prints the material per preset.
@@ -24,7 +26,8 @@ from pathlib import Path
 
 from whoodeo import db, lows
 from whoodeo.library import (
-    master_filename,
+    half_size,
+    master_path,
     plan_masters,
     picture_size,
 )
@@ -444,7 +447,7 @@ def input_matrix(color_space):
     return MATRIX_ALL.get(color_space)
 
 
-def master_filter(width, height, matrix, color_range):
+def master_filter(width, height, matrix, color_range, scale_flags="lanczos"):
     irange = "pc" if color_range in {"pc", "jpeg"} else "tv"
     fast = "1" if matrix == "bt709" else "0"
     # setpts numbers frames in display order. A source can name two pictures
@@ -453,7 +456,7 @@ def master_filter(width, height, matrix, color_range):
         "setpts=N/(FRAME_RATE*TB),"
         f"colorspace=iall={matrix}:all=bt709:irange={irange}:range=tv:"
         f"format=yuv444p12:dither=none:fast={fast},"
-        f"scale={width}:{height}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp:"
+        f"scale={width}:{height}:flags={scale_flags}+accurate_rnd+full_chroma_int+full_chroma_inp:"
         "sws_dither=none,setsar=1,format=yuv444p10le,"
         "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
@@ -726,8 +729,13 @@ def master_problem(path, width, height, packets):
     return timestamp_problem(path)
 
 
-def encode_master(src, label, out, stream, in_packets, width, height, matrix_name, out_w, out_h, verbose=True):
-    """Encode src to a 10-bit 4:4:4 HEVC master at out_w by out_h."""
+def encode_master(
+    src, label, out, stream, in_packets, width, height, matrix_name, out_w, out_h,
+    verbose=True, seek=None, scale_flags="lanczos",
+):
+    """Encode src to a 10-bit 4:4:4 HEVC master at out_w by out_h.
+
+    With `seek` (seconds) the master starts there and holds in_packets frames: a piece."""
     matrix = input_matrix(matrix_name)
     if matrix is None:
         print(f"{label}: unsupported color matrix {matrix_name}", file=sys.stderr)
@@ -740,9 +748,11 @@ def encode_master(src, label, out, stream, in_packets, width, height, matrix_nam
     )
     command = [
         *FFMPEG,
+        *(["-ss", f"{seek:.6f}"] if seek is not None else []),
         "-i", str(src),
         "-map", "0:v:0", "-an",
-        "-vf", master_filter(out_w, out_h, matrix, stream_text(stream, "color_range")),
+        "-vf", master_filter(out_w, out_h, matrix, stream_text(stream, "color_range"), scale_flags),
+        *(["-frames:v", str(in_packets)] if seek is not None else []),
         "-c:v", "libx265",
         "-profile:v", "main444-10",
         "-pix_fmt", MASTER_PIX_FMT,
@@ -889,26 +899,12 @@ def source_record(conn, title):
     ).fetchone()
 
 
-def masters_for_title(conn, title):
-    return conn.execute(
-        """
-        SELECT m.id, m.rung, m.rel_path, m.width, m.height
-        FROM source_masters m
-        JOIN sources s ON s.id = m.source_id
-        WHERE s.name = ?
-        ORDER BY m.rung
-        """,
-        (title,),
-    ).fetchall()
-
-
 def remember_master(conn, title, rung, path, frames, origin_path=None):
+    """Record a whole-film master (start 0, its own frame count)."""
     width, height = picture_size(path)
     check_frames(conn, title, frames)
-    db.remember_master(
-        conn, title, rung, f"orig/{path.name}", width, height,
-        frames=frames, origin_path=origin_path,
-    )
+    source_id = db.remember_source(conn, title, origin_path=origin_path, frames=frames)
+    db.remember_master(conn, source_id, rung, "orig/" + master_path(title, rung), width, height, 0, frames)
     conn.commit()
 
 
@@ -922,7 +918,7 @@ def produce_planned(src, title, planned, probed, orig_dir, force, conn, dry_run=
     names = []
     if dry_run:
         for rung, out_w, out_h, kind in planned:
-            name = master_filename(title, rung)
+            name = master_path(title, rung)
             out = orig_dir / name
             if out.exists() and not force:
                 names.append(name)
@@ -948,8 +944,9 @@ def produce_planned(src, title, planned, probed, orig_dir, force, conn, dry_run=
             names.append(name)
         return names, failed
     for rung, out_w, out_h, kind in planned:
-        name = master_filename(title, rung)
+        name = master_path(title, rung)
         out = orig_dir / name
+        out.parent.mkdir(parents=True, exist_ok=True)
         if out.exists() and not force:
             say(f"keep {name}", verbose)
             row = conn.execute(
@@ -1007,7 +1004,7 @@ def masters_to_write(orig_dir, title, planned, force):
         return [item[0] for item in planned]
     return [
         item[0] for item in planned
-        if not (orig_dir / master_filename(title, item[0])).exists()
+        if not (orig_dir / master_path(title, item[0])).exists()
     ]
 
 
@@ -1152,6 +1149,73 @@ def masters_main(argv):
         conn.close()
 
 
+class PieceMaker:
+    """Writes piece masters on demand for lows.run_lows.
+
+    A piece rung is half the source size (box filter, 10-bit 4:4:4 HEVC like
+    every master), cut on a fixed grid. Each origin is probed once per run;
+    a source whose half picture is not larger than the biggest budget rung,
+    or whose origin file is missing, gets no pieces in this run.
+    """
+
+    def __init__(self, conn, root, rungs):
+        self.conn = conn
+        self.root = root
+        self.rungs = rungs
+        self.origins = {}  # source id -> {"probed", "size", "clock"} or None
+
+    def usable(self, master):
+        """True when the piece can be written. Sets its target size."""
+        if master.source_id not in self.origins:
+            self.origins[master.source_id] = self._probe(master)
+        entry = self.origins[master.source_id]
+        if entry is None:
+            return False
+        master.width, master.height = entry["size"]
+        return True
+
+    def _probe(self, master):
+        src = Path(master.origin)
+        if not src.is_file():
+            print(f"{master.title}: origin file is missing, no {master.rung} pieces this run", file=sys.stderr)
+            return None
+        probed = inspect_source(src)
+        if probed is None:
+            return None
+        size = half_size(*probed["display"], self.rungs)
+        if size is None:
+            return None
+        return {"probed": probed, "size": size, "clock": None}
+
+    def write(self, master):
+        """Encode the piece from its origin and record it. Sets id, width, height."""
+        entry = self.origins[master.source_id]
+        src = Path(master.origin)
+        out = self.root / master.rel_path
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.exists():
+            got = packets_of(out)
+            if got != master.frames:
+                raise RuntimeError(f"{out.name}: existing file has {got} frames, expected {master.frames}")
+        else:
+            if entry["clock"] is None:
+                entry["clock"] = lows.MasterClock(src, master.origin_frames)
+            probed = entry["probed"]
+            wrote = encode_master(
+                src, out.name, out, probed["stream"], master.frames,
+                probed["width"], probed["height"], probed["matrix"], master.width, master.height,
+                verbose=False, seek=entry["clock"].seconds(master.start), scale_flags="area",
+            )
+            if wrote is None:
+                raise RuntimeError(f"{out.name}: piece not written")
+        master.width, master.height = picture_size(out)
+        master.id = db.remember_master(
+            self.conn, master.source_id, master.rung, master.rel_path,
+            master.width, master.height, master.start, master.frames,
+        )
+        self.conn.commit()
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="encode low clips of the database masters, breadth first. "
@@ -1192,7 +1256,8 @@ def main(argv=None):
     args = parse_args(argv)
     conn = db.connect(args.db)
     try:
-        ok = lows.run_lows(conn, db.dataset_root(conn), args)
+        root = db.dataset_root(conn)
+        ok = lows.run_lows(conn, root, args, PieceMaker(conn, root, db.load_rungs(conn)))
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         raise SystemExit(130)

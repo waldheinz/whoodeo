@@ -15,6 +15,7 @@ from pathlib import Path
 from whoodeo.library import rungs_of
 
 DEFAULT_DB = Path.home() / "Library/Application Support/Whoodeo/whoodeo.sqlite"
+SCHEMA_VERSION = 5  # the app and whoodeo-train migrate; this module only reads the result
 FNV_OFFSET = 14_695_981_039_346_656_037
 FNV_PRIME = 1_099_511_628_211
 
@@ -36,6 +37,13 @@ def connect(path=None):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version < SCHEMA_VERSION:
+        conn.close()
+        raise SystemExit(
+            f"{db_path} is schema {version}, make-low needs {SCHEMA_VERSION}: "
+            "start the new whoodeo-train or Whoodeo.app once to migrate (back the file up first)"
+        )
     return conn
 
 
@@ -83,7 +91,7 @@ def load_rungs(conn):
 
 
 def expected_low_frames(master_frames, num=1, den=1):
-    """Frames a low file must have for a master of master_frames frames."""
+    """Frames a low file must have for a clip of master_frames master frames."""
     return (master_frames * den) // num
 
 
@@ -119,18 +127,19 @@ def remember_source(conn, name, origin_path=None, frames=None, now=None):
     return existing["id"]
 
 
-def remember_master(conn, title, rung, rel_path, width, height, frames=None, origin_path=None):
-    source_id = remember_source(conn, title, origin_path=origin_path, frames=frames)
+def remember_master(conn, source_id, rung, rel_path, width, height, start_frame, frame_count):
+    """Insert or update a master: frames [start_frame, start_frame + frame_count) of its source."""
     conn.execute(
-        "INSERT INTO source_masters(source_id, rung, rel_path, width, height) "
-        "VALUES(?, ?, ?, ?, ?) "
-        "ON CONFLICT(source_id, rung) DO UPDATE SET "
-        "rel_path = excluded.rel_path, width = excluded.width, height = excluded.height",
-        (source_id, rung, rel_path, width, height),
+        "INSERT INTO source_masters(source_id, rung, start_frame, frame_count, rel_path, width, height) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(source_id, rung, start_frame) DO UPDATE SET "
+        "frame_count = excluded.frame_count, rel_path = excluded.rel_path, "
+        "width = excluded.width, height = excluded.height",
+        (source_id, rung, start_frame, frame_count, rel_path, width, height),
     )
     return conn.execute(
-        "SELECT id FROM source_masters WHERE source_id = ? AND rung = ?",
-        (source_id, rung),
+        "SELECT id FROM source_masters WHERE source_id = ? AND rung = ? AND start_frame = ?",
+        (source_id, rung, start_frame),
     ).fetchone()[0]
 
 
@@ -138,10 +147,10 @@ def list_masters(conn):
     """All masters with their source fields, for stats and encode planning."""
     return conn.execute(
         """
-        SELECT s.id AS source_id, s.name, s.frames, s.split, s.origin_path, s.enabled AS source_enabled,
-               m.id AS master_id, m.rung, m.rel_path, m.width, m.height
+        SELECT s.id AS source_id, s.name, s.split, s.origin_path, s.enabled AS source_enabled,
+               m.id AS master_id, m.rung, m.start_frame, m.frame_count, m.rel_path, m.width, m.height
         FROM sources s
         JOIN source_masters m ON m.source_id = s.id
-        ORDER BY s.name, m.rung
+        ORDER BY s.name, m.rung, m.start_frame
         """
     ).fetchall()

@@ -1,10 +1,17 @@
 """Low clips: degraded training pieces of the masters.
 
-A master is cut on a fixed grid of `settings.clip_frames` frames (the last
-clip takes the rest). A low file covers master frames
-[start_frame, start_frame + frame_count) for one preset and lives at
-`low/<preset>/<title>.<rung>/<start frame, 6 digits>.mkv`. Some rows cover
+A master file is cut on a fixed grid of `settings.clip_frames` frames (the
+last clip takes the rest). A low file covers frames [start_frame,
+start_frame + frame_count) of the master file for one preset and lives at
+`low/<preset>/<master file stem>/<start frame, 6 digits>.mkv`. Some rows cover
 several grid clips; a row counts for every grid clip inside its range.
+
+A master is a whole film (budget rungs) or one piece of it (a piece rung such
+as 1080: half the source size, on a grid of `piece_frames`, the last piece
+takes the rest). Pieces that are not written yet take part in the plan as
+well; when a job picks one, `pieces.write` encodes it first. A piece is shorter
+than a clip, so it has one clip and every preset gets one low over the whole
+piece.
 
 The planner goes wide first: each job picks the preset with the least
 material, then a clip that this preset still lacks. Among those it prefers
@@ -24,8 +31,10 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from whoodeo import db
+from whoodeo.library import master_path
 
 FFMPEG = ["ffmpeg", "-hide_banner", "-nostats", "-loglevel", "error"]
 
@@ -45,13 +54,26 @@ class Preset:
 
 @dataclass
 class Master:
-    id: int
+    """A master file. `frames` is its own length; `start` is its first frame in the source."""
+    id: int | None  # None: a piece that is not written yet
+    source_id: int
     title: str
     rung: str
     rel_path: str
     width: int
     height: int
     frames: int
+    start: int = 0
+    origin: str | None = None  # source file, set for pieces to write
+    origin_frames: int = 0
+
+    @property
+    def key(self):
+        return (self.source_id, self.rung, self.start)
+
+    @property
+    def stem(self):
+        return Path(self.rel_path).stem
 
 
 def load_presets(conn, names=None):
@@ -82,10 +104,28 @@ def load_presets(conn, names=None):
 
 def load_masters(conn):
     return [
-        Master(r["master_id"], r["name"], r["rung"], r["rel_path"], r["width"], r["height"], r["frames"])
+        Master(r["master_id"], r["source_id"], r["name"], r["rung"], r["rel_path"], r["width"], r["height"],
+               r["frame_count"], r["start_frame"])
         for r in db.list_masters(conn)
         if r["source_enabled"]
     ]
+
+
+def unwritten_pieces(conn, masters):
+    """Pieces of the piece rungs that no master row has yet, for every enabled source with an origin."""
+    rungs = [r for r in db.load_rungs(conn) if r.piece_frames]
+    have = {m.key for m in masters}
+    pieces = []
+    for s in conn.execute(
+        "SELECT id, name, frames, origin_path FROM sources WHERE enabled = 1 AND origin_path IS NOT NULL ORDER BY name"
+    ):
+        for rung in rungs:
+            for start, count in clip_grid(s["frames"], rung.piece_frames):
+                if (s["id"], rung.name, start) not in have:
+                    rel = "orig/" + master_path(s["name"], rung.name, start)
+                    pieces.append(Master(None, s["id"], s["name"], rung.name, rel, 0, 0, count, start,
+                                         s["origin_path"], s["frames"]))
+    return pieces
 
 
 def clip_grid(frames, size):
@@ -96,7 +136,7 @@ def clip_grid(frames, size):
 
 def clip_path(master, start, preset):
     """One file per (preset, master, start frame); the database allows one row for that triple."""
-    return f"low/{preset.name}/{master.title}.{master.rung}/{start:06d}.mkv"
+    return f"low/{preset.name}/{master.stem}/{start:06d}.mkv"
 
 
 _KBPS = re.compile(r"\{kbps:([0-9]*\.?[0-9]+)\}")
@@ -278,20 +318,26 @@ def encode_clip(root, master, clock, start, count, presets, paths):
 class Plan:
     """Breadth-first job list over (master, clip, preset)."""
 
-    def __init__(self, conn, masters, presets, clip_frames, seed, fanout):
-        self.masters = {m.id: m for m in masters}
+    def __init__(self, conn, masters, presets, clip_frames, seed, fanout, usable=None):
+        self.masters = {m.key: m for m in masters}  # a master is told apart by its key, a new piece has no id yet
         self.presets = presets
         self.fanout = fanout
-        self.grid = {m.id: clip_grid(m.frames, clip_frames) for m in masters}
-        self.pieces = {}  # (master id, preset) -> [(start, count)]
+        self.usable = usable or (lambda master: True)  # asked once per source before an unwritten piece is used
+        self.grid = {m.key: clip_grid(m.frames, clip_frames) for m in masters}
+        self.unwritten = {}  # source id -> keys of its pieces that are not written
+        for m in masters:
+            if m.id is None:
+                self.unwritten.setdefault(m.source_id, []).append(m.key)
+        self.pieces = {}  # (master key, preset) -> [(start, count)]
         names = {p.name: p for p in presets}
+        by_id = {m.id: m for m in masters if m.id is not None}
         for r in conn.execute("SELECT master_id, preset, start_frame, frame_count FROM source_variants"):
-            master = self.masters.get(r["master_id"])
+            master = by_id.get(r["master_id"])
             preset = names.get(r["preset"])
             if master is None or preset is None:
                 continue
-            self.pieces.setdefault((master.id, preset.name), []).append((r["start_frame"], r["frame_count"]))
-        self.order = [(m.id, i) for m in masters for i in range(len(self.grid[m.id]))]
+            self.pieces.setdefault((master.key, preset.name), []).append((r["start_frame"], r["frame_count"]))
+        self.order = [(m.key, i) for m in masters for i in range(len(self.grid[m.key]))]
         random.Random(seed).shuffle(self.order)
         self.turn = 0  # next search start in `order`, so jobs do not stick on one clip
         self.lacking = {p.name: set() for p in presets}  # (master id, clip index)
@@ -312,6 +358,13 @@ class Plan:
 
     def missing(self, mid, index, name):
         return (mid, index) in self.lacking[name]
+
+    def drop_source(self, source_id):
+        """Forget the unwritten pieces of a source (too small, or no origin)."""
+        for key in self.unwritten.pop(source_id, []):
+            for i in range(len(self.grid[key])):
+                for p in self.presets:
+                    self.lacking[p.name].discard((key, i))
 
     def remaining(self):
         return sum(len(s) for s in self.lacking.values())
@@ -353,6 +406,10 @@ class Plan:
             want = live[1 : self.fanout]
             found = self.next_clip(first.name, self.turn, want)
             mid, index, pos = found
+            master = self.masters[mid]
+            if master.id is None and not self.usable(master):
+                self.drop_source(master.source_id)
+                continue
             others = [p for p in live[1:] if self.missing(mid, index, p.name)]
             group = [first, *others][: self.fanout]
             count = self.grid[mid][index][1]
@@ -360,10 +417,10 @@ class Plan:
                 self.lacking[p.name].remove((mid, index))
                 self.material[p.name] += count
             self.turn = (pos + 1) % len(self.order)
-            yield self.masters[mid], index, group
+            yield master, index, group
 
     def add(self, master, start, count, preset):
-        self.pieces.setdefault((master.id, preset.name), []).append((start, count))
+        self.pieces.setdefault((master.key, preset.name), []).append((start, count))
 
 
 def remember(conn, master, preset, start, count, rel):
@@ -381,22 +438,32 @@ def stamp():
     return time.strftime("%H:%M:%S")
 
 
-def run_lows(conn, root, args):
+def run_lows(conn, root, args, pieces=None):
+    """Fill the clip grid. `pieces` (make_low.PieceMaker) lets the plan use piece masters that are not written yet."""
     presets = load_presets(conn, [n for n in re.split(r"[,\s]+", args.presets or "") if n])
     masters = load_masters(conn)
+    if pieces is not None:
+        masters += unwritten_pieces(conn, masters)
+    if args.rungs:
+        wanted = {r for r in re.split(r"[,\s]+", args.rungs) if r}
+        unknown = wanted - {m.rung for m in masters}
+        if unknown:
+            raise SystemExit("no master of rung " + ", ".join(sorted(unknown)))
+        masters = [m for m in masters if m.rung in wanted]
     clip_frames = int(db.setting(conn, "clip_frames") or 0)
     if clip_frames < 2 or clip_frames % 12:
         raise SystemExit("settings.clip_frames must be a positive multiple of 12")
-    plan = Plan(conn, masters, presets, clip_frames, args.seed, args.fanout)
+    plan = Plan(conn, masters, presets, clip_frames, args.seed, args.fanout, pieces.usable if pieces else None)
     total = plan.remaining()
-    print(f"{stamp()} {len(presets)} presets, {len(masters)} masters, clip {clip_frames} frames, "
+    new = sum(1 for m in masters if m.id is None)
+    print(f"{stamp()} {len(presets)} presets, {len(masters)} masters ({new} pieces not written yet), clip {clip_frames} frames, "
           f"{total} clip encodes missing, fanout {args.fanout}, seed {args.seed}", flush=True)
     if args.dry_run:
         for n, (master, index, group) in enumerate(plan.jobs()):
             if n >= (args.limit or 20):
                 break
-            start, count = plan.grid[master.id][index]
-            print(f"master {master.id} ({master.rung}) clip {index} [{start}+{count}]  "
+            start, count = plan.grid[master.key][index]
+            print(f"master {master.stem} ({master.rung}{', to write' if master.id is None else ''}) clip {index} [{start}+{count}]  "
                   + " ".join(p.name for p in group))
         return True
     clocks = {}
@@ -410,10 +477,14 @@ def run_lows(conn, root, args):
         if args.max_gb and written >= args.max_gb * 1e9:
             print(f"{stamp()} --max-gb reached", flush=True)
             break
-        start, count = plan.grid[master.id][index]
+        start, count = plan.grid[master.key][index]
         path = root / master.rel_path
         t0 = time.monotonic()
         try:
+            if master.id is None:
+                print(f"{stamp()} writing piece {master.stem} ({master.frames} frames from source frame {master.start})", flush=True)
+                pieces.write(master)
+                print(f"{stamp()} piece {master.stem} written, {time.monotonic() - t0:.0f}s", flush=True)
             if master.id not in clocks:
                 if len(clocks) > 64:
                     clocks.clear()
@@ -423,12 +494,14 @@ def run_lows(conn, root, args):
         except (RuntimeError, OSError, ValueError) as exc:
             results = {p.name: str(exc) for p in group}
             paths = [None] * len(group)
+            if master.id is None:
+                plan.drop_source(master.source_id)  # the piece failed; do not retry it for every other preset
         for preset, rel in zip(group, paths):
             error = results[preset.name]
             if error:
                 failed += 1
                 ok = False
-                print(f"{stamp()} FAIL master {master.id} clip {index} {preset.name}: {error}", file=sys.stderr, flush=True)
+                print(f"{stamp()} FAIL master {master.stem} clip {index} {preset.name}: {error}", file=sys.stderr, flush=True)
                 continue
             remember(conn, master, preset, start, count, rel)
             plan.add(master, start, count, preset)
@@ -437,7 +510,7 @@ def run_lows(conn, root, args):
         elapsed = time.monotonic() - started
         rate = done / elapsed * 3600 if elapsed > 0 else 0
         eta = (total - done - failed) / rate if rate > 0 else 0
-        print(f"{stamp()} master {master.id} ({master.rung}) clip {index}  {' '.join(p.name for p in group)}  "
+        print(f"{stamp()} master {master.stem} ({master.rung}) clip {index}  {' '.join(p.name for p in group)}  "
               f"{time.monotonic() - t0:.0f}s  {done}/{total} done  {rate:.0f}/h  {written / 1e9:.1f} GB  "
               f"eta {eta:.0f} h", flush=True)
     print(f"{stamp()} finished: {done} written, {failed} failed", flush=True)
@@ -467,6 +540,7 @@ def stats(conn):
 
 def add_low_options(parser):
     parser.add_argument("--presets", help="comma-separated preset names or patterns (fnmatch, e.g. blend-x264-*); default is every enabled preset")
+    parser.add_argument("--rungs", help="comma-separated rungs to fill (default: every rung, pieces of a piece rung included)")
     parser.add_argument("--fanout", type=int, default=5, help="presets encoded from one decode (default 5)")
     parser.add_argument("--seed", type=int, default=0, help="shuffle of the clip order (default 0)")
     parser.add_argument("--max-gb", type=float, default=None, help="stop after writing this many GB")

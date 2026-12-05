@@ -79,6 +79,7 @@ nonisolated struct MetricPoint: Equatable, Sendable {
 nonisolated struct TrainingPair: Equatable, Sendable {
     var sourceID: Int
     var name: String
+    /// Frames of the master file (a whole film, or one piece of it).
     var frames: Int
     var split: String
     var rung: String
@@ -91,14 +92,14 @@ nonisolated struct TrainingPair: Equatable, Sendable {
     var frameRatioNum: Int = 1
     var frameRatioDen: Int = 1
     var lowRelPath: String
-    /// The low clip covers master frames `startFrame ..< startFrame + frameCount`.
+    /// The low clip covers frames `startFrame ..< startFrame + frameCount` of the master file.
     var startFrame: Int = 0
     var frameCount: Int = 0
 
     /// Frames the low file has.
     var lowFrames: Int { frameCount * frameRatioDen / frameRatioNum }
 
-    /// Master frame (whole film) that is the target of low frame `lowIndex` of this clip.
+    /// Master file frame that is the target of low frame `lowIndex` of this clip.
     func masterIndex(lowIndex: Int) -> Int {
         startFrame + (lowIndex * frameRatioNum + frameRatioDen / 2) / frameRatioDen
     }

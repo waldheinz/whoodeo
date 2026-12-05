@@ -17,7 +17,7 @@ nonisolated struct WhoodeoDBError: Error, LocalizedError, CustomStringConvertibl
 /// separate `whoodeo-train` process commits as soon as it commits. Writes from both processes
 /// wait up to 5 s for each other (`busy_timeout`).
 nonisolated final class WhoodeoDB: Sendable {
-    static let schemaVersion = 4
+    static let schemaVersion = 5
 
     static let shared: WhoodeoDB? = {
         do {
@@ -44,7 +44,16 @@ nonisolated final class WhoodeoDB: Sendable {
         config.journalMode = .wal
         let pool = try DatabasePool(path: url.path, configuration: config)
         if try pool.read({ try Int.fetchOne($0, sql: "PRAGMA user_version") ?? 0 }) < schemaVersion {
-            try pool.write(migrate)
+            // Foreign keys stay off while a table is rebuilt: dropping `source_masters` would cascade into
+            // `source_variants`. Everything still runs in one transaction.
+            try pool.writeWithoutTransaction { db in
+                try db.execute(sql: "PRAGMA foreign_keys = OFF")
+                defer { try? db.execute(sql: "PRAGMA foreign_keys = ON") }
+                try db.inTransaction {
+                    try migrate(db)
+                    return .commit
+                }
+            }
         }
         // Display names came later: one column, added once.
         if try !pool.read({ try Row.fetchAll($0, sql: "PRAGMA table_info(runs)").contains { $0["name"] == "label" } }) {
@@ -447,18 +456,18 @@ nonisolated final class WhoodeoDB: Sendable {
         }
     }
 
-    /// Frames of all masters of enabled sources (each rung counts).
+    /// Frames of all masters of enabled sources (each rung and each piece counts).
     func masterFrameTotal() throws -> Int {
         try pool.read {
             try Int.fetchOne($0, sql: """
-                SELECT COALESCE(SUM(s.frames), 0) FROM source_masters m JOIN sources s ON s.id = m.source_id WHERE s.enabled = 1
+                SELECT COALESCE(SUM(m.frame_count), 0) FROM source_masters m JOIN sources s ON s.id = m.source_id WHERE s.enabled = 1
                 """) ?? 0
         }
     }
 
     func trainingPairs(split: String, rungs: [String], presets: [String]) throws -> [TrainingPair] {
         var sql = """
-            SELECT s.id AS source_id, s.name, s.frames, s.split, m.rung, m.rel_path AS orig_rel_path, m.width, m.height,
+            SELECT s.id AS source_id, s.name, m.frame_count AS frames, s.split, m.rung, m.rel_path AS orig_rel_path, m.width, m.height,
                    v.preset, p.codec, p.frame_ratio_num, p.frame_ratio_den, v.rel_path AS low_rel_path,
                    v.start_frame, v.frame_count
             FROM sources s
@@ -768,9 +777,11 @@ nonisolated final class WhoodeoDB: Sendable {
 
     // MARK: - Schema
 
-    static let defaultRungsJSON = "[{\"name\":\"720\",\"pixels\":921600},{\"name\":\"480\",\"pixels\":409920}]"
+    /// A rung with `piece_frames` has no pixel budget: its master is half the source size, cut into pieces.
+    static let pieceRungJSON = "{\"name\":\"1080\",\"piece_frames\":6000}"
+    static let defaultRungsJSON = "[{\"name\":\"720\",\"pixels\":921600},{\"name\":\"480\",\"pixels\":409920},\(pieceRungJSON)]"
 
-    /// Creates schema 4 on a new database, or upgrades schema 3 once (`migrateV3toV4`).
+    /// Creates schema 5 on a new database, or upgrades schema 3 or 4 once (`migrateV3toV4`, `migrateV4toV5`).
     private static func migrate(_ db: Database) throws {
         let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         guard version < schemaVersion else { return }
@@ -780,11 +791,16 @@ nonisolated final class WhoodeoDB: Sendable {
             try setSetting(db, defaultRungsJSON, forKey: "rungs")
         case 3:
             try migrateV3toV4(db)
+            try migrateV4toV5(db)
+        case 4:
+            try migrateV4toV5(db)
         default:
-            throw WhoodeoDBError("Datenbank-Version \(version) wird nicht mehr migriert, erwartet 0 oder 3")
+            throw WhoodeoDBError("Datenbank-Version \(version) wird nicht mehr migriert, erwartet 0, 3 oder 4")
         }
         try setSetting(db, String(schemaVersion), forKey: "schema_version")
-        try setSetting(db, String(defaultClipFrames), forKey: "clip_frames")
+        if try Self.setting(db, "clip_frames") == nil {
+            try setSetting(db, String(defaultClipFrames), forKey: "clip_frames")
+        }
         try db.execute(sql: "PRAGMA user_version = \(schemaVersion)")
     }
 
@@ -821,6 +837,35 @@ nonisolated final class WhoodeoDB: Sendable {
             """)
     }
 
+    /// A master is a stretch of its source: `start_frame` and `frame_count` in source frames. Old masters are whole
+    /// films (start 0, `sources.frames`). The `1080` rung (half the source size, pieces of `piece_frames`) joins
+    /// `settings.rungs`; a piece is written by `whoodeo-make-low` when a clip of it is first needed.
+    /// Variants keep pointing at the master by id, and their `start_frame` counts inside the master file.
+    private static func migrateV4toV5(_ db: Database) throws {
+        try db.execute(sql: """
+            CREATE TABLE source_masters_new (
+                id INTEGER PRIMARY KEY,
+                source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                rung TEXT NOT NULL,
+                start_frame INTEGER NOT NULL DEFAULT 0 CHECK(start_frame >= 0),
+                frame_count INTEGER NOT NULL CHECK(frame_count > 0),
+                rel_path TEXT NOT NULL UNIQUE,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                UNIQUE(source_id, rung, start_frame)
+            );
+            INSERT INTO source_masters_new(id, source_id, rung, start_frame, frame_count, rel_path, width, height)
+            SELECT m.id, m.source_id, m.rung, 0, s.frames, m.rel_path, m.width, m.height
+            FROM source_masters m JOIN sources s ON s.id = m.source_id;
+            DROP TABLE source_masters;
+            ALTER TABLE source_masters_new RENAME TO source_masters;
+            UPDATE settings SET value = json_insert(value, '$[#]', json('\(pieceRungJSON)'))
+            WHERE key = 'rungs' AND json_valid(value) AND value NOT LIKE '%"1080"%';
+            """)
+        let broken = try Row.fetchAll(db, sql: "PRAGMA foreign_key_check(source_variants)")
+        if !broken.isEmpty { throw WhoodeoDBError("Migration auf Schema 5: \(broken.count) Fremdschlüssel-Fehler") }
+    }
+
     private static func createSchema(_ db: Database) throws {
         try db.execute(sql: """
             CREATE TABLE IF NOT EXISTS settings (
@@ -850,10 +895,12 @@ nonisolated final class WhoodeoDB: Sendable {
                 id INTEGER PRIMARY KEY,
                 source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
                 rung TEXT NOT NULL,
-                rel_path TEXT NOT NULL,
+                start_frame INTEGER NOT NULL DEFAULT 0 CHECK(start_frame >= 0),
+                frame_count INTEGER NOT NULL CHECK(frame_count > 0),
+                rel_path TEXT NOT NULL UNIQUE,
                 width INTEGER NOT NULL,
                 height INTEGER NOT NULL,
-                UNIQUE(source_id, rung)
+                UNIQUE(source_id, rung, start_frame)
             );
             CREATE TABLE IF NOT EXISTS source_variants (
                 id INTEGER PRIMARY KEY,

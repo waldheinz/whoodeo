@@ -15,8 +15,12 @@ nonisolated enum WhoodeoPaths {
         return url
     }
 
+    /// `$WHOODEO_DB` (like make-low) points the app and the trainer at another file, e.g. a copy for a test.
     static var databaseURL: URL {
-        supportDirectory.appendingPathComponent("whoodeo.sqlite")
+        if let path = ProcessInfo.processInfo.environment["WHOODEO_DB"], !path.isEmpty {
+            return URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        }
+        return supportDirectory.appendingPathComponent("whoodeo.sqlite")
     }
 
     static var modelsDirectory: URL {
