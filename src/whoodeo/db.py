@@ -90,16 +90,6 @@ def load_rungs(conn):
     return rungs_of(data, "settings.rungs")
 
 
-def expected_low_frames(master_frames, num=1, den=1):
-    """Frames a low file must have for a clip of master_frames master frames."""
-    return (master_frames * den) // num
-
-
-def master_index(low_idx, num=1, den=1):
-    """Master frame that is the target of low frame low_idx."""
-    return (low_idx * num + den // 2) // den
-
-
 def remember_source(conn, name, origin_path=None, frames=None, now=None):
     """Insert or update a source. Split is set only for a new row."""
     if now is None:

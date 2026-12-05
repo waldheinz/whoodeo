@@ -4,7 +4,6 @@ import GRDB
 nonisolated struct ImportReport: Sendable {
     var sourcesInserted = 0
     var mastersInserted = 0
-    var variantsInserted = 0
     var runsInserted = 0
     var checkpointsInserted = 0
     var cacheFilesInserted = 0
@@ -212,7 +211,7 @@ nonisolated extension WhoodeoDB {
             let simple = try JSONDecoder().decode(SimpleSR.Config.self, from: data)
             let stored: [String: Any] = [
                 "arch": SimpleSR.arch, "in_frames": simple.in_frames, "channels": simple.channels,
-                "blocks": simple.blocks, "out_frames": simple.out_frames ?? 1, "condition_size": simple.condition_size ?? 0, "codec_cond": (simple.condition_size ?? 0) > 0, "compute": simple.compute ?? "float16", "imported": true,
+                "blocks": simple.blocks, "out_frames": simple.out_frames ?? 1, "condition_size": simple.condition_size ?? 0, "codec_cond": (simple.condition_size ?? 0) > 0, "controls": simple.controls ?? [], "compute": simple.compute ?? "float16", "imported": true,
                 "levels": (simple.levels ?? []).map(\.text), "frame_channels": simple.frame_channels ?? 0, "frame_blocks": simple.frame_blocks ?? 0,
                 "qp_map": simple.qp_map ?? false,
             ]
@@ -234,6 +233,7 @@ nonisolated extension WhoodeoDB {
             "in_frames": config.in_frames,
             "condition": raw["condition"] ?? "codec",
             "condition_size": config.condition_size,
+            "controls": config.controls ?? [],
             "encoder_blocks": config.encoder_blocks,
             "blocks": config.blocks,
             "align": raw["align"] ?? "feature",

@@ -22,13 +22,13 @@ enum TrainCLI {
           decay [run-id|name] [--decay-steps n]  WSD-Decay im laufenden Training starten
           tree                             Stammbaum der Läufe und Checkpoints
           models                           Modelle, die die App anzeigt
-          presets                          Degradations-Presets mit Beschreibung und vorhandener Menge
           checkpoint show|hide <ckpt-id>   Sichtbarkeit in der App umschalten
           checkpoint delete <ckpt-id> --yes Checkpoint und Dateien löschen
           checkpoint now [run-id|name]    Checkpoint im laufenden Training anfordern
           stop [run-id|name]              Lauf nach dem aktuellen Schritt pausieren
           val-preview <ckpt-id> [--val-count <n>]  Val-Bilder für einen Checkpoint schreiben
           lr-find [Optionen]              Lernraten-Sweep, ohne Lauf und ohne Checkpoints
+          qp-check --degrade <datei> [--count n] [--out <ordner>]  degradierte Trainings-Crops als PNG ansehen
           run delete <run-id|name> --yes   Lauf, seine Checkpoints und Dateien löschen
           status                           wie tree
           help                             diese Hilfe
@@ -147,8 +147,6 @@ enum TrainCLI {
             try printTree()
         case "models":
             try printModels()
-        case "presets":
-            try printPresets()
         case "checkpoint":
             try checkpoint(rest)
         case "stop":
@@ -159,8 +157,6 @@ enum TrainCLI {
             try valPreview(rest)
         case "lr-find":
             try lrFind(rest)
-        case "audit":
-            try TrainAudit.run(rest)
         case "qp-check":
             try TrainQPCheck.run(rest)
         case "run":
@@ -415,7 +411,6 @@ enum TrainCLI {
         let lossFn = try TrainLoss(config: config)
         var valConfig = config
         valConfig.cropSize = nil
-        valConfig.presets = config.resolvedValPresets
         if let countOverride { valConfig.valCount = countOverride }
         let data = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
         let frames = try ValPreview.frames(data: data, count: valConfig.valCount)
@@ -456,7 +451,7 @@ enum TrainCLI {
         }
         fputs("Cache \(try db.cacheRoot().path)\n", stdout)
         fputs(
-            "sources \(counts.sources) (train \(counts.train), val \(counts.val)) · masters \(counts.masters) · variants \(counts.variants)\n",
+            "sources \(counts.sources) (train \(counts.train), val \(counts.val)) · masters \(counts.masters)\n",
             stdout
         )
         fputs(
@@ -511,22 +506,6 @@ enum TrainCLI {
         for child in node.children {
             try writeNode(child, indent: indent + "  ", db: db)
         }
-    }
-
-    static func printPresets() throws {
-        let db = try WhoodeoDB.openDefault()
-        let rows = try db.presetSummaries()
-        let width = max(rows.map(\.name.count).max() ?? 0, 6)
-        func pad(_ text: String, _ n: Int) -> String { text.padding(toLength: max(n, text.count), withPad: " ", startingAt: 0) }
-        print(pad("Preset", width) + "  Ratio  Codec  Clips  Master-Frames  Anteil  Beschreibung")
-        let total = try db.masterFrameTotal()
-        for row in rows {
-            let share = total > 0 ? 100 * Double(row.frames) / Double(total) : 0
-            let name = row.enabled ? row.name : row.name + " (aus)"
-            print(pad(name, width) + "  " + pad("\(row.num)/\(row.den)", 5) + "  " + pad(row.codec, 5) + "  "
-                + String(format: "%5d  %13d  %5.1f%%  ", row.clips, row.frames, share) + row.description)
-        }
-        print("\(total) Master-Frames insgesamt")
     }
 
     static func printModels() throws {

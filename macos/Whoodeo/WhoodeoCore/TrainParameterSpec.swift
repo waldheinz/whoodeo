@@ -66,7 +66,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         int("in_frames", "in-frames", .architecture, .newOnly, "Eingangsbilder",
             "Low-Bilder pro Fenster, ungerade, zentriert auf das Ziel", \.inFrames, 1...9, only: "simple"),
         int("out_frames", "out-frames", .architecture, .newOnly, "Ausgabebilder",
-            "1 (Ziel = Master-Bild zum Low-Bild, jedes frame_ratio), oder 2 für beide Halbbilder (nur frame_ratio 2/1): 25 → 50 Bilder/s",
+            "1, oder 2 für beide Halbbilder (25 → 50 Bilder/s; braucht eine Bildraten-Stufe, die der Degradierungs-Baukasten noch nicht hat)",
             \.outFrames, 1...2, only: "simple"),
         int("channels", "channels", .architecture, .newOnly, "Kanäle",
             "Breite der Feature-Maps", \.channels, 8...512),
@@ -98,10 +98,10 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         int("frame_blocks", "frame-blocks", .architecture, .newOnly, "Blöcke je Bild",
             "Residual-Blöcke des Extraktors je Bild, nur mit frame-channels", \.frameBlocks, 0...16, only: "simple"),
         bool("qp_map", "qp-map", .architecture, .newOnly, "QP-Karte",
-             "Jedes Eingangsbild bekommt seine Block-QPs (16×16, QP/51; MPEG-qscale auf die H.264-Skala umgerechnet) als vierten Kanal in den Extraktor; nur Lows aus H.264, MPEG-4 oder MPEG-2, braucht frame-channels",
+             "Jedes Eingangsbild bekommt seine Block-QPs (16×16, QP/51; MPEG-qscale auf die H.264-Skala umgerechnet) als vierten Kanal in den Extraktor; braucht frame-channels",
              \.qpMap, only: "simple"),
-        bool("codec_cond", "codec-cond", .architecture, .newOnly, "Codec-FiLM",
-             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2, unbekannt) und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
+        bool("codec_cond", "codec-cond", .architecture, .newOnly, "Codec-FiLM mit Reglern",
+             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2, unbekannt) und, was die Degradierung mit ihm gemacht hat (Blur-Sigma, Halo-Stärke; Regler der App), und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
              \.codecCond, only: "simple"),
         choice("dtype", "dtype", .architecture, .newOnly, "Rechen-Datentyp",
                "fp32 oder bf16 im Training", \.dtype, ["fp32", "bf16"]),
@@ -158,37 +158,24 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
                 if let value = intValue(any) { config.cropSize = value == 0 ? nil : value }
             }
         ),
-        stringList("rungs", "rungs", .data, .always, "Stufen",
-                   "Eingangs-Auflösungen, z. B. 480,720; leer = alle Stufen im Katalog", \.rungs),
         TrainParameterSpec(
-            key: "rung_weights", flag: "rung-weights", section: .data, scope: .always, label: "Stufen-Gewichte",
-            help: "Zieh-Gewichte je Stufe, z. B. 480:1,720:1,1080:2; fehlende Stufen Gewicht 1, leer = alle gleich",
+            key: "degrade", flag: "degrade", section: .data, scope: .always, label: "Degradierung",
+            help: "JSON-Datei mit Stufen-Gewichten und Degradierungs-Rezepten (Beispiel configs/degrade-default.json im Repo); der Lauf trainiert mit seiner Kopie Models/<lauf>/degrade.json",
             kind: .list,
-            read: { config in
-                config.rungWeights.keys.sorted().map { "\($0):\(config.rungWeights[$0]!)" }.joined(separator: ",")
+            read: { $0.degrade },
+            write: { config, text in
+                let path = (text.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
+                config.degrade = path.isEmpty ? "" : URL(fileURLWithPath: path).standardizedFileURL.path
             },
-            write: { config, text in config.rungWeights = try TrainConfig.weightMap(text) },
-            json: { $0.rungWeights },
+            json: { $0.degrade },
             readJSON: { config, any in
-                if let text = any as? String {
-                    if let values = try? TrainConfig.weightMap(text) { config.rungWeights = values }
-                } else if let object = any as? [String: Any] {
-                    var values: [String: Int] = [:]
-                    for (name, raw) in object {
-                        if let weight = intValue(raw), weight >= 1 { values[name] = weight }
-                    }
-                    config.rungWeights = values
-                }
+                if let text = any as? String { config.degrade = text }
             }
         ),
-        stringList("presets", "presets", .data, .always, "Presets",
-                   "Degradations-Presets nach Name (auch mit *), leer = alle; whoodeo-train presets listet sie", \.presets),
-        stringList("val_presets", "val-presets", .data, .always, "Val-Presets",
-                   "Degradations-Presets der Validierung (auch mit *), leer = die Trainings-Presets", \.valPresets),
         float("codec_unknown", "codec-unknown", .data, .always, "Codec unbekannt",
               "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“ (alle Slots null)", \.codecUnknown, 0...1),
         int("workers", "workers", .data, .always, "Prefetch-Threads",
-            "0 = synchron ohne Hintergrund-Queue", \.workers, 0...32),
+            "Threads, die Master lesen und degradieren; 0 = synchron ohne Hintergrund-Queue", \.workers, 0...32),
         TrainParameterSpec(
             key: "seed", flag: "seed", section: .data, scope: .always, label: "Seed",
             help: "Startwert für Zufall und Datenreihenfolge", kind: .int(0...Int.max),
@@ -329,21 +316,6 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         )
     }
 
-    private static func stringList(
-        _ key: String, _ flag: String, _ section: TrainParameterSection, _ scope: TrainParameterScope,
-        _ label: String, _ help: String, _ path: WritableKeyPath<TrainConfig, [String]>
-    ) -> TrainParameterSpec {
-        TrainParameterSpec(
-            key: key, flag: flag, section: section, scope: scope, label: label, help: help, kind: .list,
-            read: { $0[keyPath: path].joined(separator: ",") },
-            write: { config, text in config[keyPath: path] = TrainConfig.intList(text) },
-            json: { $0[keyPath: path] },
-            readJSON: { config, any in
-                if let values = any as? [String] { config[keyPath: path] = values }
-            }
-        )
-    }
-
     static func floatText(_ value: Float) -> String {
         if value == value.rounded(), abs(value) < 1e6 { return String(Int(value)) }
         return "\(value)"
@@ -402,8 +374,6 @@ nonisolated extension TrainConfig {
             if let value = object["decay_start"], let start = TrainParameterSpec.intValue(value) {
                 decayStart = start
             }
-            // Older runs stored no rungs key; they trained on 480 and 720, the former default.
-            if object["rungs"] == nil { rungs = ["480", "720"] }
             // Runs from before the codec FiLM trained without it.
             if object["codec_cond"] == nil { codecCond = false }
         }

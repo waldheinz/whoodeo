@@ -1,0 +1,569 @@
+#include "SourceReader.h"
+#include "SourceQP.h"
+
+#include <libavcodec/avcodec.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
+#include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Training degradation on small windows: scaling, blur, sharpening (halos), interlacing and noise on planar float RGB, then a real encode and
+// decode. Every context belongs to one loader thread.
+
+struct DegradeContext {
+    struct SwsContext *scale;
+    struct SwsContext *toYUV;
+    struct SwsContext *toRGB;
+    uint16_t *planes;
+    size_t planesCount;
+    uint8_t *packed;
+    size_t packedBytes;
+    uint8_t *qp;
+    int qpCapacity;
+    char error[256];
+};
+
+DegradeContext *degrade_new(void) {
+    return calloc(1, sizeof(DegradeContext));
+}
+
+void degrade_free(DegradeContext *context) {
+    if (context == NULL) return;
+    sws_freeContext(context->scale);
+    sws_freeContext(context->toYUV);
+    sws_freeContext(context->toRGB);
+    free(context->planes);
+    free(context->packed);
+    av_free(context->qp);
+    free(context);
+}
+
+const char *degrade_error(const DegradeContext *context) {
+    return context->error;
+}
+
+static int fail(DegradeContext *context, const char *text, int status) {
+    if (status < 0) {
+        char detail[128];
+        av_strerror(status, detail, sizeof detail);
+        snprintf(context->error, sizeof context->error, "%s: %s", text, detail);
+    } else {
+        snprintf(context->error, sizeof context->error, "%s", text);
+    }
+    return -1;
+}
+
+static void *grow(void *buffer, size_t *have, size_t want) {
+    if (*have >= want) return buffer;
+    void *grown = realloc(buffer, want);
+    if (grown != NULL) *have = want;
+    return grown;
+}
+
+static inline uint16_t to16(float v) {
+    float s = v * 65535.0f + 0.5f;
+    return (uint16_t)(s < 0 ? 0 : s > 65535.0f ? 65535 : s);
+}
+
+static inline uint8_t to8(float v) {
+    float s = v * 255.0f + 0.5f;
+    return (uint8_t)(s < 0 ? 0 : s > 255.0f ? 255 : s);
+}
+
+int degrade_scale(DegradeContext *context, const float *src, int width, int height, float *dst, int dstWidth, int dstHeight, int filter) {
+    int flags = filter == DEGRADE_BILINEAR ? SWS_BILINEAR : filter == DEGRADE_LANCZOS ? SWS_LANCZOS
+        : filter == DEGRADE_AREA ? SWS_AREA : SWS_BICUBIC;
+    context->scale = sws_getCachedContext(context->scale, width, height, AV_PIX_FMT_GBRP16, dstWidth, dstHeight,
+                                          AV_PIX_FMT_GBRP16, flags, NULL, NULL, NULL);
+    if (context->scale == NULL) return fail(context, "Skalierung startet nicht", 0);
+    size_t inPlane = (size_t)width * height, outPlane = (size_t)dstWidth * dstHeight;
+    size_t want = (inPlane + outPlane) * 3 * sizeof(uint16_t);
+    uint16_t *buffer = grow(context->planes, &context->planesCount, want);
+    if (buffer == NULL) return fail(context, "Speicher für die Skalierung fehlt", 0);
+    context->planes = buffer;
+    uint16_t *in = buffer, *out = buffer + inPlane * 3;
+    // GBRP order: G, B, R.
+    static const int order[3] = { 1, 2, 0 };
+    for (int p = 0; p < 3; p++) {
+        const float *from = src + (size_t)order[p] * inPlane;
+        uint16_t *to = in + (size_t)p * inPlane;
+        for (size_t i = 0; i < inPlane; i++) to[i] = to16(from[i]);
+    }
+    const uint8_t *srcData[4] = { (uint8_t *)in, (uint8_t *)(in + inPlane), (uint8_t *)(in + 2 * inPlane), NULL };
+    int srcStride[4] = { width * 2, width * 2, width * 2, 0 };
+    uint8_t *dstData[4] = { (uint8_t *)out, (uint8_t *)(out + outPlane), (uint8_t *)(out + 2 * outPlane), NULL };
+    int dstStride[4] = { dstWidth * 2, dstWidth * 2, dstWidth * 2, 0 };
+    if (sws_scale(context->scale, srcData, srcStride, 0, height, dstData, dstStride) <= 0) {
+        return fail(context, "Skalierung fehlgeschlagen", 0);
+    }
+    for (int p = 0; p < 3; p++) {
+        const uint16_t *from = out + (size_t)p * outPlane;
+        float *to = dst + (size_t)order[p] * outPlane;
+        for (size_t i = 0; i < outPlane; i++) to[i] = (float)from[i] / 65535.0f;
+    }
+    return 0;
+}
+
+// Gaussian kernel of `sigma`, 2 * radius + 1 taps, sums to 1. The caller frees it.
+static float *gauss_kernel(float sigma, int *radius) {
+    *radius = (int)ceilf(3 * sigma);
+    if (*radius < 1) *radius = 1;
+    float *kernel = malloc(sizeof(float) * (size_t)(2 * *radius + 1));
+    if (kernel == NULL) return NULL;
+    float sum = 0;
+    for (int k = -*radius; k <= *radius; k++) {
+        kernel[k + *radius] = expf(-(float)(k * k) / (2 * sigma * sigma));
+        sum += kernel[k + *radius];
+    }
+    for (int k = 0; k <= 2 * *radius; k++) kernel[k] /= sum;
+    return kernel;
+}
+
+// Separable blur of one plane in place, edges clamped. `line` holds max(width, height) floats.
+static void blur_plane(float *p, int width, int height, const float *kernel, int radius, float *line) {
+    for (int y = 0; y < height; y++) {
+        float *row = p + (size_t)y * width;
+        memcpy(line, row, sizeof(float) * (size_t)width);
+        for (int x = 0; x < width; x++) {
+            float acc = 0;
+            for (int k = -radius; k <= radius; k++) {
+                int xx = x + k < 0 ? 0 : x + k >= width ? width - 1 : x + k;
+                acc += kernel[k + radius] * line[xx];
+            }
+            row[x] = acc;
+        }
+    }
+    for (int x = 0; x < width; x++) {
+        for (int y = 0; y < height; y++) line[y] = p[(size_t)y * width + x];
+        for (int y = 0; y < height; y++) {
+            float acc = 0;
+            for (int k = -radius; k <= radius; k++) {
+                int yy = y + k < 0 ? 0 : y + k >= height ? height - 1 : y + k;
+                acc += kernel[k + radius] * line[yy];
+            }
+            p[(size_t)y * width + x] = acc;
+        }
+    }
+}
+
+void degrade_blur(float *rgb, int width, int height, float sigma) {
+    if (sigma <= 0 || width < 1 || height < 1) return;
+    int radius;
+    float *kernel = gauss_kernel(sigma, &radius);
+    float *line = malloc(sizeof(float) * (size_t)(width > height ? width : height));
+    if (kernel != NULL && line != NULL) {
+        size_t plane = (size_t)width * height;
+        for (int c = 0; c < 3; c++) blur_plane(rgb + c * plane, width, height, kernel, radius, line);
+    }
+    free(kernel);
+    free(line);
+}
+
+void degrade_sharpen(float *rgb, int width, int height, float radius, float amount) {
+    if (radius <= 0 || amount <= 0 || width < 1 || height < 1) return;
+    int taps;
+    float *kernel = gauss_kernel(radius, &taps);
+    size_t plane = (size_t)width * height;
+    float *line = malloc(sizeof(float) * (size_t)(width > height ? width : height));
+    float *luma = malloc(sizeof(float) * plane);
+    float *soft = malloc(sizeof(float) * plane);
+    if (kernel != NULL && line != NULL && luma != NULL && soft != NULL) {
+        for (size_t i = 0; i < plane; i++) luma[i] = 0.299f * rgb[i] + 0.587f * rgb[plane + i] + 0.114f * rgb[2 * plane + i];
+        memcpy(soft, luma, sizeof(float) * plane);
+        blur_plane(soft, width, height, kernel, taps, line);
+        // Unsharp mask on luma: the same difference goes to all three channels, so the color stays. Clipped to 0..1.
+        for (size_t i = 0; i < plane; i++) {
+            float d = amount * (luma[i] - soft[i]);
+            for (int c = 0; c < 3; c++) {
+                float v = rgb[c * plane + i] + d;
+                rgb[c * plane + i] = v < 0 ? 0 : v > 1 ? 1 : v;
+            }
+        }
+    }
+    free(kernel);
+    free(line);
+    free(luma);
+    free(soft);
+}
+
+static uint64_t next_random(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+void degrade_noise(float *rgb, int width, int height, float sigma, uint64_t seed) {
+    if (sigma <= 0) return;
+    uint64_t state = seed;
+    size_t count = (size_t)width * height * 3;
+    for (size_t i = 0; i < count; i += 2) {
+        // Box-Muller: two normal samples from two uniform ones.
+        double u1 = ((double)(next_random(&state) >> 11) + 1.0) / 9007199254740993.0;
+        double u2 = (double)(next_random(&state) >> 11) / 9007199254740992.0;
+        double r = sqrt(-2.0 * log(u1));
+        rgb[i] += sigma * (float)(r * cos(2 * M_PI * u2));
+        if (i + 1 < count) rgb[i + 1] += sigma * (float)(r * sin(2 * M_PI * u2));
+    }
+}
+
+static int open_encoder(DegradeContext *context, const DegradeEncode *encode, int width, int height, AVCodecContext **out) {
+    const char *name = encode->codec == DEGRADE_X264 ? "libx264" : encode->codec == DEGRADE_MPEG4 ? "mpeg4" : "mpeg2video";
+    const AVCodec *codec = avcodec_find_encoder_by_name(name);
+    if (codec == NULL) return fail(context, "Encoder fehlt in FFmpeg", 0);
+    AVCodecContext *enc = avcodec_alloc_context3(codec);
+    if (enc == NULL) return fail(context, "Encoder startet nicht", 0);
+    enc->width = width;
+    enc->height = height;
+    enc->pix_fmt = AV_PIX_FMT_YUV420P;
+    enc->time_base = (AVRational){ 1, 25 };
+    enc->framerate = (AVRational){ 25, 1 };
+    enc->gop_size = encode->gop;
+    enc->max_b_frames = encode->bframes;
+    enc->thread_count = 1;
+    if (encode->codec == DEGRADE_X264) {
+        av_opt_set(enc->priv_data, "preset", encode->preset != NULL ? encode->preset : "medium", 0);
+        av_opt_set_double(enc->priv_data, "crf", encode->crf, 0);
+    } else {
+        // MPEG-4 options: rate control with these quantiser factors and RD decisions.
+        enc->qmin = 2;
+        enc->qmax = 31;
+        enc->i_quant_factor = 0.8f;
+        enc->b_quant_factor = 1.5f;
+        enc->b_quant_offset = 1.0f;
+        enc->mb_decision = FF_MB_DECISION_RD;
+        av_opt_set(enc->priv_data, "mpv_flags", "+naq+qp_rd", 0);
+        av_opt_set_double(enc, "lumi_mask", 0.08, 0);
+        av_opt_set_double(enc, "dark_mask", 0.05, 0);
+        if (encode->qscale > 0) {
+            enc->flags |= AV_CODEC_FLAG_QSCALE;
+            enc->global_quality = (int)lround(FF_QP2LAMBDA * encode->qscale);
+        } else {
+            int64_t rate = (int64_t)llround(encode->bpp * width * height * 25);
+            enc->bit_rate = rate < 8000 ? 8000 : rate;
+        }
+    }
+    int status = avcodec_open2(enc, codec, NULL);
+    if (status < 0) {
+        avcodec_free_context(&enc);
+        return fail(context, "Encoder startet nicht", status);
+    }
+    *out = enc;
+    return 0;
+}
+
+static int open_decoder(DegradeContext *context, enum AVCodecID id, AVCodecContext **out) {
+    const AVCodec *codec = avcodec_find_decoder(id);
+    if (codec == NULL) return fail(context, "Decoder fehlt in FFmpeg", 0);
+    AVCodecContext *dec = avcodec_alloc_context3(codec);
+    if (dec == NULL) return fail(context, "Decoder startet nicht", 0);
+    dec->thread_count = 1;
+    dec->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
+    int status = avcodec_open2(dec, codec, NULL);
+    if (status < 0) {
+        avcodec_free_context(&dec);
+        return fail(context, "Decoder startet nicht", status);
+    }
+    *out = dec;
+    return 0;
+}
+
+typedef struct {
+    DegradeContext *context;
+    AVCodecContext *dec;
+    AVFrame *frame;
+    int count;
+    int width;
+    int height;
+    int got;
+    float *out;
+    uint8_t *qp;
+    int mbWidth;
+    int mbHeight;
+} Sink;
+
+// Takes every picture the decoder has ready: RGB to `out`, block QPs to `qp`.
+static int drain(Sink *sink) {
+    DegradeContext *context = sink->context;
+    for (;;) {
+        int status = avcodec_receive_frame(sink->dec, sink->frame);
+        if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return 0;
+        if (status < 0) return fail(context, "Decode fehlgeschlagen", status);
+        AVFrame *frame = sink->frame;
+        if (sink->got >= sink->count) {
+            av_frame_unref(frame);
+            return fail(context, "Decoder liefert mehr Bilder als kodiert", 0);
+        }
+        if (frame->width != sink->width || frame->height != sink->height || frame->format != AV_PIX_FMT_YUV420P) {
+            av_frame_unref(frame);
+            return fail(context, "Decoder liefert ein anderes Bildformat", 0);
+        }
+        int mbw = 0, mbh = 0;
+        int qp = source_qp_from_frame(sink->dec->codec_id, frame, &context->qp, &context->qpCapacity, &mbw, &mbh);
+        size_t blocks = (size_t)sink->mbWidth * sink->mbHeight;
+        uint8_t *dst = sink->qp + (size_t)sink->got * blocks;
+        if (qp == 1 && mbw == sink->mbWidth && mbh == sink->mbHeight) {
+            memcpy(dst, context->qp, blocks);
+        } else if (qp == -1 && sink->got > 0) {
+            // The MPEG-4 decoder gives the last picture of a stream with B-frames out of its flush without
+            // parameters. Its blocks are not known, so it takes the map of the picture before it.
+            memcpy(dst, dst - blocks, blocks);
+        } else {
+            av_frame_unref(frame);
+            return fail(context, "decodiertes Bild ohne Block-QPs", 0);
+        }
+        context->toRGB = sws_getCachedContext(context->toRGB, sink->width, sink->height, AV_PIX_FMT_YUV420P,
+                                              sink->width, sink->height, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+        if (context->toRGB == NULL) {
+            av_frame_unref(frame);
+            return fail(context, "Farbwandlung startet nicht", 0);
+        }
+        uint8_t *planes[4] = { context->packed, NULL, NULL, NULL };
+        int stride[4] = { sink->width * 3, 0, 0, 0 };
+        sws_scale(context->toRGB, (const uint8_t *const *)frame->data, frame->linesize, 0, sink->height, planes, stride);
+        av_frame_unref(frame);
+        size_t plane = (size_t)sink->width * sink->height;
+        float *rgb = sink->out + (size_t)sink->got * plane * 3;
+        for (size_t i = 0; i < plane; i++) {
+            rgb[i] = (float)context->packed[i * 3] / 255.0f;
+            rgb[plane + i] = (float)context->packed[i * 3 + 1] / 255.0f;
+            rgb[2 * plane + i] = (float)context->packed[i * 3 + 2] / 255.0f;
+        }
+        sink->got++;
+    }
+}
+
+// Sends `packet` (NULL flushes) to the decoder and drains it.
+static int pass(Sink *sink, AVPacket *packet) {
+    int status = avcodec_send_packet(sink->dec, packet);
+    if (status < 0 && status != AVERROR_EOF) return fail(sink->context, "Decoder nimmt das Paket nicht", status);
+    return drain(sink);
+}
+
+// Takes every packet the encoder has ready and hands it to the decoder.
+static int forward(AVCodecContext *enc, AVPacket *packet, Sink *sink) {
+    for (;;) {
+        int status = avcodec_receive_packet(enc, packet);
+        if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return 0;
+        if (status < 0) return fail(sink->context, "Encode fehlgeschlagen", status);
+        status = pass(sink, packet);
+        av_packet_unref(packet);
+        if (status != 0) return status;
+    }
+}
+
+// Takes every picture the filter graph has ready and converts it to RGB floats at `out` + got.
+static int collect(DegradeContext *context, AVFilterContext *sink, AVFrame *frame, int width, int height, float *out, int *got, int capacity) {
+    size_t plane = (size_t)width * height;
+    for (;;) {
+        int status = av_buffersink_get_frame(sink, frame);
+        if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return 0;
+        if (status < 0) return fail(context, "Filter liefert kein Bild", status);
+        if (*got >= capacity || frame->width != width || frame->height != height || frame->format != AV_PIX_FMT_YUV420P) {
+            av_frame_unref(frame);
+            return fail(context, "Filter liefert mehr Bilder oder ein anderes Format als erwartet", 0);
+        }
+        uint8_t *planes[4] = { context->packed, NULL, NULL, NULL };
+        int stride[4] = { width * 3, 0, 0, 0 };
+        sws_scale(context->toRGB, (const uint8_t *const *)frame->data, frame->linesize, 0, height, planes, stride);
+        av_frame_unref(frame);
+        float *rgb = out + (size_t)*got * plane * 3;
+        for (size_t i = 0; i < plane; i++) {
+            rgb[i] = (float)context->packed[i * 3] / 255.0f;
+            rgb[plane + i] = (float)context->packed[i * 3 + 1] / 255.0f;
+            rgb[2 * plane + i] = (float)context->packed[i * 3 + 2] / 255.0f;
+        }
+        (*got)++;
+    }
+}
+
+int degrade_interlace(DegradeContext *context, const float *frames, int count, int width, int height, float *out) {
+    context->error[0] = 0;
+    if (count < 2 || (count & 1) || width < 2 || height < 2 || (width & 1) || (height & 1)) {
+        return fail(context, "Interlace braucht eine gerade Zahl Bilder mit gerader Breite und Höhe", 0);
+    }
+    size_t plane = (size_t)width * height;
+    uint8_t *packed = grow(context->packed, &context->packedBytes, plane * 3);
+    if (packed == NULL) return fail(context, "Bildpuffer fehlt", 0);
+    context->packed = packed;
+    context->toYUV = sws_getCachedContext(context->toYUV, width, height, AV_PIX_FMT_RGB24, width, height,
+                                          AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
+    context->toRGB = sws_getCachedContext(context->toRGB, width, height, AV_PIX_FMT_YUV420P, width, height,
+                                          AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+    if (context->toYUV == NULL || context->toRGB == NULL) return fail(context, "Farbwandlung startet nicht", 0);
+
+    int status = -1;
+    AVFilterGraph *graph = avfilter_graph_alloc();
+    AVFilterContext *source = NULL, *sink = NULL;
+    AVFilterInOut *inputs = NULL, *outputs = NULL;
+    AVFrame *picture = av_frame_alloc();
+    AVFrame *result = av_frame_alloc();
+    if (graph == NULL || picture == NULL || result == NULL) {
+        fail(context, "Speicher fehlt", 0);
+        goto done;
+    }
+    graph->nb_threads = 1;
+    // The filter chain: two pictures become the fields of one (the first the top field), and yadif
+    // takes the first field of every woven picture and interpolates the other: half the rate.
+    char args[160];
+    snprintf(args, sizeof args, "video_size=%dx%d:pix_fmt=%d:time_base=1/25:pixel_aspect=1/1", width, height, AV_PIX_FMT_YUV420P);
+    int made = avfilter_graph_create_filter(&source, avfilter_get_by_name("buffer"), "in", args, NULL, graph);
+    if (made >= 0) made = avfilter_graph_create_filter(&sink, avfilter_get_by_name("buffersink"), "out", NULL, NULL, graph);
+    if (made < 0) {
+        fail(context, "Filtergraph startet nicht", made);
+        goto done;
+    }
+    inputs = avfilter_inout_alloc();
+    outputs = avfilter_inout_alloc();
+    if (inputs == NULL || outputs == NULL) {
+        fail(context, "Speicher fehlt", 0);
+        goto done;
+    }
+    outputs->name = av_strdup("in");
+    outputs->filter_ctx = source;
+    outputs->pad_idx = 0;
+    outputs->next = NULL;
+    inputs->name = av_strdup("out");
+    inputs->filter_ctx = sink;
+    inputs->pad_idx = 0;
+    inputs->next = NULL;
+    made = avfilter_graph_parse_ptr(graph, "tinterlace=mode=interleave_top,setfield=tff,yadif=mode=0:parity=tff", &inputs, &outputs, NULL);
+    if (made >= 0) made = avfilter_graph_config(graph, NULL);
+    if (made < 0) {
+        fail(context, "Filtergraph passt nicht", made);
+        goto done;
+    }
+    picture->format = AV_PIX_FMT_YUV420P;
+    picture->width = width;
+    picture->height = height;
+    if (av_frame_get_buffer(picture, 0) < 0) {
+        fail(context, "Bildpuffer fehlt", 0);
+        goto done;
+    }
+    int got = 0;
+    for (int i = 0; i < count; i++) {
+        const float *rgb = frames + (size_t)i * plane * 3;
+        for (size_t p = 0; p < plane; p++) {
+            packed[p * 3] = to8(rgb[p]);
+            packed[p * 3 + 1] = to8(rgb[plane + p]);
+            packed[p * 3 + 2] = to8(rgb[2 * plane + p]);
+        }
+        if (av_frame_make_writable(picture) < 0) {
+            fail(context, "Bildpuffer fehlt", 0);
+            goto done;
+        }
+        const uint8_t *src[4] = { packed, NULL, NULL, NULL };
+        int srcStride[4] = { width * 3, 0, 0, 0 };
+        sws_scale(context->toYUV, src, srcStride, 0, height, picture->data, picture->linesize);
+        picture->pts = i;
+        int sent = av_buffersrc_add_frame_flags(source, picture, AV_BUFFERSRC_FLAG_KEEP_REF);
+        if (sent < 0) {
+            fail(context, "Filter nimmt das Bild nicht", sent);
+            goto done;
+        }
+        if (collect(context, sink, result, width, height, out, &got, count / 2) != 0) goto done;
+    }
+    int flushed = av_buffersrc_add_frame_flags(source, NULL, 0);
+    if (flushed < 0) {
+        fail(context, "Filter lässt sich nicht leeren", flushed);
+        goto done;
+    }
+    if (collect(context, sink, result, width, height, out, &got, count / 2) != 0) goto done;
+    if (got != count / 2) {
+        snprintf(context->error, sizeof context->error, "%d Bilder in den Filter, %d heraus statt %d", count, got, count / 2);
+        goto done;
+    }
+    status = 0;
+done:
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    av_frame_free(&picture);
+    av_frame_free(&result);
+    avfilter_graph_free(&graph);
+    return status;
+}
+
+int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const float *frames, int count, int width, int height,
+                   float *out, uint8_t *qp, int qpCapacity) {
+    context->error[0] = 0;
+    if (count < 1 || width < 2 || height < 2 || (width & 1) || (height & 1)) {
+        return fail(context, "Encode braucht Bilder mit gerader Breite und Höhe", 0);
+    }
+    int mbWidth = (width + 15) / 16, mbHeight = (height + 15) / 16;
+    if (qpCapacity < count * mbWidth * mbHeight) return fail(context, "QP-Puffer ist zu klein", 0);
+    size_t plane = (size_t)width * height;
+    uint8_t *packed = grow(context->packed, &context->packedBytes, plane * 3);
+    if (packed == NULL) return fail(context, "Bildpuffer fehlt", 0);
+    context->packed = packed;
+    context->toYUV = sws_getCachedContext(context->toYUV, width, height, AV_PIX_FMT_RGB24, width, height,
+                                          AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
+    if (context->toYUV == NULL) return fail(context, "Farbwandlung startet nicht", 0);
+
+    AVCodecContext *enc = NULL;
+    Sink sink = { context, NULL, NULL, count, width, height, 0, out, qp, mbWidth, mbHeight };
+    AVFrame *picture = av_frame_alloc();
+    AVPacket *packet = av_packet_alloc();
+    sink.frame = av_frame_alloc();
+    int status = -1;
+    if (picture == NULL || packet == NULL || sink.frame == NULL) {
+        fail(context, "Speicher fehlt", 0);
+        goto done;
+    }
+    if (open_encoder(context, encode, width, height, &enc) != 0) goto done;
+    if (open_decoder(context, enc->codec_id, &sink.dec) != 0) goto done;
+    picture->format = AV_PIX_FMT_YUV420P;
+    picture->width = width;
+    picture->height = height;
+    if (av_frame_get_buffer(picture, 0) < 0) {
+        fail(context, "Bildpuffer fehlt", 0);
+        goto done;
+    }
+    for (int i = 0; i < count; i++) {
+        const float *rgb = frames + (size_t)i * plane * 3;
+        for (size_t p = 0; p < plane; p++) {
+            packed[p * 3] = to8(rgb[p]);
+            packed[p * 3 + 1] = to8(rgb[plane + p]);
+            packed[p * 3 + 2] = to8(rgb[2 * plane + p]);
+        }
+        if (av_frame_make_writable(picture) < 0) {
+            fail(context, "Bildpuffer fehlt", 0);
+            goto done;
+        }
+        const uint8_t *src[4] = { packed, NULL, NULL, NULL };
+        int srcStride[4] = { width * 3, 0, 0, 0 };
+        sws_scale(context->toYUV, src, srcStride, 0, height, picture->data, picture->linesize);
+        picture->pts = i;
+        int sent = avcodec_send_frame(enc, picture);
+        if (sent < 0) {
+            fail(context, "Encoder nimmt das Bild nicht", sent);
+            goto done;
+        }
+        if (forward(enc, packet, &sink) != 0) goto done;
+    }
+    int flushed = avcodec_send_frame(enc, NULL);
+    if (flushed < 0) {
+        fail(context, "Encoder lässt sich nicht leeren", flushed);
+        goto done;
+    }
+    if (forward(enc, packet, &sink) != 0) goto done;
+    if (pass(&sink, NULL) != 0) goto done;
+    if (sink.got != count) {
+        snprintf(context->error, sizeof context->error, "%d Bilder kodiert, %d decodiert", count, sink.got);
+        goto done;
+    }
+    status = 0;
+done:
+    av_frame_free(&picture);
+    av_packet_free(&packet);
+    av_frame_free(&sink.frame);
+    avcodec_free_context(&enc);
+    avcodec_free_context(&sink.dec);
+    return status;
+}

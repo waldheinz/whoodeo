@@ -7,12 +7,11 @@ closed GOP, so training seeks stay cheap. A source that already sits on a
 rung is remuxed as it is: the video bitstream stays, and the audio is
 dropped. Smaller rungs are still encoded from that same source. Nothing is
 upscaled. The file is <title>.<rung>.mkv. `whoodeo-make-low masters` writes
-the rungs that the stored origin files can still supply. A piece rung (1080) is
-not written here: the plain command writes one piece of it, half the source
-size with a box filter, when a clip of it is first needed (see PieceMaker).
+the rungs that the stored origin files can still supply, and the missing pieces
+of a piece rung (1080: half the source size with a box filter, see PieceMaker).
 
-The plain command writes low clips of the masters, breadth first (see
-lows.py). `whoodeo-make-low stats` prints the material per preset.
+The degraded inputs are not written to disk: `whoodeo-train` makes them from
+the masters while it trains (see `DegradeConfig` and README).
 """
 
 import argparse
@@ -24,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 
-from whoodeo import db, lows
+from whoodeo import catalog, db
 from whoodeo.library import (
     half_size,
     master_path,
@@ -69,17 +68,12 @@ def add_db_option(parser):
 
 
 def open_store(args):
-    """Open the database and resolve orig/, low/, and the data root."""
+    """Open the database and resolve orig/ and the data root."""
     conn = db.connect(args.db)
     root = db.dataset_root(conn)
     orig = Path(args.orig).expanduser() if args.orig else root / "orig"
     orig = orig.resolve() if orig.exists() else orig
-    low = None
-    if hasattr(args, "low"):
-        low = Path(args.low).expanduser() if args.low else root / "low"
-        if low.exists():
-            low = low.resolve()
-    return conn, root, orig, low
+    return conn, root, orig
 
 
 FFMPEG = ["ffmpeg", "-hide_banner", "-nostats", "-loglevel", "error"]
@@ -1062,7 +1056,7 @@ def parse_import_args(argv):
         prog="whoodeo-make-low import",
         description="write sources into orig, one file per database rung. "
         "A source larger than a rung is encoded down to it. A source that "
-        "already sits on a rung is remuxed. Low clips come from the plain command.",
+        "already sits on a rung is remuxed.",
     )
     add_db_option(parser)
     parser.add_argument("-o", "--orig", type=Path, default=None, help="master videos (default: dataset_root/orig from the database)")
@@ -1074,7 +1068,7 @@ def parse_import_args(argv):
 
 def import_main(argv):
     args = parse_import_args(argv)
-    conn, root, orig_dir, _ = open_store(args)
+    conn, root, orig_dir = open_store(args)
     try:
         if not args.dry_run:
             orig_dir.mkdir(parents=True, exist_ok=True)
@@ -1112,7 +1106,7 @@ def import_main(argv):
 def parse_masters_args(argv):
     parser = argparse.ArgumentParser(
         prog="whoodeo-make-low masters",
-        description="write every rung that the stored origin file of an enabled title can still supply",
+        description="write every rung that the stored origin file of an enabled title can still supply, piece rungs included",
     )
     add_db_option(parser)
     parser.add_argument("-o", "--orig", type=Path, default=None, help="master videos (default: dataset_root/orig from the database)")
@@ -1122,7 +1116,7 @@ def parse_masters_args(argv):
 
 def masters_main(argv):
     args = parse_masters_args(argv)
-    conn, root, orig_dir, _ = open_store(args)
+    conn, root, orig_dir = open_store(args)
     try:
         rungs = db.load_rungs(conn)
         failed = False
@@ -1143,6 +1137,16 @@ def masters_main(argv):
                 dry_run=args.dry_run, verbose=True,
             )
             failed = failed or one_failed
+        pieces = PieceMaker(conn, root, rungs)
+        for master in catalog.unwritten_pieces(conn, catalog.load_masters(conn)):
+            if not pieces.usable(master):
+                continue
+            if args.dry_run:
+                print(f"would write piece {master.rel_path} ({master.frames} frames from source frame {master.start})")
+                continue
+            t0 = time.monotonic()
+            pieces.write(master)
+            print(f"piece {master.rel_path} written, {time.monotonic() - t0:.0f}s", flush=True)
         if failed:
             raise SystemExit(1)
     finally:
@@ -1150,7 +1154,7 @@ def masters_main(argv):
 
 
 class PieceMaker:
-    """Writes piece masters on demand for lows.run_lows.
+    """Writes piece masters for `whoodeo-make-low masters`.
 
     A piece rung is half the source size (box filter, 10-bit 4:4:4 HEVC like
     every master), cut on a fixed grid. Each origin is probed once per run;
@@ -1199,7 +1203,7 @@ class PieceMaker:
                 raise RuntimeError(f"{out.name}: existing file has {got} frames, expected {master.frames}")
         else:
             if entry["clock"] is None:
-                entry["clock"] = lows.MasterClock(src, master.origin_frames)
+                entry["clock"] = catalog.MasterClock(src, master.origin_frames)
             probed = entry["probed"]
             wrote = encode_master(
                 src, out.name, out, probed["stream"], master.frames,
@@ -1214,18 +1218,6 @@ class PieceMaker:
             master.width, master.height, master.start, master.frames,
         )
         self.conn.commit()
-
-
-def parse_args(argv):
-    parser = argparse.ArgumentParser(
-        description="encode low clips of the database masters, breadth first. "
-        "`whoodeo-make-low import` writes sources into orig, "
-        "`whoodeo-make-low masters` fills missing rungs from the stored origins, "
-        "`whoodeo-make-low stats` prints the material per preset",
-    )
-    add_db_option(parser)
-    lows.add_low_options(parser)
-    return parser.parse_args(argv)
 
 
 def _interrupt(signum, frame):
@@ -1244,27 +1236,7 @@ def main(argv=None):
     if argv and argv[0] == "masters":
         masters_main(argv[1:])
         return
-    if argv and argv[0] == "stats":
-        parser = argparse.ArgumentParser(prog="whoodeo-make-low stats", description="material per preset")
-        add_db_option(parser)
-        conn = db.connect(parser.parse_args(argv[1:]).db)
-        try:
-            sys.stdout.write(lows.stats(conn))
-        finally:
-            conn.close()
-        return
-    args = parse_args(argv)
-    conn = db.connect(args.db)
-    try:
-        root = db.dataset_root(conn)
-        ok = lows.run_lows(conn, root, args, PieceMaker(conn, root, db.load_rungs(conn)))
-    except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
-        raise SystemExit(130)
-    finally:
-        conn.close()
-    if not ok:
-        raise SystemExit(1)
+    raise SystemExit("usage: whoodeo-make-low import|masters [options]  (--help after the command)")
 
 
 if __name__ == "__main__":

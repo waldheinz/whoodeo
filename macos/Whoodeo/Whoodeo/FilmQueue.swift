@@ -135,8 +135,9 @@ final class FilmQueue {
                                     var condition: String?
                                     if info.takesCondition {
                                         let codec = CLI.wantedCodec(choice, film: facts.codec)
-                                        self.engine.setCondition(codec)
-                                        condition = codec.cacheTag
+                                        let controls = self.session.controls.filter { info.controls.contains($0.key) }
+                                        self.engine.setCondition(codec, controls: controls)
+                                        condition = InferenceSettings.cacheTag(codec: codec, controls: controls)
                                     }
                                     let used = facts.cycle == nil ? nil : map
                                     self.adopt(film, model: model.url, source: source, facts: facts, map: used, fields: info.outFrames, condition: condition)

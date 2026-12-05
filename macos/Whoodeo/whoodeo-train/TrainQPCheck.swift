@@ -1,10 +1,11 @@
 import Foundation
 import MLX
 
-/// `whoodeo-train qp-check`: draws training crops of a qp-map run the way the loader cuts them, to check the
-/// QP plane lines up with the picture. Prints the shape and the QP range of every sample, and writes
-/// `NN-low.png` (center frame), `NN-qp.png` (QP plane, blue is low, red is high) and `NN-overlay.png` to `--out`.
-/// `--file <low.mkv> --frame N` instead reads one low frame whole and a window of it, and checks that the window's
+/// `whoodeo-train qp-check --degrade <datei>`: draws training samples the way the loader makes them (master window,
+/// degradation, encode, decode) and checks the QP plane lines up with the picture. Prints the drawn recipe, the
+/// shape and the QP range of every sample, and writes `NN-low.png` (center input frame), `NN-target.png` (the master
+/// crop it trains against), `NN-qp.png` (QP plane, blue is low, red is high) and `NN-overlay.png` to `--out`.
+/// `--file <video> --frame N` instead reads one frame of a file whole and a window of it, and checks that the window's
 /// QP plane is the same cut of the full plane; the sum of the full plane (QP/51 · 51) is for comparing with other tools.
 /// With `--model <dir>` (a `.mlxmodel` with qp_map) it also runs the net and prints how much the output changes
 /// when the QP planes are set to a constant, so a net that ignores them shows 0.
@@ -15,7 +16,7 @@ enum TrainQPCheck {
         let crop = flags.int("crop") ?? 256
         let seed = flags.uint64("seed") ?? 7
         let split = flags.string("split") ?? "train"
-        let presets = flags.string("presets").map { TrainConfig.intList($0) } ?? []
+        let degrade = flags.string("degrade") ?? ""
         let out = flags.string("out").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
         let modelPath = flags.string("model")
         let file = flags.string("file")
@@ -31,7 +32,7 @@ enum TrainQPCheck {
         config.qpMap = true
         config.inFrames = 5
         config.cropSize = crop == 0 ? nil : crop
-        config.presets = presets
+        try TrainParameterSpec.spec(key: "degrade")!.write(&config, degrade)
         config = try config.validated()
         let net = try modelPath.map { try loadUpscaleNet(url: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
         let db = try WhoodeoDB.openDefault()
@@ -45,7 +46,9 @@ enum TrainQPCheck {
             let height = low.dim(1), width = low.dim(2), channels = low.dim(3)
             let values = low.asArray(Float.self)
             let finite = values.allSatisfy { $0.isFinite }
-            var line = "\(sample.meta.preset) \(width)x\(height)x\(channels)"
+            var line = "\(sample.meta.rung) \(sample.meta.degrade) \(width)x\(height)x\(channels)"
+            let controls = TrainQPCheck.controlValues(sample)
+            line += " | FiLM " + FilmControl.allCases.map { String(format: "%@ %.2f", $0.title, controls[$0] ?? 0) }.joined(separator: ", ")
             line += finite ? "" : " NICHT ENDLICH"
             for frame in 0..<f {
                 let channel = 3 * f + frame
@@ -85,6 +88,13 @@ enum TrainQPCheck {
                     overlay[c * plane + pix] = 0.55 * v + 0.45 * rgb[c]
                 }
             }
+            let high = sample.high
+            eval(high)
+            let target = TrainQPCheck.planar(high.asArray(Float.self), width: high.dim(2), height: high.dim(1))
+            guard let targetImage = PlaygroundImage.image(planar: target, width: high.dim(2), height: high.dim(1)) else {
+                throw CLIError("Bild \(index) lässt sich nicht schreiben")
+            }
+            try PlaygroundImage.savePNG(targetImage, to: out.appendingPathComponent(String(format: "%02d-target.png", index)))
             for (name, planar) in [("low", color), ("qp", heat), ("overlay", overlay)] {
                 guard let image = PlaygroundImage.image(planar: planar, width: width, height: height) else {
                     throw CLIError("Bild \(index) lässt sich nicht schreiben")
@@ -92,6 +102,38 @@ enum TrainQPCheck {
                 try PlaygroundImage.savePNG(image, to: out.appendingPathComponent(String(format: "%02d-%@.png", index, name)))
             }
         }
+        printControls(samples)
+    }
+
+    /// The control values in the sample's condition vector (slot value times the control's maximum).
+    private static func controlValues(_ sample: TrainSample) -> [FilmControl: Float] {
+        let slots = sample.condition.asArray(Float.self)
+        return Dictionary(uniqueKeysWithValues: FilmControl.allCases.map { ($0, slots[$0.slot] * $0.maximum) })
+    }
+
+    /// How each control is spread over the samples: share at 0, mean, and a histogram of the rest in eight equal steps up to its maximum.
+    private static func printControls(_ samples: [TrainSample]) {
+        let all = samples.map(controlValues)
+        for control in FilmControl.allCases {
+            let values = all.map { $0[control] ?? 0 }
+            var bins = [Int](repeating: 0, count: 8)
+            for value in values where value > 0 { bins[min(Int(value / control.maximum * 8), 7)] += 1 }
+            let zero = values.filter { $0 == 0 }.count
+            let n = Float(max(values.count, 1))
+            print(String(format: "%@ über %d Samples: 0 bei %.1f %%, mittel %.2f, max %.2f; Verteilung bis %.1f in 8 Stufen: %@", control.title, values.count, 100 * Float(zero) / n, values.reduce(0, +) / n, values.max() ?? 0, control.maximum, bins.map(String.init).joined(separator: " ")))
+        }
+        let both = all.filter { values in FilmControl.allCases.allSatisfy { (values[$0] ?? 0) > 0 } }.count
+        print(String(format: "Blur und Halo zusammen bei %.1f %% der Samples", 100 * Float(both) / Float(max(all.count, 1))))
+    }
+
+    /// NHWC RGB of one picture to planar.
+    private static func planar(_ nhwc: [Float], width: Int, height: Int) -> [Float] {
+        let plane = width * height
+        var out = [Float](repeating: 0, count: plane * 3)
+        for pix in 0..<plane {
+            for c in 0..<3 { out[c * plane + pix] = nhwc[pix * 3 + c] }
+        }
+        return out
     }
 
     private static func checkFile(_ url: URL, frame: Int, random: Int?) throws {

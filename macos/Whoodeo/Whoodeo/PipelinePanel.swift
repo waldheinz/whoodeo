@@ -89,22 +89,6 @@ struct PipelinePanel: View {
             .disabled(filmID.isEmpty || session.facts == nil)
             .id("upscaler-\(filmID)")
             .help("Das Modell, mit dem dieser Film hochskaliert wird. Kein Upscaler zeigt und exportiert den Film in Originalgröße, zum Beispiel nur mit reparierter Zeitstruktur.")
-            Picker("Referenz", selection: Binding(
-                get: { session.referencePath(for: filmID) },
-                set: { session.chooseReference(path: $0, filmID: filmID) }
-            )) {
-                Text("Keine Referenz").tag("")
-                ForEach(session.library) { model in
-                    Text(model.title).tag(WhoodeoDB.relativeModelPath(of: model.url))
-                }
-                if let path = session.unresolvedReferencePath(for: filmID) {
-                    Text("Modell wird geladen…").tag(path)
-                }
-            }
-            .pickerStyle(.menu)
-            .disabled(filmID.isEmpty || session.facts == nil)
-            .id("reference-\(filmID)")
-            .help("Zum Vergleich nur für diesen Film: ein Klick ins Standbild zeigt die Hochskalierung dieses Modells statt des Originals. Nicht dasselbe wie das Upscale-Modell.")
             Picker("Quell-Codec", selection: Binding(
                 get: { session.codecChoice },
                 set: { session.changeCodec($0) }
@@ -116,6 +100,23 @@ struct PipelinePanel: View {
             .pickerStyle(.menu)
             .disabled(!session.codecSelectable)
             .help(codecHelp)
+            ForEach(FilmControl.allCases) { control in
+                ControlSlider(control: control)
+            }
+            HStack {
+                Button("Als Referenz") { session.setReferenceToCurrent() }
+                    .disabled(session.currentSettings == nil || session.referenceIsCurrent)
+                    .help("Friert Modell, Quell-Codec und Regler, wie sie jetzt eingestellt sind, als Referenz dieses Films ein. Ein Klick ins Standbild zeigt dann deren Hochskalierung statt des Originals. Danach kannst du oben alles frei verstellen, die Referenz bleibt, wie sie ist.")
+                Button("Referenz entfernen") { session.setReference(nil, filmID: filmID) }
+                    .disabled(session.reference == nil)
+            }
+            .controlSize(.small)
+            if session.reference != nil, !session.comparisonLabel.isEmpty {
+                Text("Referenz: \(session.comparisonLabel)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
             if !session.modelLabel.isEmpty {
                 Text(session.modelLabel)
                     .font(.caption)
@@ -237,5 +238,33 @@ private struct GradeSlider: View {
         let text = value.formatted(.number.precision(.fractionLength(digits)))
         if isNeutral { return 0.0.formatted(.number.precision(.fractionLength(digits))) }
         return value > 0 ? "+" + text : text
+    }
+}
+
+/// Slider of a FiLM control (`FilmControl`). Only for a package trained with it; the value applies when the thumb is let go.
+private struct ControlSlider: View {
+    @EnvironmentObject private var session: Session
+    var control: FilmControl
+    @State private var draft = 0.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(control.title)
+                Spacer()
+                Text(draft, format: .number.precision(.fractionLength(1)))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: $draft, in: 0...Double(control.maximum), step: 0.1) { editing in
+                if !editing { session.changeControl(control, Float(draft)) }
+            }
+        }
+        .disabled(!session.controlSelectable(control))
+        .onAppear { draft = Double(session.controls[control] ?? 0) }
+        .onChange(of: session.controls[control]) { _, value in draft = Double(value ?? 0) }
+        .help(session.controlSelectable(control)
+              ? control.help
+              : "Dieses Modell hat diesen Regler nicht. Nur Modelle, die damit trainiert wurden, haben ihn.")
     }
 }

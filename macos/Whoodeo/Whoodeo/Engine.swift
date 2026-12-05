@@ -52,12 +52,12 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    func openModel(_ url: URL, condition: SourceCodec? = nil, done: @escaping (Result<PackageInfo, Error>) -> Void) {
+    func openModel(_ url: URL, condition: SourceCodec? = nil, controls: [FilmControl: Float] = [:], done: @escaping (Result<PackageInfo, Error>) -> Void) {
         queue.async(qos: .userInitiated, flags: .enforceQoS) {
             defer { MLXCache.releaseNow() }
             do {
                 let predictor = try Predictor(url: url)
-                if let condition { predictor.setCondition(condition) }
+                if let condition { predictor.setCondition(condition, controls: controls) }
                 self.predictor = predictor
                 done(.success(predictor.info))
             } catch {
@@ -67,9 +67,9 @@ nonisolated final class Engine: @unchecked Sendable {
     }
 
     /// Set the condition vector of a `-cond` package. Runs on the model queue, before later requests.
-    func setCondition(_ codec: SourceCodec) {
+    func setCondition(_ codec: SourceCodec, controls: [FilmControl: Float]) {
         queue.async(qos: .userInitiated, flags: .enforceQoS) {
-            self.predictor?.setCondition(codec)
+            self.predictor?.setCondition(codec, controls: controls)
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 nonisolated struct FrameSize: Hashable {
     var width: Int
@@ -56,6 +57,8 @@ nonisolated struct PackageInfo {
     var qpMap: Bool = false
 
     var takesCondition: Bool { conditionSize > 0 }
+    /// The controls of the condition vector the net was trained with.
+    var controls: [FilmControl] = []
 
     var label: String {
         var parts = ["\(arch) \(blocks)×\(channels)"]
@@ -89,10 +92,38 @@ nonisolated struct Prediction {
     var milliseconds: Double
 }
 
+/// A loaded net and the gate its users take turns on. Predictors of the same package share one, so the
+/// reference with another codec than the main view does not load the weights twice.
+nonisolated private final class LoadedNet {
+    let net: UpscaleNet
+    let gate = NSLock()
+
+    private init(_ net: UpscaleNet) { self.net = net }
+
+    private struct Weak { weak var net: LoadedNet? }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var held: [URL: Weak] = [:]
+
+    static func open(_ url: URL) throws -> LoadedNet {
+        let key = url.standardizedFileURL.resolvingSymlinksInPath()
+        lock.lock()
+        defer { lock.unlock() }
+        if let net = held[key]?.net {
+            Log.model.info("Gewichte von \(url.lastPathComponent, privacy: .public) geteilt")
+            return net
+        }
+        held = held.filter { $0.value.net != nil }
+        let loaded = LoadedNet(try loadUpscaleNet(url: url))
+        held[key] = Weak(net: loaded)
+        return loaded
+    }
+}
+
 /// An `.mlxmodel` (latent_up or simple) on the GPU.
 nonisolated final class Predictor {
     let info: PackageInfo
-    private let mlx: UpscaleNet
+    private let shared: LoadedNet
+    private var mlx: UpscaleNet { shared.net }
     /// Condition vector fed to a `-cond` model, nil when the model has none.
     private(set) var condition: [Float]?
 
@@ -100,36 +131,37 @@ nonisolated final class Predictor {
         guard url.pathExtension == MLXAlignModel.fileExtension else {
             throw CLIError("\(url.lastPathComponent) ist kein .\(MLXAlignModel.fileExtension)")
         }
-        let loaded = try loadUpscaleNet(url: url)
-        mlx = loaded
-        switch loaded {
+        shared = try LoadedNet.open(url)
+        switch shared.net {
         case let simple as SimpleSR:
             let c = simple.config
             info = PackageInfo(
                 arch: SimpleSR.arch, blocks: c.blocks, channels: c.channels,
                 step: c.step, inFrames: c.in_frames, conditionSize: simple.conditionSize, outFrames: simple.outFrames,
-                qpMap: simple.qpMap
+                qpMap: simple.qpMap, controls: FilmControl.named(c.controls)
             )
         case let align as MLXAlignModel:
             let c = align.config
             info = PackageInfo(
                 arch: "latent_up", blocks: c.blocks, channels: c.block_widths.first ?? 0,
-                step: c.step, inFrames: c.in_frames, conditionSize: c.condition_size
+                step: c.step, inFrames: c.in_frames, conditionSize: c.condition_size,
+                controls: FilmControl.named(c.controls)
             )
         default:
             throw CLIError("unbekannte Modell-Architektur in \(url.lastPathComponent)")
         }
         if info.takesCondition {
-            setCondition(.unknown)
+            setCondition(.unknown, controls: [:])
         }
     }
 
-    func setCondition(_ codec: SourceCodec) {
+    /// `controls` the net was not trained with are ignored.
+    func setCondition(_ codec: SourceCodec, controls: [FilmControl: Float]) {
         guard info.takesCondition else {
             condition = nil
             return
         }
-        condition = codec.vector(size: info.conditionSize)
+        condition = codec.vector(size: info.conditionSize, controls: controls.filter { info.controls.contains($0.key) })
     }
 
     func predict(stack: [Float], width: Int, height: Int, frames: FrameKeys? = nil) throws -> Prediction {
@@ -143,7 +175,9 @@ nonisolated final class Predictor {
         let started = CFAbsoluteTimeGetCurrent()
         // Padding, alignment, and the crop happen inside the MLX graph.
         let values = condition ?? [Float](repeating: 0, count: info.conditionSize)
-        let flat = mlx.predict(stack: stack, width: width, height: height, condition: values, frames: frames)
+        let flat = shared.gate.withLock {
+            mlx.predict(stack: stack, width: width, height: height, condition: values, frames: frames)
+        }
         let size = 3 * 4 * width * height
         let images = flat.count <= size
             ? [flat]

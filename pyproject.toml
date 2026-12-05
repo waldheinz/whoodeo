@@ -1,7 +1,7 @@
 [project]
 name = "whoodeo"
 version = "0.1.0"
-description = "Prepare degraded training variants for Whoodeo"
+description = "Write the training masters for Whoodeo"
 requires-python = ">=3.14"
 dependencies = [
     "av>=19.0.2",

@@ -29,10 +29,10 @@ extension TrainLoop {
         let prefetch: TrainPrefetcher?
         if config.workers > 0 {
             prefetch = trainData.prefetcher(workers: config.workers, batch: config.batch)
-            fputs("prefetch \(config.workers) Worker, Fast-Seek\n", stderr)
+            fputs("prefetch \(config.workers) Worker, Degradierung on the fly (\(config.degrade))\n", stderr)
         } else {
             prefetch = nil
-            fputs("prefetch aus, Fast-Seek\n", stderr)
+            fputs("prefetch aus, Degradierung on the fly (\(config.degrade))\n", stderr)
         }
         defer { prefetch?.cancel() }
 
@@ -112,15 +112,24 @@ extension TrainLoop {
         var minSmoothLR = lrMin
         var stopped = "fertig"
         let started = Date()
+        var dataWait = 0.0
+        var measured = 0
+        var measureStart = Date()
 
         step: for step in 1...steps {
             let t = Float(step - 1) / Float(steps - 1)
             let lr = exp(logMin + t * logSpan)
             optimizer.learningRate = lr
             var batches: [MLXArray] = []
+            let tData = Date()
             for _ in 0..<config.gradAccum {
                 let data = try prefetch?.next() ?? trainData.batch(config.batch)
                 batches += [data.low, data.high, data.condition]
+            }
+            // The first step waits for the queue to fill and compiles; it does not count.
+            if step > 1 {
+                dataWait += Date().timeIntervalSince(tData)
+                measured += 1
             }
             if stepFunction == nil {
                 if compileSteps {
@@ -131,6 +140,7 @@ extension TrainLoop {
             }
             let out = stepFunction!(batches)
             eval(out + state.innerState())
+            if step == 1 { measureStart = Date() }
             let values = Dictionary(uniqueKeysWithValues: zip(layout.names, out.map { $0.item(Float.self) }))
             let loss = values["total"] ?? values["objective"] ?? Float.nan
             if !loss.isFinite {
@@ -165,7 +175,7 @@ extension TrainLoop {
         let csv = WhoodeoPaths.lrFindDirectory.appendingPathComponent(fileStem(config.name) + ".csv")
         try writeCSV(rows, to: csv, header: [
             "lr-min": fmtLR(lrMin), "lr-max": fmtLR(lrMax), "steps": "\(steps)",
-            "arch": config.arch, "presets": config.presets.isEmpty ? "*" : config.presets.joined(separator: ","),
+            "arch": config.arch, "degrade": config.degrade,
             "status": stopped, "seconds": String(format: "%.1f", elapsed),
         ])
         fputs("CSV  \(csv.path)\n", stdout)
@@ -176,6 +186,17 @@ extension TrainLoop {
         }
 
         fputs(String(format: "%@  %d Schritte  %.1f s\n", stopped, rows.count, elapsed), stdout)
+        if measured > 0 {
+            let span = Date().timeIntervalSince(measureStart)
+            let samples = Double(measured * config.batch * config.gradAccum)
+            fputs(
+                String(
+                    format: "Daten: %.1f Samples/s über %d Schritte, Warten auf Daten %.1f s von %.1f s (%.0f %%)\n",
+                    samples / span, measured, dataWait, span, 100 * dataWait / max(span, 1e-9)
+                ),
+                stdout
+            )
+        }
         printAdvice(advice)
         return csv
     }

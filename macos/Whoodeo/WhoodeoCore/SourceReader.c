@@ -1,4 +1,5 @@
 #include "SourceReader.h"
+#include "SourceQP.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
@@ -948,17 +949,42 @@ static int position(SourceFile *file, int index) {
     return 0;
 }
 
-static int convert(SourceFile *file, const AVFrame *frame, float *rgb, int capacity, int *width, int *height) {
-    int w = frame->width;
-    int h = frame->height;
+// Converts the window x, y, w, h of the picture (the whole picture when w or h is 0). A window that does not start
+// at 0, 0 needs a planar format and a start on the chroma grid.
+static int convert(SourceFile *file, const AVFrame *frame, int x, int y, int w, int h, float *rgb, int capacity, int *width, int *height) {
+    if (w <= 0 || h <= 0) {
+        x = 0;
+        y = 0;
+        w = frame->width;
+        h = frame->height;
+    }
     *width = w;
     *height = h;
     if (w <= 0 || h <= 0) return -1;
+    if (x < 0 || y < 0 || x + w > frame->width || y + h > frame->height) {
+        snprintf(file->error, sizeof file->error, "Ausschnitt %dx%d bei (%d, %d) liegt nicht im Bild %dx%d", w, h, x, y, frame->width, frame->height);
+        return -1;
+    }
     if (capacity < w * h * 3) {
         snprintf(file->error, sizeof file->error, "Bildpuffer ist zu klein");
         return -1;
     }
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)frame->format);
+    const uint8_t *data[4] = { frame->data[0], frame->data[1], frame->data[2], frame->data[3] };
+    if (x != 0 || y != 0) {
+        if (desc == NULL || !(desc->flags & AV_PIX_FMT_FLAG_PLANAR)
+            || (x & ((1 << desc->log2_chroma_w) - 1)) || (y & ((1 << desc->log2_chroma_h) - 1))) {
+            snprintf(file->error, sizeof file->error, "Ausschnitt bei (%d, %d) passt nicht zum Pixelformat", x, y);
+            return -1;
+        }
+        for (int c = 0; c < desc->nb_components; c++) {
+            const AVComponentDescriptor *comp = &desc->comp[c];
+            int chroma = (c == 1 || c == 2) && !(desc->flags & AV_PIX_FMT_FLAG_RGB);
+            int sx = chroma ? x >> desc->log2_chroma_w : x;
+            int sy = chroma ? y >> desc->log2_chroma_h : y;
+            data[comp->plane] = frame->data[comp->plane] + (ptrdiff_t)sy * frame->linesize[comp->plane] + (ptrdiff_t)sx * comp->step;
+        }
+    }
     int bits = desc != NULL && desc->comp[0].depth > 8 ? 16 : 8;
     enum AVPixelFormat dest = bits > 8 ? AV_PIX_FMT_RGB48LE : AV_PIX_FMT_RGB24;
     int pixelBytes = bits > 8 ? 6 : 3;
@@ -990,7 +1016,7 @@ static int convert(SourceFile *file, const AVFrame *frame, float *rgb, int capac
     }
     uint8_t *planes[4] = { file->rgb, NULL, NULL, NULL };
     int stride[4] = { w * pixelBytes, 0, 0, 0 };
-    sws_scale(file->sws, (const uint8_t *const *)frame->data, frame->linesize, 0, h, planes, stride);
+    sws_scale(file->sws, data, frame->linesize, 0, h, planes, stride);
     int plane = w * h;
     if (bits > 8) {
         const uint16_t *sample = (const uint16_t *)file->rgb;
@@ -1139,50 +1165,51 @@ static int clip_unreadable_tail(SourceFile *file) {
     return -1;
 }
 
-// Keeps the block QPs of `frame` for source_qp, on the H.264 luma QP scale, or marks the picture as having none.
-// H.264: base QP plus the block's delta. MPEG-4 Part 2 and MPEG-1/2 (the mpegvideo decoders) give the quantiser
-// scale of every macroblock (base QP 0), in MPEG-2 units, which is twice the 1..31 qscale of MPEG-4. A step of
-// about 2 * qscale against H.264's 0.625 * 2^(QP/6) makes QP = 10 + 6 * log2(qscale).
-// Returns 1 when a codec that gives block QPs delivered the picture without them (see source_frame), else 0.
-static int capture_qp(SourceFile *file, const AVFrame *frame) {
-    file->qpValid = 0;
-    enum AVCodecID id = file->dec->codec_id;
+int source_qp_from_frame(enum AVCodecID id, const AVFrame *frame, uint8_t **qp, int *capacity, int *mbWidth, int *mbHeight) {
     int mpeg = id == AV_CODEC_ID_MPEG4 || id == AV_CODEC_ID_MPEG2VIDEO || id == AV_CODEC_ID_MPEG1VIDEO
         || id == AV_CODEC_ID_MSMPEG4V1 || id == AV_CODEC_ID_MSMPEG4V2 || id == AV_CODEC_ID_MSMPEG4V3;
     if (id != AV_CODEC_ID_H264 && !mpeg) return 0;
     const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_VIDEO_ENC_PARAMS);
-    if (side == NULL || frame->width <= 0 || frame->height <= 0) return 1;
+    if (side == NULL || frame->width <= 0 || frame->height <= 0) return -1;
     const AVVideoEncParams *params = (const AVVideoEncParams *)side->data;
     if (mpeg != (params->type == AV_VIDEO_ENC_PARAMS_MPEG2)) return 0;
-    int mbWidth = (frame->width + 15) / 16;
-    int mbHeight = (frame->height + 15) / 16;
-    int bytes = mbWidth * mbHeight;
-    if (file->qpCapacity < bytes) {
-        uint8_t *grown = av_realloc(file->qp, (size_t)bytes);
-        if (grown == NULL) return 0;
-        file->qp = grown;
-        file->qpCapacity = bytes;
+    int mbw = (frame->width + 15) / 16;
+    int mbh = (frame->height + 15) / 16;
+    int bytes = mbw * mbh;
+    if (*capacity < bytes) {
+        uint8_t *grown = av_realloc(*qp, (size_t)bytes);
+        if (grown == NULL) return -2;
+        *qp = grown;
+        *capacity = bytes;
     }
     // Skipped blocks may be missing from the list; they keep the base QP.
-    memset(file->qp, mpeg ? 0 : params->qp < 0 ? 0 : params->qp > 255 ? 255 : params->qp, (size_t)bytes);
+    memset(*qp, mpeg ? 0 : params->qp < 0 ? 0 : params->qp > 255 ? 255 : params->qp, (size_t)bytes);
     for (unsigned i = 0; i < params->nb_blocks; i++) {
         const AVVideoBlockParams *block = av_video_enc_params_block(params, i);
         int x = block->src_x / 16, y = block->src_y / 16;
-        if (x < 0 || y < 0 || x >= mbWidth || y >= mbHeight) continue;
+        if (x < 0 || y < 0 || x >= mbw || y >= mbh) continue;
         int value = params->qp + block->delta_qp;
         if (mpeg) value = (int)lround(10.0 + 6.0 * log2(fmax((double)value / 2.0, 1.0)));
-        file->qp[y * mbWidth + x] = (uint8_t)(value < 0 ? 0 : value > 51 ? 51 : value);
+        (*qp)[y * mbw + x] = (uint8_t)(value < 0 ? 0 : value > 51 ? 51 : value);
     }
-    file->qpWidth = mbWidth;
-    file->qpHeight = mbHeight;
-    file->qpValid = 1;
-    return 0;
+    *mbWidth = mbw;
+    *mbHeight = mbh;
+    return 1;
+}
+
+// Keeps the block QPs of `frame` for source_qp, or marks the picture as having none.
+// Returns 1 when a codec that gives block QPs delivered the picture without them (see source_frame), else 0.
+static int capture_qp(SourceFile *file, const AVFrame *frame) {
+    file->qpValid = 0;
+    int status = source_qp_from_frame(file->dec->codec_id, frame, &file->qp, &file->qpCapacity, &file->qpWidth, &file->qpHeight);
+    file->qpValid = status == 1;
+    return status == -1;
 }
 
 int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *width, int *height) {
     if (arrive(file, index) != 0) return -1;
     int bare = capture_qp(file, file->frame);
-    int status = convert(file, file->frame, rgb, capacity, width, height);
+    int status = convert(file, file->frame, 0, 0, 0, 0, rgb, capacity, width, height);
     av_frame_unref(file->frame);
     if (status != 0) {
         file->positioned = 0;
@@ -1198,6 +1225,20 @@ int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *wid
         file->positioned = 0;
         file->nextIndex = -1;
     }
+    return 0;
+}
+
+int source_frame_crop(SourceFile *file, int index, int x, int y, int width, int height, float *rgb, int capacity) {
+    if (arrive(file, index) != 0) return -1;
+    int w = 0, h = 0;
+    int status = convert(file, file->frame, x, y, width, height, rgb, capacity, &w, &h);
+    av_frame_unref(file->frame);
+    if (status != 0) {
+        file->positioned = 0;
+        return -1;
+    }
+    file->nextIndex = index + 1;
+    file->positioned = 1;
     return 0;
 }
 
@@ -1252,7 +1293,7 @@ int source_luma(SourceFile *file, int index, uint8_t *luma, int capacity, int st
         // Anything else through the RGB conversion, luma from Rec. 709 weights.
         float *rgb = av_malloc(sizeof(float) * (size_t)w * h * 3);
         int cw = 0, ch = 0;
-        if (rgb == NULL || convert(file, frame, rgb, w * h * 3, &cw, &ch) != 0) {
+        if (rgb == NULL || convert(file, frame, 0, 0, 0, 0, rgb, w * h * 3, &cw, &ch) != 0) {
             snprintf(file->error, sizeof file->error, "Bild %d fehlt", index);
             status = -1;
         } else {

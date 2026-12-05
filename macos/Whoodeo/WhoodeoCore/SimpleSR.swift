@@ -39,7 +39,7 @@ nonisolated func loadUpscaleNet(url: URL) throws -> UpscaleNet {
 /// bilinearly upscaled center frame for each. With 2 outputs the net yields both fields of a blend.
 /// A size that does not divide by 2^levels is edge-padded and the output cropped back.
 /// With `qp_map` the extractor of each frame gets a fourth input plane: the frame's block QPs (QP/51).
-/// With `condition_size` the codec vector goes through a small MLP (`film.inner`, ReLU, `film.outer`) to a gamma and
+/// With `condition_size` the condition vector (codec one-hot, sharpness) goes through a small MLP (`film.inner`, ReLU, `film.outer`) to a gamma and
 /// beta per channel of every residual block (extractor, U-Net levels, full size) and each block's output becomes
 /// x·(1 + gamma) + beta, as in latent_up. `film.outer` starts at zero, so FiLM is the identity at first.
 /// Without levels and extractor this is exactly the original early-fusion net.
@@ -63,6 +63,8 @@ nonisolated final class SimpleSR: UpscaleNet {
         /// Length of the codec vector behind the FiLM of every residual block (`condition` is "codec"); missing or 0: no FiLM.
         var condition_size: Int? = nil
         var condition: String? = nil
+        /// The `FilmControl`s (by name) the net was trained with, each in its slot of the condition vector; missing: none.
+        var controls: [String]? = nil
     }
 
     struct Level: Codable, Equatable, Sendable {

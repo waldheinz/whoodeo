@@ -13,9 +13,8 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var arch: String = "latent_up"
     /// Low frames per window, centered on the target. latent_up is fixed at 3.
     var inFrames: Int = 3
-    /// Pictures the net yields per window. 2 needs presets with frame ratio 2/1: both master
-    /// frames M[2k], M[2k+1] behind low frame k (both fields of a 50i → 25p blend). 1 takes
-    /// any ratio (target = masterIndex of the center low frame). simple only.
+    /// Pictures the net yields per window. 2 would be both master frames behind a low frame of half the frame
+    /// rate (both fields of a 50i → 25p blend); the degrade toolbox has no such stage yet, so training takes 1. simple only.
     var outFrames: Int = 1
     var channels: Int = 64
     var encoderBlocks: [Int] = [2, 4]
@@ -26,23 +25,19 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var frameChannels: Int = 32
     var frameBlocks: Int = 2
     /// The extractor of each input frame also gets that frame's block QPs (QP/51, 16×16 blocks) as a
-    /// fourth plane. Needs frameChannels > 0 and lows from H.264, MPEG-4 or MPEG-2 (MPEG qscale on the H.264 scale). A different model, not a switch at inference.
+    /// fourth plane. Needs frameChannels > 0; every training encoder gives block QPs (MPEG qscale on the H.264 scale). A different model, not a switch at inference.
     var qpMap: Bool = false
-    /// The net is told the codec of the low (one-hot vector, `conditionSize` long, all zero for unknown) and every
-    /// residual block gets a FiLM from it. simple only; stored runs without the key trained without it.
+    /// The net is told the codec of the low (one-hot, all zero for unknown) and the controls the degradation drew
+    /// (`FilmControl`: blur sigma, sharpen amount, each as value / maximum in its own slot, 0 without that stage)
+    /// in a vector `conditionSize` long, and every residual block gets a FiLM from it.
+    /// simple only; stored runs without the key trained without it.
     var codecCond: Bool = true
     /// Master crop side in pixels. `nil` is the full frame. Must be 0 or a multiple of 32.
     var cropSize: Int? = 384
-    /// Empty means every rung in the catalog (`settings.rungs` / the pairs that exist).
+    /// Rungs the run samples, from the degrade config (written to `runs.config_json` for `run_sources`); empty is every rung.
     var rungs: [String] = []
-    /// Sampling weights per rung (`1080:2`). A rung not listed has weight 1.
-    var rungWeights: [String: Int] = [:]
-    /// Training presets by name (glob patterns allowed). Empty means every preset.
-    var presets: [String] = []
-    /// Validation presets by name (glob patterns allowed). Empty means the training presets.
-    var valPresets: [String] = []
-    /// Presets used for validation: `valPresets` when set, otherwise the training presets.
-    var resolvedValPresets: [String] { valPresets.isEmpty ? presets : valPresets }
+    /// Degradation toolbox (`DegradeConfig`): path of the JSON file. A run trains from its copy `Models/<run>/degrade.json`.
+    var degrade: String = ""
     var batch: Int = 2
     var gradAccum: Int = 4
     var learningRate: Float = 1e-4
@@ -59,13 +54,15 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var logEvery: Int = 1
     var dtype: String = "fp32"
     var seed: UInt64 = 42
-    /// Prefetch workers. 0 is synchronous (no background queue).
-    var workers: Int = 4
+    /// Prefetch workers, each degrades whole batches. 0 is synchronous (no background queue).
+    var workers: Int = 8
     var hidden: Bool = false
     var codecUnknown: Float = 0.2
     var conditionSize: Int = 11
     /// Length of the codec vector the net takes: latent_up always, simple only with `codecCond`.
     var netConditionSize: Int { isSimple && !codecCond ? 0 : conditionSize }
+    /// The controls of the condition vector: all known ones with a condition, none without.
+    var filmControls: [FilmControl] { netConditionSize > 0 ? FilmControl.allCases : [] }
     var latentWeight: Float = 1
     var oklabWeight: Float = 4.5
     var oklabChannels: [Float] = [1, 1, 1]
@@ -124,7 +121,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         if !levels.isEmpty { text += ", U-Net " + levels.map(\.text).joined(separator: ",") }
         if frameChannels > 0 { text += ", je Bild \(frameChannels)x\(frameBlocks)" }
         if qpMap { text += ", QP-Karte" }
-        if codecCond { text += ", Codec-FiLM" }
+        if codecCond { text += ", Codec-FiLM mit Reglern" }
         return text
     }
 
@@ -177,12 +174,16 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         if !isSimple {
             object["align"] = "feature"
         }
-        if netConditionSize > 0 { object["condition"] = "codec" }
+        if netConditionSize > 0 {
+            object["condition"] = "codec"
+            object["controls"] = filmControls.map(\.rawValue)
+        }
         for spec in TrainParameterSpec.all {
             object[spec.key] = spec.json(self)
         }
         if let parentCheckpointID { object["parent_checkpoint_id"] = parentCheckpointID }
         object["decay_start"] = decayStart
+        object["rungs"] = rungs
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
            let text = String(data: data, encoding: .utf8)
         {
@@ -304,23 +305,4 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         text.split(whereSeparator: { $0 == "," || $0 == " " }).map { String($0).trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
     }
-
-    /// `480:1,720:1,1080:2`. Weights must be integers ≥ 1; a duplicate name is an error.
-    static func weightMap(_ text: String) throws -> [String: Int] {
-        var out: [String: Int] = [:]
-        for part in intList(text) {
-            let bits = part.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-            guard bits.count == 2, !bits[0].isEmpty, let weight = Int(bits[1]), weight >= 1 else {
-                throw CLIError("ungültiges rung-weight „\(part)“ (erwartet z. B. 1080:2)")
-            }
-            if out[bits[0]] != nil {
-                throw CLIError("rung-weight doppelt: \(bits[0])")
-            }
-            out[bits[0]] = weight
-        }
-        return out
-    }
-
-    func rungWeight(_ rung: String) -> Int { rungWeights[rung] ?? 1 }
 }

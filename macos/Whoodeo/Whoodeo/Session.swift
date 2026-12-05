@@ -51,6 +51,8 @@ final class Session: ObservableObject {
     @Published var codec: Codec = .hevc
     /// Codec condition of a latent_up with FiLM. Automatic follows the open film.
     @Published private(set) var codecChoice: CodecChoice = .auto
+    /// The slider values of the FiLM controls; a control that is not in the dictionary is 0. Only those the selected package was trained with are fed.
+    @Published private(set) var controls: [FilmControl: Float] = [:]
     /// The codec of the open film, from its picture stream. Nil without a film.
     @Published private(set) var filmCodec: SourceCodec?
     /// The codec the loaded package was exported for. Nil for a package without FiLM.
@@ -82,8 +84,10 @@ final class Session: ObservableObject {
     @Published var failure: String?
     @Published var library: [LibraryModel] = []
     @Published var selection: URL?
-    /// Sidebar line whose upscale a click into a still shows instead of the original. Never the main model.
-    @Published private(set) var comparison: URL?
+    /// The reference of the film on screen: a frozen copy of the settings (model and codec) that a click into a still shows
+    /// instead of the original. Set with Als Referenz, independent of the main view afterwards.
+    @Published private(set) var reference: InferenceSettings?
+    var comparison: URL? { reference?.model }
     /// What the mouse button or a script asks for. The upscale when nothing is pressed.
     @Published private(set) var wantedSource = ScreenSource.upscale
     /// What the picture shows right now. A comparison frame that is still computing leaves the upscale.
@@ -436,28 +440,24 @@ final class Session: ObservableObject {
         return library.first { $0.url == comparison }?.title ?? ""
     }
 
-    /// Name of the comparison model for the note over the picture, for example "flexibel · Schritt 6500".
+    /// What the reference is, for the note next to the picture, for example "flexibel · Schritt 6500 · MPEG-4".
     var comparisonLabel: String {
-        guard let comparison, let model = library.first(where: { $0.url == comparison }) else { return "" }
-        return model.title
+        guard let reference, let model = library.first(where: { $0.url == reference.model }) else { return "" }
+        return reference.label(title: model.title)
     }
 
     /// Like `chooseModel`. An empty name clears the comparison.
     func chooseComparison(named query: String) -> String? {
         guard let id = shownFilmID else { return "Kein Film offen." }
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            chooseReference(path: "", filmID: id)
+            setReference(nil, filmID: id)
             return nil
         }
         switch matchModel(query) {
         case .failure(let problem):
             return problem.message
         case .success(let model):
-            let path = WhoodeoDB.relativeModelPath(of: model.url)
-            if path == upscalerPath(for: id) {
-                return "Das Hauptmodell kann nicht zugleich Referenz sein."
-            }
-            chooseReference(path: path, filmID: id)
+            setReference(settings(of: model), filmID: id)
             return nil
         }
     }
@@ -887,20 +887,8 @@ final class Session: ObservableObject {
         return films.first(where: { $0.id == filmID })?.upscaler ?? ""
     }
 
-    /// Stored or applied reference path of `filmID`. Empty means none.
-    func referencePath(for filmID: String) -> String {
-        if filmID == shownFilmID, let comparison {
-            return WhoodeoDB.relativeModelPath(of: comparison)
-        }
-        return films.first(where: { $0.id == filmID })?.reference ?? ""
-    }
-
     func unresolvedUpscalerPath(for filmID: String) -> String? {
         unresolvedModel(films.first(where: { $0.id == filmID })?.upscaler)
-    }
-
-    func unresolvedReferencePath(for filmID: String) -> String? {
-        unresolvedModel(films.first(where: { $0.id == filmID })?.reference)
     }
 
     private func unresolvedModel(_ stored: String?) -> String? {
@@ -925,10 +913,6 @@ final class Session: ObservableObject {
             return
         }
         persistUpscaler(path, id: filmID)
-        if path == referencePath(for: filmID) {
-            persistReference("", id: filmID)
-            if shownFilmID == filmID { applyReference("") }
-        }
         if shownFilmID == filmID { applyUpscaler(path) }
     }
 
@@ -938,21 +922,31 @@ final class Session: ObservableObject {
         chooseUpscaler(path: url.map { WhoodeoDB.relativeModelPath(of: $0) } ?? "", filmID: id)
     }
 
-    /// Picker and scripts: write `path` only to `filmID`. Empty path means no reference.
-    func chooseReference(path: String, filmID: String) {
+    /// What the main view feeds the net now: the model and, for a FiLM package, the codec in force.
+    var currentSettings: InferenceSettings? {
+        selectedModel.map { settings(of: $0) }
+    }
+
+    /// `model` with the codec and the control values of the main view when it takes them.
+    private func settings(of model: LibraryModel) -> InferenceSettings {
+        InferenceSettings(
+            model: model.url, codec: model.conditionInput ? wantedCodec() : nil,
+            controls: controls(of: model)
+        )
+    }
+
+    /// Als Referenz: freeze the settings of the main view as the reference of the film on screen.
+    func setReferenceToCurrent() {
+        guard let id = shownFilmID, let current = currentSettings else { return }
+        setReference(current, filmID: id)
+    }
+
+    /// Write the reference (nil: none) to `filmID`, and apply it when that film is on screen.
+    func setReference(_ settings: InferenceSettings?, filmID: String) {
         guard !filmID.isEmpty else { return }
-        let stored = films.first(where: { $0.id == filmID })?.reference ?? ""
-        if path == stored { return }
-        if path.isEmpty {
-            if shownFilmID != filmID { return }
-            if !stored.isEmpty, library.isEmpty || model(matching: stored) == nil { return }
-        } else if model(matching: path) == nil {
-            return
-        } else if path == upscalerPath(for: filmID) {
-            return
-        }
-        persistReference(path, id: filmID)
-        if shownFilmID == filmID { applyReference(path) }
+        if let settings, !library.contains(where: { $0.url == settings.model }) { return }
+        persistReference(settings, id: filmID)
+        if shownFilmID == filmID { applyReference(settings) }
     }
 
     private func model(matching path: String) -> LibraryModel? {
@@ -974,10 +968,14 @@ final class Session: ObservableObject {
         reloadFilms()
     }
 
-    private func persistReference(_ path: String, id: String) {
-        guard films.first(where: { $0.id == id })?.reference ?? "" != path else { return }
+    private func persistReference(_ settings: InferenceSettings?, id: String) {
+        let path = settings.map { WhoodeoDB.relativeModelPath(of: $0.model) } ?? ""
+        let codec = settings?.codec?.rawValue
+        let values = settings.flatMap { $0.controls.isEmpty ? nil : Dictionary(uniqueKeysWithValues: $0.controls.map { ($0.key.rawValue, $0.value) }) }
+        let entry = films.first(where: { $0.id == id })
+        guard entry?.reference ?? "" != path || entry?.referenceCodec != codec || entry?.referenceControls != values else { return }
         do {
-            try FilmLibrary.mutate { FilmLibrary.remember(id, reference: path, in: &$0) }
+            try FilmLibrary.mutate { FilmLibrary.remember(id, reference: path, codec: codec, controls: values, in: &$0) }
         } catch {
             Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
         }
@@ -1018,24 +1016,26 @@ final class Session: ObservableObject {
     }
 
     /// Apply the film's stored reference. Missing or unknown packages stay stored; nothing is written.
+    /// A reference stored before the codec was kept (FiLM package without one) gets `unknown`.
     private func adoptFilmReference(from entry: OpenFilm?) {
-        let stored = entry?.reference ?? ""
-        if stored.isEmpty || model(matching: stored) != nil {
-            applyReference(stored)
-        } else {
-            applyReference("")
+        guard let stored = entry?.reference, !stored.isEmpty, let model = model(matching: stored) else {
+            applyReference(nil)
+            return
         }
+        let codec = entry?.referenceCodec.flatMap(SourceCodec.init(rawValue:)) ?? .unknown
+        applyReference(InferenceSettings(
+            model: model.url, codec: model.conditionInput ? codec : nil,
+            controls: Dictionary(uniqueKeysWithValues: model.controls.map { ($0, entry?.referenceControls?[$0.rawValue] ?? 0) })
+        ))
     }
 
-    /// Set the comparison package of the film on screen without writing the film list.
-    private func applyReference(_ path: String) {
-        let next = path.isEmpty ? nil : model(matching: path)?.url
-        let nextURL = next == selection ? nil : next
-        guard nextURL != comparison else { return }
+    /// Set the reference of the film on screen without writing the film list.
+    private func applyReference(_ next: InferenceSettings?) {
+        guard next != reference else { return }
         if wantedSource == .comparison { showSource(primarySource) }
-        comparison = nextURL
+        reference = next
         dropComparison()
-        Log.model.info("Referenz \(nextURL?.lastPathComponent ?? "-", privacy: .public)")
+        Log.model.info("Referenz \(next?.model.lastPathComponent ?? "-", privacy: .public) · \(next?.codec?.rawValue ?? "-", privacy: .public) · \(next?.cacheTag ?? "-", privacy: .public)")
     }
 
     /// The sidebar line that is selected.
@@ -1048,6 +1048,9 @@ final class Session: ObservableObject {
         guard let comparison else { return nil }
         return library.first { $0.url == comparison }
     }
+
+    /// The same model is main and reference with the same inputs: the upscale is the comparison.
+    var referenceIsCurrent: Bool { reference != nil && reference == currentSettings }
 
     func isActiveModel(_ url: URL) -> Bool {
         guard let selection else { return false }
@@ -1073,6 +1076,31 @@ final class Session: ObservableObject {
     /// The codec automatic would pick now: that of the open film, unknown without one.
     var automaticCodec: SourceCodec { filmCodec ?? .unknown }
 
+    /// The slider of `control` is for a package trained with it.
+    func controlSelectable(_ control: FilmControl) -> Bool { selectedModel?.controls.contains(control) == true }
+
+    /// The slider values `model` is fed: those of the controls it was trained with.
+    private func controls(of model: LibraryModel) -> [FilmControl: Float] {
+        Dictionary(uniqueKeysWithValues: model.controls.map { ($0, controls[$0] ?? 0) })
+    }
+
+    /// The control values fed to the selected package.
+    private func wantedControls() -> [FilmControl: Float] {
+        selectedModel.map { controls(of: $0) } ?? [:]
+    }
+
+    /// Slider of a control, in steps of 0.1. Changes the condition of the loaded package; the frame cache follows.
+    func changeControl(_ control: FilmControl, _ value: Float) {
+        let next = min(max((value * 10).rounded() / 10, 0), control.maximum)
+        guard next != controls[control] ?? 0 else { return }
+        controls[control] = next
+        Log.model.info("\(control.rawValue, privacy: .public) \(next, privacy: .public)")
+        guard conditionSize > 0, controlSelectable(control) else { return }
+        engine.setCondition(activeCodec ?? wantedCodec(), controls: wantedControls())
+        reopenConditionArchives()
+        showCurrent()
+    }
+
     /// The codec actually fed: automatic MPEG-2 uses unknown until that slot has been trained.
     private func wantedCodec() -> SourceCodec {
         let wanted = codecChoice.resolve(film: filmCodec)
@@ -1097,7 +1125,9 @@ final class Session: ObservableObject {
     /// Suffix of the frame cache: the condition of a `-cond` package, then the preprocessing.
     /// Nil for a package without FiLM on an unprocessed film, so older caches keep their names.
     private func conditionTag() -> String? {
-        let condition = conditionSize > 0 ? (activeCodec ?? wantedCodec()).cacheTag : nil
+        let condition = conditionSize > 0
+            ? InferenceSettings.cacheTag(codec: activeCodec ?? wantedCodec(), controls: wantedControls())
+            : nil
         return FrameStore.archiveTag(condition, frameMap, fields: fields)
     }
 
@@ -1128,7 +1158,7 @@ final class Session: ObservableObject {
             if conditionSize > 0, let codec, codec != activeCodec {
                 Log.model.info("Codec \(codec.rawValue, privacy: .public) am selben Paket")
                 activeCodec = codec
-                engine.setCondition(codec)
+                engine.setCondition(codec, controls: wantedControls())
                 reopenConditionArchives()
             }
             return false
@@ -1139,7 +1169,7 @@ final class Session: ObservableObject {
     }
 
     /// Drop and reopen the frame caches after the condition of a loaded `-cond` package changes.
-    /// The model stays; fill and a comparison cache start over, the comparison engine is kept.
+    /// The model stays; fill starts over. The reference is dropped to be opened again: it may now be the same as the main view.
     private func reopenConditionArchives() {
         epoch += 1
         stopPlay(clear: true)
@@ -1149,18 +1179,12 @@ final class Session: ObservableObject {
         resetFillHolds()
         store?.flush()
         store = nil
-        comparisonStore?.flush()
-        comparisonStore = nil
-        comparisonOpened = false
-        comparisonComputing = nil
+        dropComparison()
         hasPicture = false
         milliseconds = nil
         known = Coverage(count: frameCount)
         flushCoverage()
         resetScale()
-        if let codec = activeCodec {
-            comparisonEngine?.setCondition(codec)
-        }
     }
 
     /// End of the line under the picture: the codec for a package with FiLM, empty otherwise.
@@ -1396,14 +1420,21 @@ final class Session: ObservableObject {
     /// The option-click and the context menu of a sidebar line: the reference of the film on screen.
     func toggleComparison(_ url: URL) {
         guard let id = shownFilmID else { return }
-        let path = WhoodeoDB.relativeModelPath(of: url)
-        chooseReference(path: referencePath(for: id) == path ? "" : path, filmID: id)
+        if let reference, Self.samePackage(reference.model, url) {
+            setReference(nil, filmID: id)
+        } else if let model = library.first(where: { Self.samePackage($0.url, url) }) {
+            setReference(settings(of: model), filmID: id)
+        }
     }
 
     /// Training sidebar: the reference of the film on screen, never a global one.
     func setComparison(_ url: URL?) {
         guard let id = shownFilmID else { return }
-        chooseReference(path: url.map { WhoodeoDB.relativeModelPath(of: $0) } ?? "", filmID: id)
+        if let url, let model = library.first(where: { Self.samePackage($0.url, url) }) {
+            setReference(settings(of: model), filmID: id)
+        } else if url == nil {
+            setReference(nil, filmID: id)
+        }
     }
 
     /// Forget the comparison archive and its engine. Frames it stored stay on disk.
@@ -1422,15 +1453,14 @@ final class Session: ObservableObject {
         comparisonError = nil
     }
 
-    /// The package of the comparison line for the codec in force, the same choice the main model follows.
+    /// The archive of the reference: its own model and codec, whatever the main view is set to. Same as the main view: nothing to open.
     private func adoptComparison() {
-        guard !comparisonOpened, let comparison, let facts, let shownFilmID, facts.count > 0,
-              let model = library.first(where: { $0.url == comparison }) else { return }
+        guard !comparisonOpened, let reference, let facts, let shownFilmID, facts.count > 0,
+              let model = library.first(where: { $0.url == reference.model }), !referenceIsCurrent else { return }
         comparisonOpened = true
         let package = model.url
-        guard package != modelURL else { return }
         do {
-            let tag = FrameStore.archiveTag(model.conditionInput ? wantedCodec().cacheTag : nil, frameMap, fields: fields)
+            let tag = FrameStore.archiveTag(reference.cacheTag, frameMap, fields: fields)
             comparisonStore = try FrameStore.open(filmID: shownFilmID, model: package, count: facts.count, condition: tag)
             comparisonPackage = package
         } catch {
@@ -1454,8 +1484,7 @@ final class Session: ObservableObject {
             comparisonLoading = true
             Log.model.info("Vergleich lädt \(package.lastPathComponent, privacy: .public)")
             engine.openFilm(facts.url, filmID: shownFilmID, map: frameMap, fields: fields) { _ in }
-            let codec = activeCodec ?? wantedCodec()
-            engine.openModel(package, condition: codec) { [weak self] result in
+            engine.openModel(package, condition: reference?.codec, controls: reference?.controls ?? [:]) { [weak self] result in
                 Task { @MainActor in
                     guard let self, token == self.comparisonEpoch else { return }
                     self.comparisonLoading = false
@@ -1511,7 +1540,7 @@ final class Session: ObservableObject {
         releaseArchive()
         modelLoad += 1
         let token = modelLoad
-        engine.openModel(url, condition: codec) { [weak self] result in
+        engine.openModel(url, condition: codec, controls: wantedControls()) { [weak self] result in
             Task { @MainActor in
                 guard let self, token == self.modelLoad else { return }
                 self.applyModel(result)
@@ -1527,7 +1556,7 @@ final class Session: ObservableObject {
             if info.takesCondition {
                 let codec = activeCodec ?? wantedCodec()
                 activeCodec = codec
-                engine.setCondition(codec)
+                engine.setCondition(codec, controls: wantedControls())
                 Log.model.info("Modell \(self.modelURL?.lastPathComponent ?? "", privacy: .public) · Codec \(codec.rawValue, privacy: .public) · Wahl \(self.codecChoice.rawValue, privacy: .public) · Film \(self.filmCodec?.rawValue ?? "-", privacy: .public)")
             } else {
                 activeCodec = nil

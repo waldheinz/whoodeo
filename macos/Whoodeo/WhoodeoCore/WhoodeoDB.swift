@@ -44,16 +44,7 @@ nonisolated final class WhoodeoDB: Sendable {
         config.journalMode = .wal
         let pool = try DatabasePool(path: url.path, configuration: config)
         if try pool.read({ try Int.fetchOne($0, sql: "PRAGMA user_version") ?? 0 }) < schemaVersion {
-            // Foreign keys stay off while a table is rebuilt: dropping `source_masters` would cascade into
-            // `source_variants`. Everything still runs in one transaction.
-            try pool.writeWithoutTransaction { db in
-                try db.execute(sql: "PRAGMA foreign_keys = OFF")
-                defer { try? db.execute(sql: "PRAGMA foreign_keys = ON") }
-                try db.inTransaction {
-                    try migrate(db)
-                    return .commit
-                }
-            }
+            try pool.write { try migrate($0) }
         }
         // Display names came later: one column, added once.
         if try !pool.read({ try Row.fetchAll($0, sql: "PRAGMA table_info(runs)").contains { $0["name"] == "label" } }) {
@@ -334,7 +325,6 @@ nonisolated final class WhoodeoDB: Sendable {
                 train: train,
                 val: val,
                 masters: try count("source_masters"),
-                variants: try count("source_variants"),
                 runs: try count("runs"),
                 checkpoints: try count("checkpoints"),
                 cacheFiles: try count("cache_files")
@@ -427,66 +417,20 @@ nonisolated final class WhoodeoDB: Sendable {
         return sizes
     }
 
-    struct PresetSummary {
-        var name: String
-        var codec: String
-        var num: Int
-        var den: Int
-        var enabled: Bool
-        var description: String
-        var clips: Int
-        var frames: Int
-    }
-
-    /// Every preset with its clip count and the master frames its clips cover.
-    func presetSummaries() throws -> [PresetSummary] {
-        try pool.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT p.name, p.codec, p.frame_ratio_num, p.frame_ratio_den, p.enabled, p.description,
-                       COUNT(v.id) AS clips, COALESCE(SUM(v.frame_count), 0) AS frames
-                FROM degrade_presets p LEFT JOIN source_variants v ON v.preset = p.name
-                GROUP BY p.name ORDER BY p.name
-                """).map {
-                PresetSummary(
-                    name: $0["name"], codec: $0["codec"], num: $0["frame_ratio_num"], den: $0["frame_ratio_den"],
-                    enabled: ($0["enabled"] as Int) != 0, description: $0["description"],
-                    clips: $0["clips"], frames: $0["frames"]
-                )
-            }
-        }
-    }
-
-    /// Frames of all masters of enabled sources (each rung and each piece counts).
-    func masterFrameTotal() throws -> Int {
-        try pool.read {
-            try Int.fetchOne($0, sql: """
-                SELECT COALESCE(SUM(m.frame_count), 0) FROM source_masters m JOIN sources s ON s.id = m.source_id WHERE s.enabled = 1
-                """) ?? 0
-        }
-    }
-
-    func trainingPairs(split: String, rungs: [String], presets: [String]) throws -> [TrainingPair] {
+    func trainingMasters(split: String, rungs: [String]) throws -> [TrainingMaster] {
         var sql = """
-            SELECT s.id AS source_id, s.name, m.frame_count AS frames, s.split, m.rung, m.rel_path AS orig_rel_path, m.width, m.height,
-                   v.preset, p.codec, p.frame_ratio_num, p.frame_ratio_den, v.rel_path AS low_rel_path,
-                   v.start_frame, v.frame_count
+            SELECT s.id AS source_id, s.name, s.split, m.rung, m.rel_path, m.width, m.height, m.frame_count
             FROM sources s
             JOIN source_masters m ON m.source_id = s.id
-            JOIN source_variants v ON v.master_id = m.id
-            JOIN degrade_presets p ON p.name = v.preset
-            WHERE s.enabled = 1 AND v.enabled = 1 AND p.enabled = 1 AND s.split = ?
+            WHERE s.enabled = 1 AND s.split = ?
             """
         var arguments: StatementArguments = [split]
         if !rungs.isEmpty {
             sql += " AND m.rung IN (\(databaseQuestionMarks(count: rungs.count)))"
             arguments += StatementArguments(rungs)
         }
-        if !presets.isEmpty {
-            sql += Self.presetFilterSQL(count: presets.count)
-            arguments += StatementArguments(presets)
-        }
-        sql += " ORDER BY s.name, m.rung, v.preset, v.start_frame"
-        return try pool.read { [sql, arguments] in try TrainingPair.fetchAll($0, sql: sql, arguments: arguments) }
+        sql += " ORDER BY s.name, m.rung, m.start_frame"
+        return try pool.read { [sql, arguments] in try TrainingMaster.fetchAll($0, sql: sql, arguments: arguments) }
     }
 
     // MARK: Training writes
@@ -517,7 +461,7 @@ nonisolated final class WhoodeoDB: Sendable {
     }
 
     /// Inserts a run and attaches the sources the dataset would actually load
-    /// (enabled, with a matching master/variant for the config's rungs and presets).
+    /// (enabled, with a master in the config's rungs).
     static func insertRun(
         _ db: Database, name: String, parentCheckpointID: Int?, channels: Int, blocksJSON: String, dtype: String,
         cropSize: Int?, configJSON: String, status: String, startedAt: String, notes: String?, label: String? = nil
@@ -533,26 +477,20 @@ nonisolated final class WhoodeoDB: Sendable {
         return id
     }
 
-    /// Same filters as `trainingPairs`: enabled sources that have a variant for the chosen presets and rungs.
+    /// Same filter as `trainingMasters`: enabled sources with a master in the run's rungs.
     static func attachRunSources(_ db: Database, runID: Int, configJSON: String) throws {
-        let (rungs, presets) = trainingFilters(from: configJSON)
+        let rungs = trainingRungs(from: configJSON)
         var sql = """
             INSERT OR IGNORE INTO run_sources(run_id, source_id, split)
             SELECT DISTINCT ?, s.id, s.split
             FROM sources s
             JOIN source_masters m ON m.source_id = s.id
-            JOIN source_variants v ON v.master_id = m.id
-            JOIN degrade_presets p ON p.name = v.preset
-            WHERE s.enabled = 1 AND v.enabled = 1 AND p.enabled = 1
+            WHERE s.enabled = 1
             """
         var arguments: StatementArguments = [runID]
         if !rungs.isEmpty {
             sql += " AND m.rung IN (\(databaseQuestionMarks(count: rungs.count)))"
             arguments += StatementArguments(rungs)
-        }
-        if !presets.isEmpty {
-            sql += Self.presetFilterSQL(count: presets.count)
-            arguments += StatementArguments(presets)
         }
         try db.execute(sql: sql, arguments: arguments)
     }
@@ -564,26 +502,18 @@ nonisolated final class WhoodeoDB: Sendable {
         }
     }
 
-    /// `rungs` and `presets` from `runs.config_json`. Empty means every rung or preset.
-    /// Preset names may be glob patterns (`blend-mpeg4-*`); a plain name matches only itself.
-    static func presetFilterSQL(count: Int) -> String {
-        " AND (" + Array(repeating: "v.preset GLOB ?", count: count).joined(separator: " OR ") + ")"
-    }
-
-    static func trainingFilters(from configJSON: String) -> (rungs: [String], presets: [String]) {
+    /// `rungs` from `runs.config_json`. Empty means every rung.
+    static func trainingRungs(from configJSON: String) -> [String] {
         guard let data = configJSON.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return ([], []) }
-        func strings(_ key: String) -> [String] {
-            if let values = object[key] as? [String] {
-                return values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            }
-            if let text = object[key] as? String {
-                return TrainConfig.intList(text)
-            }
-            return []
+        else { return [] }
+        if let values = object["rungs"] as? [String] {
+            return values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         }
-        return (strings("rungs"), strings("presets"))
+        if let text = object["rungs"] as? String {
+            return TrainConfig.intList(text)
+        }
+        return []
     }
 
     /// Resume may change `.always` parameters; the run keeps the latest config.
@@ -750,11 +680,12 @@ nonisolated final class WhoodeoDB: Sendable {
         }
         if removeFiles {
             try ValPreview.removeAll(runName: run.name)
-            // train.log from the app, then the run folder once it is empty.
+            // train.log from the app and the degrade copy, then the run folder once it is empty.
             if !run.name.isEmpty, !run.name.contains("/"), !run.name.hasPrefix(".") {
                 let folder = WhoodeoPaths.modelsDirectory.appendingPathComponent(run.name, isDirectory: true)
                 let fm = FileManager.default
                 try? fm.removeItem(at: folder.appendingPathComponent("train.log"))
+                try? fm.removeItem(at: folder.appendingPathComponent("degrade.json"))
                 try? fm.removeItem(at: folder.appendingPathComponent(".DS_Store"))
                 if let rest = try? fm.contentsOfDirectory(atPath: folder.path), rest.isEmpty {
                     try? fm.removeItem(at: folder)
@@ -781,89 +712,18 @@ nonisolated final class WhoodeoDB: Sendable {
     static let pieceRungJSON = "{\"name\":\"1080\",\"piece_frames\":6000}"
     static let defaultRungsJSON = "[{\"name\":\"720\",\"pixels\":921600},{\"name\":\"480\",\"pixels\":409920},\(pieceRungJSON)]"
 
-    /// Creates schema 5 on a new database, or upgrades schema 3 or 4 once (`migrateV3toV4`, `migrateV4toV5`).
+    /// Creates schema 5 on a new database. An older version is refused; a database that still has the tables of the
+    /// precomputed lows (`degrade_presets`, `source_variants`) keeps them, nothing reads them any more.
     private static func migrate(_ db: Database) throws {
         let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         guard version < schemaVersion else { return }
-        switch version {
-        case 0:
-            try createSchema(db)
-            try setSetting(db, defaultRungsJSON, forKey: "rungs")
-        case 3:
-            try migrateV3toV4(db)
-            try migrateV4toV5(db)
-        case 4:
-            try migrateV4toV5(db)
-        default:
-            throw WhoodeoDBError("Datenbank-Version \(version) wird nicht mehr migriert, erwartet 0, 3 oder 4")
+        guard version == 0 else {
+            throw WhoodeoDBError("Datenbank-Version \(version) wird nicht mehr migriert, erwartet 0 oder \(schemaVersion)")
         }
+        try createSchema(db)
+        try setSetting(db, defaultRungsJSON, forKey: "rungs")
         try setSetting(db, String(schemaVersion), forKey: "schema_version")
-        if try Self.setting(db, "clip_frames") == nil {
-            try setSetting(db, String(defaultClipFrames), forKey: "clip_frames")
-        }
         try db.execute(sql: "PRAGMA user_version = \(schemaVersion)")
-    }
-
-    /// Master frames per low clip (5 min at 60p, a multiple of 12 so a clip starts on a full frame pair).
-    static let defaultClipFrames = 18000
-
-    /// Low clips: a variant covers master frames [start_frame, start_frame + frame_count).
-    /// A schema-3 low covers its whole master. Presets keep name, codec, recipe, ratio, and a description.
-    private static func migrateV3toV4(_ db: Database) throws {
-        try db.execute(sql: """
-            ALTER TABLE degrade_presets DROP COLUMN scale;
-            ALTER TABLE degrade_presets DROP COLUMN scale_flags;
-            ALTER TABLE degrade_presets DROP COLUMN pix_fmt;
-            ALTER TABLE degrade_presets RENAME COLUMN notes TO description;
-            UPDATE degrade_presets SET description = '' WHERE description IS NULL;
-            CREATE TABLE source_variants_new (
-                id INTEGER PRIMARY KEY,
-                master_id INTEGER NOT NULL REFERENCES source_masters(id) ON DELETE CASCADE,
-                preset TEXT NOT NULL REFERENCES degrade_presets(name),
-                start_frame INTEGER NOT NULL CHECK(start_frame >= 0),
-                frame_count INTEGER NOT NULL CHECK(frame_count > 0),
-                rel_path TEXT NOT NULL UNIQUE,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                UNIQUE(master_id, preset, start_frame)
-            );
-            INSERT INTO source_variants_new(id, master_id, preset, start_frame, frame_count, rel_path, enabled)
-            SELECT v.id, v.master_id, v.preset, 0, s.frames, v.rel_path, v.enabled
-            FROM source_variants v
-            JOIN source_masters m ON m.id = v.master_id
-            JOIN sources s ON s.id = m.source_id;
-            DROP TABLE source_variants;
-            ALTER TABLE source_variants_new RENAME TO source_variants;
-            CREATE INDEX source_variants_preset ON source_variants(preset);
-            """)
-    }
-
-    /// A master is a stretch of its source: `start_frame` and `frame_count` in source frames. Old masters are whole
-    /// films (start 0, `sources.frames`). The `1080` rung (half the source size, pieces of `piece_frames`) joins
-    /// `settings.rungs`; a piece is written by `whoodeo-make-low` when a clip of it is first needed.
-    /// Variants keep pointing at the master by id, and their `start_frame` counts inside the master file.
-    private static func migrateV4toV5(_ db: Database) throws {
-        try db.execute(sql: """
-            CREATE TABLE source_masters_new (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                rung TEXT NOT NULL,
-                start_frame INTEGER NOT NULL DEFAULT 0 CHECK(start_frame >= 0),
-                frame_count INTEGER NOT NULL CHECK(frame_count > 0),
-                rel_path TEXT NOT NULL UNIQUE,
-                width INTEGER NOT NULL,
-                height INTEGER NOT NULL,
-                UNIQUE(source_id, rung, start_frame)
-            );
-            INSERT INTO source_masters_new(id, source_id, rung, start_frame, frame_count, rel_path, width, height)
-            SELECT m.id, m.source_id, m.rung, 0, s.frames, m.rel_path, m.width, m.height
-            FROM source_masters m JOIN sources s ON s.id = m.source_id;
-            DROP TABLE source_masters;
-            ALTER TABLE source_masters_new RENAME TO source_masters;
-            UPDATE settings SET value = json_insert(value, '$[#]', json('\(pieceRungJSON)'))
-            WHERE key = 'rungs' AND json_valid(value) AND value NOT LIKE '%"1080"%';
-            """)
-        let broken = try Row.fetchAll(db, sql: "PRAGMA foreign_key_check(source_variants)")
-        if !broken.isEmpty { throw WhoodeoDBError("Migration auf Schema 5: \(broken.count) Fremdschlüssel-Fehler") }
     }
 
     private static func createSchema(_ db: Database) throws {
@@ -871,15 +731,6 @@ nonisolated final class WhoodeoDB: Sendable {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS degrade_presets (
-                name TEXT PRIMARY KEY,
-                codec TEXT NOT NULL,
-                ffmpeg_args TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                enabled INTEGER NOT NULL DEFAULT 1,
-                frame_ratio_num INTEGER NOT NULL DEFAULT 1 CHECK(frame_ratio_num > 0),
-                frame_ratio_den INTEGER NOT NULL DEFAULT 1 CHECK(frame_ratio_den > 0)
             );
             CREATE TABLE IF NOT EXISTS sources (
                 id INTEGER PRIMARY KEY,
@@ -902,17 +753,6 @@ nonisolated final class WhoodeoDB: Sendable {
                 height INTEGER NOT NULL,
                 UNIQUE(source_id, rung, start_frame)
             );
-            CREATE TABLE IF NOT EXISTS source_variants (
-                id INTEGER PRIMARY KEY,
-                master_id INTEGER NOT NULL REFERENCES source_masters(id) ON DELETE CASCADE,
-                preset TEXT NOT NULL REFERENCES degrade_presets(name),
-                start_frame INTEGER NOT NULL CHECK(start_frame >= 0),
-                frame_count INTEGER NOT NULL CHECK(frame_count > 0),
-                rel_path TEXT NOT NULL UNIQUE,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                UNIQUE(master_id, preset, start_frame)
-            );
-            CREATE INDEX IF NOT EXISTS source_variants_preset ON source_variants(preset);
             CREATE TABLE IF NOT EXISTS runs (
                 id INTEGER PRIMARY KEY,
                 name TEXT UNIQUE NOT NULL,

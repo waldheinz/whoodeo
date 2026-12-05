@@ -16,6 +16,8 @@ nonisolated final class MLXAlignModel {
         var activation: String
         var in_frames: Int
         var condition_size: Int
+        /// The `FilmControl`s (by name) the net was trained with; missing: none.
+        var controls: [String]?
         var encoder_blocks: [Int]
         var blocks: Int
         var block_widths: [Int]

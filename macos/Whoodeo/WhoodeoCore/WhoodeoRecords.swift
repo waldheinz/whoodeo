@@ -62,7 +62,6 @@ nonisolated struct DatabaseCounts: Sendable {
     var train: Int
     var val: Int
     var masters: Int
-    var variants: Int
     var runs: Int
     var checkpoints: Int
     var cacheFiles: Int
@@ -76,33 +75,16 @@ nonisolated struct MetricPoint: Equatable, Sendable {
     var recordedAt: String
 }
 
-nonisolated struct TrainingPair: Equatable, Sendable {
+/// One master file (a whole film or one piece of it) at one rung, the source of on-the-fly training samples.
+nonisolated struct TrainingMaster: Equatable, Sendable {
     var sourceID: Int
     var name: String
-    /// Frames of the master file (a whole film, or one piece of it).
-    var frames: Int
     var split: String
     var rung: String
-    var origRelPath: String
+    var relPath: String
     var width: Int
     var height: Int
-    var preset: String
-    var codec: String
-    /// Low frame k trains against master frame `(k * frameRatioNum + frameRatioDen / 2) / frameRatioDen`.
-    var frameRatioNum: Int = 1
-    var frameRatioDen: Int = 1
-    var lowRelPath: String
-    /// The low clip covers frames `startFrame ..< startFrame + frameCount` of the master file.
-    var startFrame: Int = 0
-    var frameCount: Int = 0
-
-    /// Frames the low file has.
-    var lowFrames: Int { frameCount * frameRatioDen / frameRatioNum }
-
-    /// Master file frame that is the target of low frame `lowIndex` of this clip.
-    func masterIndex(lowIndex: Int) -> Int {
-        startFrame + (lowIndex * frameRatioNum + frameRatioDen / 2) / frameRatioDen
-    }
+    var frames: Int
 }
 
 nonisolated extension RunRecord: FetchableRecord {
@@ -153,14 +135,11 @@ nonisolated extension MetricPoint: FetchableRecord {
     }
 }
 
-nonisolated extension TrainingPair: FetchableRecord {
+nonisolated extension TrainingMaster: FetchableRecord {
     init(row: Row) {
         self.init(
-            sourceID: row["source_id"], name: row["name"], frames: row["frames"], split: row["split"],
-            rung: row["rung"], origRelPath: row["orig_rel_path"], width: row["width"], height: row["height"],
-            preset: row["preset"], codec: row["codec"],
-            frameRatioNum: row["frame_ratio_num"] ?? 1, frameRatioDen: row["frame_ratio_den"] ?? 1,
-            lowRelPath: row["low_rel_path"], startFrame: row["start_frame"], frameCount: row["frame_count"]
+            sourceID: row["source_id"], name: row["name"], split: row["split"], rung: row["rung"],
+            relPath: row["rel_path"], width: row["width"], height: row["height"], frames: row["frame_count"]
         )
     }
 }

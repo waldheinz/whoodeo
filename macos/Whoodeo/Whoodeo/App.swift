@@ -304,7 +304,7 @@ nonisolated enum CLI {
         let (package, codec) = resolvePackage(paths[0], choice: choice ?? .auto, film: probe.facts)
         let predictor = try Predictor(url: package)
         if predictor.info.takesCondition {
-            predictor.setCondition(codec ?? .unknown)
+            predictor.setCondition(codec ?? .unknown, controls: [:])
         }
         var preprocess = FilmLibrary.load().films.first { $0.path == video.path }?.preprocess ?? .none
         if let timing { preprocess.timing = timing }
@@ -360,7 +360,7 @@ nonisolated enum CLI {
         }
         let predictor = try Predictor(url: modelURL)
         if predictor.info.takesCondition {
-            predictor.setCondition(sourceCodec ?? .unknown)
+            predictor.setCondition(sourceCodec ?? .unknown, controls: [:])
         }
         let id = try FilmLibrary.mutate { list in
             let id = try FilmLibrary.insert(video, into: &list)

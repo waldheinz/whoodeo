@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// Wall-clock breakdown of one validation, in seconds. Decode is filled while the frames are loaded.
 enum ValClock {
     nonisolated(unsafe) static var decodeMaster = 0.0
-    nonisolated(unsafe) static var decodeLow = 0.0
+    nonisolated(unsafe) static var degrade = 0.0
     nonisolated(unsafe) static var preprocess = 0.0
     nonisolated(unsafe) static var loadWall = 0.0
     nonisolated(unsafe) static var forward = 0.0
@@ -20,7 +20,7 @@ enum ValClock {
 
     static func reset() {
         decodeMaster = 0
-        decodeLow = 0
+        degrade = 0
         preprocess = 0
         loadWall = 0
         resetCompute()
@@ -38,8 +38,8 @@ enum ValClock {
     static func log(samples: Int, wall: Double) {
         func t(_ value: Double) -> String { String(format: "%.2f", value) }
         var line = "val zeit \(t(wall))s  \(samples) Samples"
-        if loadWall > 0 || decodeMaster + decodeLow + preprocess > 0 {
-            line += "  laden \(t(loadWall))s (master \(t(decodeMaster)) low \(t(decodeLow)) vorverarb \(t(preprocess)))"
+        if loadWall > 0 || decodeMaster + degrade + preprocess > 0 {
+            line += "  laden \(t(loadWall))s (master \(t(decodeMaster)) degradieren \(t(degrade)) vorverarb \(t(preprocess)))"
         }
         line += "  forward \(t(forward))s  loss \(t(loss))s (oklab/ms-ssim \(t(oklab)) vgg \(t(vgg)))  bilder \(t(images))s"
         if cache > 0 { line += "  cache \(t(cache))s" }
@@ -70,6 +70,7 @@ enum ValPreview {
         /// Center low frame of `low`, when it differs from `frame` (frame ratio not 1/1).
         var lowFrame: Int?
         var rung: String
+        /// Degradation of the input: recipe and drawn values (older runs: the preset name).
         var preset: String
         /// Scores of the first output.
         var psnr: Double?
@@ -301,7 +302,7 @@ enum ValPreview {
         let info = sample.meta
         let row = Sample(
             index: index, name: info.name, frame: info.frame,
-            lowFrame: info.lowFrame == info.frame ? nil : info.lowFrame, rung: info.rung, preset: info.preset,
+            lowFrame: nil, rung: info.rung, preset: info.degrade,
             psnr: psnr[0], ssim: ssim[0], outputs: outputs > 1 ? outputs : nil,
             psnrB: outputs > 1 ? psnr[1] : nil, ssimB: outputs > 1 ? ssim[1] : nil
         )

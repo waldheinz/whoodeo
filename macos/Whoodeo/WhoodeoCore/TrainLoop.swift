@@ -7,24 +7,25 @@ enum TrainLoop {
     @discardableResult
     static func run(db: WhoodeoDB, config raw: TrainConfig, resumeID: Int? = nil) throws -> TrainResult {
         var config = try raw.validated()
-        var storedJSON = config.configJSON
+        config.degrade = try DegradeConfig.install(path: config.degrade, runName: config.name)
         // Freed buffers held for reuse, not the training working set.
         // Default 32 GB; the CLI may already have changed `trainLimit` via --cache-gb.
         MLXCache.useTrainLimit()
         seed(config.seed)
 
         var trainData = try TrainDataset(db: db, split: "train", config: config, seed: config.seed)
+        config.rungs = trainData.rungNames
+        var storedJSON = config.configJSON
         var valConfig = config
         valConfig.cropSize = nil
-        valConfig.presets = config.resolvedValPresets
         let valData = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
         var prefetch: TrainPrefetcher?
         if config.workers > 0 {
             prefetch = trainData.prefetcher(workers: config.workers, batch: config.batch)
-            fputs("prefetch \(config.workers) Worker, Fast-Seek\n", stderr)
+            fputs("prefetch \(config.workers) Worker, Degradierung on the fly (\(config.degrade))\n", stderr)
         } else {
             prefetch = nil
-            fputs("prefetch aus, Fast-Seek\n", stderr)
+            fputs("prefetch aus, Degradierung on the fly (\(config.degrade))\n", stderr)
         }
         defer { prefetch?.cancel() }
 
@@ -203,10 +204,12 @@ enum TrainLoop {
                 optimizer.learningRate = config.learningRate(at: step)
             }
             var batches: [MLXArray] = []
+            let tData = Date()
             for _ in 0..<config.gradAccum {
                 let data = try prefetch?.next() ?? trainData.batch(config.batch)
                 batches += [data.low, data.high, data.condition]
             }
+            let dataWait = Date().timeIntervalSince(tData)
             let (stepFunction, layout) = stepFunctions[ganWeight] ?? {
                 let layout = StepLayout()
                 let f = trainStep(
@@ -239,6 +242,7 @@ enum TrainLoop {
             lastTrain = accumScalars.filter { $0.key != "objective" }
             let elapsed = Date().timeIntervalSince(t0)
             lastTrain["seconds"] = Float(elapsed)
+            lastTrain["data_wait"] = Float(dataWait)
             lastTrain["lr"] = optimizer.learningRate
             if config.trainSpynet {
                 lastTrain["spynet_lr"] = optimizer.learningRate * config.spynetLrScale
@@ -255,7 +259,7 @@ enum TrainLoop {
                 ] {
                     if let value = lastTrain[key] { line += String(format: "  %@ %.4f", label, value) }
                 }
-                line += String(format: "  %.2fs  ", elapsed) + memoryText(lastTrain) + "\n"
+                line += String(format: "  %.2fs (Daten %.2fs)  ", elapsed, dataWait) + memoryText(lastTrain) + "\n"
                 fputs(line, stderr)
             }
 
@@ -296,13 +300,14 @@ enum TrainLoop {
                     pause: TrainSignals.stopRequested && !atEnd && !requested,
                     visible: requested ? true : nil
                 )
-                // Regular and requested checkpoints: pick up clips make-low has added. Val stays fixed.
-                if !atEnd, !TrainSignals.stopRequested, doSave || requested {
-                    refreshTrainingData(
-                        db: db, runID: runID, config: config, step: step,
-                        trainData: &trainData, prefetch: &prefetch
-                    )
-                }
+            }
+            // After a validation, or a checkpoint that is not also a val step: pick up masters
+            // added since (make-low). The val set stays the one from the start.
+            if !atEnd, !TrainSignals.stopRequested, doVal || doSave || requested {
+                refreshTrainingData(
+                    db: db, runID: runID, config: config, step: step,
+                    trainData: &trainData, prefetch: &prefetch
+                )
             }
             ran = step
             if atEnd {
@@ -450,7 +455,8 @@ enum TrainLoop {
         String(format: "mem %.1f/%.1f/%.1f GB", values["mem_active"] ?? 0, values["mem_cache"] ?? 0, values["mem_peak"] ?? 0)
     }
 
-    /// Reloads the training catalog after a checkpoint. A failure keeps the previous data and does not stop the run.
+    /// Reloads the training catalog after a validation (same filters as at the start, including the window
+    /// length). A failure keeps the previous data and does not stop the run. The val set is not rebuilt.
     /// The new sampler starts from `seed + step` so the first clips are not immediately repeated; resume still
     /// opens with the original seed, as before.
     private static func refreshTrainingData(
@@ -459,7 +465,7 @@ enum TrainLoop {
     ) {
         do {
             try db.attachRunSources(runID: runID, configJSON: config.configJSON)
-            let previous = trainData.count
+            let previous = trainData
             let fresh = try TrainDataset(
                 db: db, split: "train", config: config, seed: config.seed &+ UInt64(step), log: false
             )
@@ -470,8 +476,8 @@ enum TrainLoop {
             trainData = fresh
             prefetch = next
             old?.cancel()
-            if fresh.count != previous {
-                fputs("Daten neu: \(previous) → \(fresh.count) Schnipsel\n", stderr)
+            if let line = fresh.changeLog(since: previous) {
+                fputs(line + "\n", stderr)
             }
         } catch {
             fputs("Warnung: Trainingsdaten nicht aktualisiert: \(error.localizedDescription)\n", stderr)

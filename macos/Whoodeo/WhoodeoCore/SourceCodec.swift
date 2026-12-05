@@ -19,11 +19,14 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Condition vector of `size` (codec slots, then reserve zeros).
-    func vector(size: Int) -> [Float] {
+    /// Condition vector of `size`: codec slots, the slot of every control (`value / maximum`, clamped), then reserve zeros.
+    func vector(size: Int, controls: [FilmControl: Float]) -> [Float] {
         var values = [Float](repeating: 0, count: max(size, 0))
         if self != .unknown, let index = Self.slots.firstIndex(of: self), index < values.count {
             values[index] = 1
+        }
+        for (control, value) in controls where control.slot < values.count {
+            values[control.slot] = min(max(value, 0), control.maximum) / control.maximum
         }
         return values
     }
@@ -42,6 +45,36 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
         case "mpeg4", "msmpeg4v1", "msmpeg4v2", "msmpeg4v3", "msmpeg4": .mpeg4
         case "mpeg1video", "mpeg2video": .mpeg2
         default: .unknown
+        }
+    }
+}
+
+/// A FiLM input behind the codec slots that the app sets with a slider. In training the degradation draws its value
+/// (`DegradePlan.controls`), so a net trained with it lists it in `controls` of its config.
+nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
+    /// How much blur the low got (Gaussian sigma in half-size pixels), the net undoes that much: sharpens.
+    case sharpness
+    /// How much edge enhancement the low got (unsharp mask amount), the net takes its halos out.
+    case halo
+
+    var id: String { rawValue }
+
+    /// The controls of a config's `controls` list; unknown names are dropped.
+    static func named(_ names: [String]?) -> [FilmControl] { (names ?? []).compactMap(FilmControl.init(rawValue:)) }
+
+    var slot: Int { self == .sharpness ? 3 : 4 }
+    /// Value at slot value 1; more is clamped.
+    var maximum: Float { self == .sharpness ? 2 : 1.5 }
+    var title: String { self == .sharpness ? "Schärfe" : "Halo entfernen" }
+    /// Letter of the frame cache suffix: `s12` is sharpness 1.2.
+    var letter: String { self == .sharpness ? "s" : "h" }
+
+    var help: String {
+        switch self {
+        case .sharpness:
+            "Wie viel das Modell schärfen soll. 0 entfernt nur Kompressionsartefakte, höhere Werte machen das Bild zusätzlich schärfer (Weichzeichner-Sigma 0 bis 2, das das Modell rückgängig macht). Wirkt nach dem Loslassen."
+        case .halo:
+            "Wie stark das Modell Kantenanhebung (dunkle und helle Säume an Kanten durch Nachschärfen) herausnehmen soll. 0 lässt sie, höhere Werte entfernen mehr. Wirkt nach dem Loslassen."
         }
     }
 }

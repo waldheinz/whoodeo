@@ -14,8 +14,12 @@ nonisolated struct OpenFilm: Codable, Identifiable, Hashable, Sendable {
     /// Relative path of this film's upscale model under Models/. Empty means no upscaler.
     /// Nil in lists from before the per-film model means not yet chosen.
     var upscaler: String?
-    /// Relative path of this film's comparison model under Models/. Empty or nil means none.
+    /// Relative path of this film's reference model under Models/. Empty or nil means none.
     var reference: String?
+    /// The codec the reference was set with, see `InferenceSettings`. Nil for a package without FiLM or from before it was stored.
+    var referenceCodec: String?
+    /// The control values (`FilmControl` name to value) the reference was set with. Nil for a package without controls.
+    var referenceControls: [String: Float]?
     /// The part of the film to compute and export. Nil means the whole film.
     var range: FilmRange?
     /// Share of the range (or the whole film) already in the archive, 0…1. Nil until it was known once.
@@ -117,9 +121,11 @@ nonisolated enum FilmLibrary {
         list.films[index].upscaler = upscaler
     }
 
-    static func remember(_ id: String, reference: String, in list: inout FilmList) {
+    static func remember(_ id: String, reference: String, codec: String?, controls: [String: Float]?, in list: inout FilmList) {
         guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
         list.films[index].reference = reference
+        list.films[index].referenceCodec = codec
+        list.films[index].referenceControls = controls
     }
 
     static func remember(_ id: String, range: FilmRange?, in list: inout FilmList) {

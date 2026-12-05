@@ -16,6 +16,8 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
     var tint: LibraryTint
     /// A FiLM model: the codec condition vector is an input (`…-cond`).
     var conditionInput: Bool = false
+    /// The controls the FiLM was trained with: the app offers a slider for each.
+    var controls: [FilmControl] = []
     var checkpointID: Int? = nil
     var runName: String? = nil
     var step: Int? = nil
@@ -82,7 +84,7 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
             detail += " ·\(origin)"
         }
         if (config.conditionSize ?? 0) > 0 {
-            detail += " · Codec-Bedingung"
+            detail += config.controls.isEmpty ? " · Codec-Bedingung" : " · Codec-Bedingung mit \(config.controls.count) Reglern"
         }
         return LibraryModel(
             url: url,
@@ -91,6 +93,7 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
             symbol: "arrow.up.left.and.arrow.down.right",
             tint: .orange,
             conditionInput: (config.conditionSize ?? 0) > 0,
+            controls: FilmControl.named(config.controls),
             checkpointID: checkpoint.id,
             runName: checkpoint.runName,
             step: checkpoint.step,
@@ -104,6 +107,7 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
         var inFrames: Int?
         var outFrames: Int?
         var conditionSize: Int?
+        var controls: [String] = []
     }
 
     private static func config(_ json: String) -> ConfigBits {
@@ -115,7 +119,8 @@ nonisolated struct LibraryModel: Identifiable, Hashable {
             blocks: object["blocks"] as? Int,
             inFrames: object["in_frames"] as? Int,
             outFrames: object["out_frames"] as? Int,
-            conditionSize: object["condition_size"] as? Int
+            conditionSize: object["condition_size"] as? Int,
+            controls: object["controls"] as? [String] ?? []
         )
     }
 
