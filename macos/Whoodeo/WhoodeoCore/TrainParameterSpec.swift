@@ -156,7 +156,28 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             }
         ),
         stringList("rungs", "rungs", .data, .always, "Stufen",
-                   "Eingangs-Auflösungen, z. B. 480,720", \.rungs),
+                   "Eingangs-Auflösungen, z. B. 480,720; leer = alle Stufen im Katalog", \.rungs),
+        TrainParameterSpec(
+            key: "rung_weights", flag: "rung-weights", section: .data, scope: .always, label: "Stufen-Gewichte",
+            help: "Zieh-Gewichte je Stufe, z. B. 480:1,720:1,1080:2; fehlende Stufen Gewicht 1, leer = alle gleich",
+            kind: .list,
+            read: { config in
+                config.rungWeights.keys.sorted().map { "\($0):\(config.rungWeights[$0]!)" }.joined(separator: ",")
+            },
+            write: { config, text in config.rungWeights = try TrainConfig.weightMap(text) },
+            json: { $0.rungWeights },
+            readJSON: { config, any in
+                if let text = any as? String {
+                    if let values = try? TrainConfig.weightMap(text) { config.rungWeights = values }
+                } else if let object = any as? [String: Any] {
+                    var values: [String: Int] = [:]
+                    for (name, raw) in object {
+                        if let weight = intValue(raw), weight >= 1 { values[name] = weight }
+                    }
+                    config.rungWeights = values
+                }
+            }
+        ),
         stringList("presets", "presets", .data, .always, "Presets",
                    "Degradations-Presets nach Name (auch mit *), leer = alle; whoodeo-train presets listet sie", \.presets),
         stringList("val_presets", "val-presets", .data, .always, "Val-Presets",
@@ -378,6 +399,8 @@ nonisolated extension TrainConfig {
             if let value = object["decay_start"], let start = TrainParameterSpec.intValue(value) {
                 decayStart = start
             }
+            // Older runs stored no rungs key; they trained on 480 and 720, the former default.
+            if object["rungs"] == nil { rungs = ["480", "720"] }
         }
     }
 

@@ -23,17 +23,18 @@ struct TrainSample {
 
 /// Reads orig/low clip pairs from the catalog database, cuts 3-frame crops, and
 /// builds batches in the same [0, 1] NHWC layout as inference. A sample picks a
-/// preset uniformly, then a clip of that preset weighted by its frames.
+/// rung (uniform, or by `--rung-weights`), then a preset of that rung uniformly,
+/// then a clip of that preset weighted by its frames.
 final class TrainDataset {
     let split: String
     let config: TrainConfig
     private let root: URL
-    private let groups: [PresetGroup]
+    private let rungGroups: [RungGroup]
     private let seed: UInt64
     private let unknownChance: Float
     private var syncCursor: TrainCursor?
 
-    var count: Int { groups.reduce(0) { $0 + $1.pairs.count } }
+    var count: Int { rungGroups.reduce(0) { $0 + $1.clipCount } }
 
     init(db: WhoodeoDB, split: String, config: TrainConfig, seed: UInt64, log: Bool = true) throws {
         guard let root = try db.datasetRoot() else {
@@ -87,19 +88,43 @@ final class TrainDataset {
             throw CLIError("Preset \(pattern) hat keine \(split)-Clips (whoodeo-train presets listet alle)")
         }
         if kept.isEmpty {
-            throw CLIError("keine \(split)-Paare für rungs \(config.rungs.joined(separator: ","))")
+            let wanted = config.rungs.isEmpty ? "den Katalog" : "rungs \(config.rungs.joined(separator: ","))"
+            throw CLIError("keine \(split)-Paare für \(wanted)")
         }
-        self.groups = Dictionary(grouping: kept, by: \.preset).keys.sorted().map { name in
-            PresetGroup(pairs: kept.filter { $0.preset == name })
+        self.rungGroups = Dictionary(grouping: kept, by: \.rung).keys.sorted(by: TrainDataset.rungOrder).map { rung in
+            let pairs = kept.filter { $0.rung == rung }
+            let presets = Dictionary(grouping: pairs, by: \.preset).keys.sorted().map { name in
+                PresetGroup(pairs: pairs.filter { $0.preset == name })
+            }
+            return RungGroup(rung: rung, weight: config.rungWeight(rung), presets: presets)
         }
         if log {
-            fputs("dataset \(split): \(kept.count) Clips in \(groups.count) Presets, \(skipped) übersprungen\n", stderr)
+            let presetCount = Set(kept.map(\.preset)).count
+            fputs("dataset \(split): \(kept.count) Clips, \(rungGroups.count) Stufen, \(presetCount) Presets, \(skipped) übersprungen\n", stderr)
+            let weightSum = rungGroups.reduce(0) { $0 + $1.weight }
+            for group in rungGroups {
+                let share = weightSum > 0 ? 100 * Double(group.weight) / Double(weightSum) : 0
+                fputs(
+                    "  Stufe \(group.rung): \(group.clipCount) Clips, \(group.presets.count) Presets, Gewicht \(group.weight) (\(String(format: "%.1f", share)) %)\n",
+                    stderr
+                )
+            }
+        }
+    }
+
+    /// Numeric rungs (480, 720, 1080) in size order; anything else after them, by name.
+    static func rungOrder(_ a: String, _ b: String) -> Bool {
+        switch (Int(a), Int(b)) {
+        case let (x?, y?) where x != y: return x < y
+        case (_?, nil): return true
+        case (nil, _?): return false
+        default: return a < b
         }
     }
 
     func makeCursor(seed: UInt64? = nil) -> TrainCursor {
         TrainCursor(
-            root: root, groups: groups, config: config,
+            root: root, rungGroups: rungGroups, config: config,
             unknownChance: unknownChance, split: split, seed: seed ?? self.seed
         )
     }
@@ -162,16 +187,16 @@ final class TrainDataset {
 /// One independent reader: own RNG and own FFmpeg handles (contexts are not thread-safe).
 final class TrainCursor {
     private let root: URL
-    private let groups: [PresetGroup]
+    private let rungGroups: [RungGroup]
     private let config: TrainConfig
     private let unknownChance: Float
     private let split: String
     private var rng: SplitMix64
     private var handles = LRUHandleCache(limit: 8)
 
-    init(root: URL, groups: [PresetGroup], config: TrainConfig, unknownChance: Float, split: String, seed: UInt64) {
+    init(root: URL, rungGroups: [RungGroup], config: TrainConfig, unknownChance: Float, split: String, seed: UInt64) {
         self.root = root
-        self.groups = groups
+        self.rungGroups = rungGroups
         self.config = config
         self.unknownChance = unknownChance
         self.split = split
@@ -212,8 +237,7 @@ final class TrainCursor {
     }
 
     private func nextSample() throws -> TrainSample? {
-        let group = groups[Int(rng.next() % UInt64(groups.count))]
-        let pair = group.pick(rng.next())
+        let pair = pickPair()
         let origURL = root.appendingPathComponent(pair.origRelPath)
         let lowURL = root.appendingPathComponent(pair.lowRelPath)
         let orig = try handles.open(origURL, frames: pair.frames)
@@ -283,6 +307,22 @@ final class TrainCursor {
         return sample
     }
 
+    private func pickPair() -> TrainingPair {
+        let rung = pickRung()
+        let preset = rung.presets[Int(rng.next() % UInt64(rung.presets.count))]
+        return preset.pick(rng.next())
+    }
+
+    private func pickRung() -> RungGroup {
+        let total = rungGroups.reduce(0) { $0 + $1.weight }
+        var rest = Int(rng.next() % UInt64(total))
+        for group in rungGroups {
+            if rest < group.weight { return group }
+            rest -= group.weight
+        }
+        return rungGroups.last!
+    }
+
     private func randomOrigin(width: Int, height: Int, crop: Int, rng: inout SplitMix64) -> (x: Int, y: Int)? {
         if width < crop || height < crop { return nil }
         let maxX = (width - crop) / 2
@@ -291,6 +331,14 @@ final class TrainCursor {
         let y = Int(rng.next() % UInt64(maxY + 1)) * 2
         return (x, y)
     }
+}
+
+/// The presets of one rung. A sample draws this rung by `weight`, then a preset uniformly.
+struct RungGroup {
+    let rung: String
+    let weight: Int
+    let presets: [PresetGroup]
+    var clipCount: Int { presets.reduce(0) { $0 + $1.pairs.count } }
 }
 
 /// The clips of one preset; `pick` draws one weighted by its frame count.

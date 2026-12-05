@@ -30,7 +30,10 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var qpMap: Bool = false
     /// Master crop side in pixels. `nil` is the full frame. Must be 0 or a multiple of 32.
     var cropSize: Int? = 384
-    var rungs: [String] = ["480", "720"]
+    /// Empty means every rung in the catalog (`settings.rungs` / the pairs that exist).
+    var rungs: [String] = []
+    /// Sampling weights per rung (`1080:2`). A rung not listed has weight 1.
+    var rungWeights: [String: Int] = [:]
     /// Training presets by name (glob patterns allowed). Empty means every preset.
     var presets: [String] = []
     /// Validation presets by name (glob patterns allowed). Empty means the training presets.
@@ -295,4 +298,23 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         text.split(whereSeparator: { $0 == "," || $0 == " " }).map { String($0).trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
     }
+
+    /// `480:1,720:1,1080:2`. Weights must be integers ≥ 1; a duplicate name is an error.
+    static func weightMap(_ text: String) throws -> [String: Int] {
+        var out: [String: Int] = [:]
+        for part in intList(text) {
+            let bits = part.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard bits.count == 2, !bits[0].isEmpty, let weight = Int(bits[1]), weight >= 1 else {
+                throw CLIError("ungültiges rung-weight „\(part)“ (erwartet z. B. 1080:2)")
+            }
+            if out[bits[0]] != nil {
+                throw CLIError("rung-weight doppelt: \(bits[0])")
+            }
+            out[bits[0]] = weight
+        }
+        return out
+    }
+
+    func rungWeight(_ rung: String) -> Int { rungWeights[rung] ?? 1 }
 }
