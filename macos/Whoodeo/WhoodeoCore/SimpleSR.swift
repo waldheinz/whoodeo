@@ -23,6 +23,7 @@ nonisolated protocol UpscaleNet: AnyObject {
 nonisolated func loadUpscaleNet(url: URL) throws -> UpscaleNet {
     let data = try Data(contentsOf: url.appendingPathComponent("config.json"))
     let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    try FilmCondition.require(object?["condition_size"] as? Int)
     if object?["arch"] as? String == SimpleSR.arch {
         return try SimpleSR(url: url)
     }
@@ -118,11 +119,13 @@ nonisolated final class SimpleSR: UpscaleNet {
         eval(Array(p.values))
     }
 
-    /// Models of the ReLU generation have the same weight names but compute something else, so they are refused.
+    /// Models of the ReLU generation have the same weight names but compute something else, so they are refused;
+    /// so are nets whose condition lacks the picture size (`FilmCondition`).
     static func requireCurrent(_ config: Config) throws {
         guard config.activation == activation else {
             throw CLIError("Dieses Modell ist mit ReLU trainiert (alte Architektur) und lässt sich nicht mehr laden.")
         }
+        try FilmCondition.require(config.condition_size)
     }
 
     init(config: Config, weights: [String: MLXArray], dtype: DType) {

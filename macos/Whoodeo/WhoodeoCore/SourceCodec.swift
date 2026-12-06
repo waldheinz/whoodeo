@@ -7,7 +7,7 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    /// One-hot slots of the condition vector, same order as Python `CODECS`.
+    /// One-hot slots of the condition vector.
     static let slots: [SourceCodec] = [.h264, .mpeg4, .mpeg2]
 
     var title: String {
@@ -19,15 +19,17 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Condition vector of `size`: codec slots, the slot of every control (`value / maximum`, clamped), then reserve zeros.
-    func vector(size: Int, controls: [FilmControl: Float]) -> [Float] {
-        var values = [Float](repeating: 0, count: max(size, 0))
-        if self != .unknown, let index = Self.slots.firstIndex(of: self), index < values.count {
+    /// The condition vector (`FilmCondition`): codec slots, the slot of every control (`value / maximum`, clamped),
+    /// and the size of the whole low picture.
+    func vector(controls: [FilmControl: Float], lowHeight: Int) -> [Float] {
+        var values = [Float](repeating: 0, count: FilmCondition.size)
+        if let index = Self.slots.firstIndex(of: self) {
             values[index] = 1
         }
-        for (control, value) in controls where control.slot < values.count {
+        for (control, value) in controls {
             values[control.slot] = min(max(value, 0), control.maximum) / control.maximum
         }
+        values[FilmCondition.heightSlot] = FilmCondition.height(lowHeight)
         return values
     }
 
@@ -46,6 +48,23 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
         case "mpeg1video", "mpeg2video": .mpeg2
         default: .unknown
         }
+    }
+}
+
+/// The FiLM condition vector of a net: 3 codec slots (h264, mpeg4, mpeg2; all zero is unknown), sharpness, halo,
+/// and the height of the whole low picture as log2(height / 416). 416 is the middle of the trained 240...720 on the log
+/// scale, so the value stays within about ±0.8 there. A net with a condition takes exactly this vector.
+nonisolated enum FilmCondition {
+    static let size = 6
+    static let heightSlot = 5
+    static let heightCenter: Float = 416
+
+    static func height(_ lowHeight: Int) -> Float { log2(Float(max(lowHeight, 1)) / heightCenter) }
+
+    /// Refuses a package whose condition vector is not this one (an older net without the size input).
+    static func require(_ size: Int?) throws {
+        guard let size, size > 0, size != Self.size else { return }
+        throw CLIError("Dieses Modell kennt die Bildgröße als Eingang nicht (\(size) statt \(Self.size) Bedingungswerte) und lässt sich nicht mehr laden.")
     }
 }
 

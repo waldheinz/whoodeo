@@ -124,8 +124,9 @@ nonisolated final class Predictor {
     let info: PackageInfo
     private let shared: LoadedNet
     private var mlx: UpscaleNet { shared.net }
-    /// Condition vector fed to a `-cond` model, nil when the model has none.
-    private(set) var condition: [Float]?
+    /// Codec and physical control values fed to a `-cond` model, nil when the model has none. The size slot comes
+    /// from the picture at `predict`.
+    private var condition: (codec: SourceCodec, controls: [FilmControl: Float])?
 
     init(url: URL) throws {
         guard url.pathExtension == MLXAlignModel.fileExtension else {
@@ -164,7 +165,7 @@ nonisolated final class Predictor {
             return
         }
         let physical = Dictionary(uniqueKeysWithValues: controls.map { ($0, $0.physical(slider: $1)) })
-        condition = codec.vector(size: info.conditionSize, controls: physical.filter { info.controls.contains($0.key) })
+        condition = (codec, physical.filter { info.controls.contains($0.key) })
     }
 
     func predict(stack: [Float], width: Int, height: Int, frames: FrameKeys? = nil) throws -> Prediction {
@@ -177,7 +178,8 @@ nonisolated final class Predictor {
         }
         let started = CFAbsoluteTimeGetCurrent()
         // Padding, alignment, and the crop happen inside the MLX graph.
-        let values = condition ?? [Float](repeating: 0, count: info.conditionSize)
+        // The low picture is the decoded frame, so its height is the film's.
+        let values = condition.map { $0.codec.vector(controls: $0.controls, lowHeight: height) } ?? []
         let flat = shared.gate.withLock {
             mlx.predict(stack: stack, width: width, height: height, condition: values, frames: frames)
         }

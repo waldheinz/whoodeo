@@ -58,10 +58,6 @@ nonisolated struct RunTreeNode: Identifiable, Equatable, Sendable {
 }
 
 nonisolated struct DatabaseCounts: Sendable {
-    var sources: Int
-    var train: Int
-    var val: Int
-    var masters: Int
     var runs: Int
     var checkpoints: Int
     var cacheFiles: Int
@@ -73,18 +69,6 @@ nonisolated struct MetricPoint: Equatable, Sendable {
     var name: String
     var value: Double
     var recordedAt: String
-}
-
-/// One master file (a whole film or one piece of it) at one rung, the source of on-the-fly training samples.
-nonisolated struct TrainingMaster: Equatable, Sendable {
-    var sourceID: Int
-    var name: String
-    var split: String
-    var rung: String
-    var relPath: String
-    var width: Int
-    var height: Int
-    var frames: Int
 }
 
 nonisolated extension RunRecord: FetchableRecord {
@@ -132,14 +116,5 @@ nonisolated extension CheckpointRecord: FetchableRecord {
 nonisolated extension MetricPoint: FetchableRecord {
     init(row: Row) {
         self.init(step: row["step"], split: row["split"], name: row["name"], value: row["value"], recordedAt: row["recorded_at"])
-    }
-}
-
-nonisolated extension TrainingMaster: FetchableRecord {
-    init(row: Row) {
-        self.init(
-            sourceID: row["source_id"], name: row["name"], split: row["split"], rung: row["rung"],
-            relPath: row["rel_path"], width: row["width"], height: row["height"], frames: row["frame_count"]
-        )
     }
 }

@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 /// Wall-clock breakdown of one validation, in seconds. Decode is filled while the frames are loaded.
 enum ValClock {
-    nonisolated(unsafe) static var decodeMaster = 0.0
+    nonisolated(unsafe) static var decodeSource = 0.0
     nonisolated(unsafe) static var degrade = 0.0
     nonisolated(unsafe) static var preprocess = 0.0
     nonisolated(unsafe) static var loadWall = 0.0
@@ -19,7 +19,7 @@ enum ValClock {
     nonisolated(unsafe) static var cache = 0.0
 
     static func reset() {
-        decodeMaster = 0
+        decodeSource = 0
         degrade = 0
         preprocess = 0
         loadWall = 0
@@ -38,8 +38,8 @@ enum ValClock {
     static func log(samples: Int, wall: Double) {
         func t(_ value: Double) -> String { String(format: "%.2f", value) }
         var line = "val zeit \(t(wall))s  \(samples) Samples"
-        if loadWall > 0 || decodeMaster + degrade + preprocess > 0 {
-            line += "  laden \(t(loadWall))s (master \(t(decodeMaster)) degradieren \(t(degrade)) vorverarb \(t(preprocess)))"
+        if loadWall > 0 || decodeSource + degrade + preprocess > 0 {
+            line += "  laden \(t(loadWall))s (quelle \(t(decodeSource)) degradieren \(t(degrade)) vorverarb \(t(preprocess)))"
         }
         line += "  forward \(t(forward))s  loss \(t(loss))s (oklab/ms-ssim \(t(oklab)) vgg \(t(vgg)))  bilder \(t(images))s"
         if cache > 0 { line += "  cache \(t(cache))s" }
@@ -69,7 +69,8 @@ enum ValPreview {
         var frame: Int
         /// Center low frame of `low`, when it differs from `frame` (frame ratio not 1/1).
         var lowFrame: Int?
-        var rung: String
+        /// Height of the whole low picture (the FiLM size input).
+        var lowHeight: Int?
         /// Degradation of the input: recipe and drawn values (older runs: the preset name).
         var preset: String
         /// Scores of the first output.
@@ -91,7 +92,7 @@ enum ValPreview {
         func caption(output: Int = 0) -> String {
             var parts = [name]
             if !preset.isEmpty { parts.append(preset) }
-            if !rung.isEmpty { parts.append("rung \(rung)") }
+            if let lowHeight { parts.append("Low \(lowHeight)p") }
             let shown = frame + output
             if let lowFrame, lowFrame != frame {
                 parts.append("Bild \(shown + 1) (low \(lowFrame + 1))")
@@ -227,10 +228,6 @@ enum ValPreview {
         mean["psnr"] = psnrSum / seen
         mean["ssim"] = ssimSum / seen
         mean["bias"] = biasSum / seen
-        // The same offset per rung (`bias_480`, ...): a rung that sits off the others shows here.
-        for (rung, group) in Dictionary(grouping: rows, by: \.rung) where !rung.isEmpty {
-            mean["bias_\(rung)"] = Float(group.reduce(0) { $0 + ($1.bias ?? 0) } / Double(group.count))
-        }
         try JSONEncoder().encode(Meta(step: step, run: runName, samples: rows))
             .write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
         fputs("val-bilder \(runName)/val/step-\(String(format: "%06d", step))  \(rows.count) Samples\n", stderr)
@@ -313,7 +310,7 @@ enum ValPreview {
         let info = sample.meta
         let row = Sample(
             index: index, name: info.name, frame: info.frame,
-            lowFrame: nil, rung: info.rung, preset: info.degrade,
+            lowFrame: nil, lowHeight: info.lowHeight, preset: info.degrade,
             psnr: psnr[0], ssim: ssim[0], outputs: outputs > 1 ? outputs : nil,
             psnrB: outputs > 1 ? psnr[1] : nil, ssimB: outputs > 1 ? ssim[1] : nil,
             bias: Double(bias)

@@ -17,7 +17,7 @@ nonisolated struct WhoodeoDBError: Error, LocalizedError, CustomStringConvertibl
 /// separate `whoodeo-train` process commits as soon as it commits. Writes from both processes
 /// wait up to 5 s for each other (`busy_timeout`).
 nonisolated final class WhoodeoDB: Sendable {
-    static let schemaVersion = 5
+    static let schemaVersion = 6
 
     static let shared: WhoodeoDB? = {
         do {
@@ -63,10 +63,6 @@ nonisolated final class WhoodeoDB: Sendable {
         let defaults: [(String, String)] = [
             ("dataset_root", WhoodeoPaths.defaultDatasetRootPath),
             ("schema_version", String(Self.schemaVersion)),
-            ("rungs", Self.defaultRungsJSON),
-            ("holdout_mode", "title"),
-            ("holdout_fraction", "0.1"),
-            ("holdout_note", "The PyTorch trainer held out 10% of the frames inside every film (two spans at 30% and 70%). The database uses a stable 10% title split instead."),
         ]
         let missing = try pool.read { db in try defaults.filter { try Self.setting(db, $0.0) == nil } }
         if !missing.isEmpty {
@@ -107,6 +103,12 @@ nonisolated final class WhoodeoDB: Sendable {
 
     func datasetRoot() throws -> URL? {
         try setting("dataset_root").map { URL(fileURLWithPath: $0) }
+    }
+
+    /// A scanner of the dataset root, for one run.
+    func sourceScan() throws -> SourceScan {
+        guard let root = try datasetRoot() else { throw CLIError("kein dataset_root in der Datenbank") }
+        return SourceScan(root: root)
     }
 
     func cacheRoot() throws -> URL {
@@ -318,13 +320,7 @@ nonisolated final class WhoodeoDB: Sendable {
     func counts() throws -> DatabaseCounts {
         try pool.read { db in
             func count(_ sql: String) throws -> Int { try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(sql)") ?? 0 }
-            let train = try count("sources WHERE split = 'train'")
-            let val = try count("sources WHERE split = 'val'")
             return DatabaseCounts(
-                sources: train + val,
-                train: train,
-                val: val,
-                masters: try count("source_masters"),
                 runs: try count("runs"),
                 checkpoints: try count("checkpoints"),
                 cacheFiles: try count("cache_files")
@@ -384,12 +380,17 @@ nonisolated final class WhoodeoDB: Sendable {
         }
     }
 
-    func runSourceCounts(runID: Int) throws -> (train: Int, val: Int) {
+    /// Train and val sources of the run's last scan (metric `sources`), nil before the first.
+    func runSourceCounts(runID: Int) throws -> (train: Int, val: Int)? {
         try pool.read { db in
-            func count(_ split: String) throws -> Int {
-                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM run_sources WHERE run_id = ? AND split = ?", arguments: [runID, split]) ?? 0
+            func count(_ split: String) throws -> Int? {
+                try Double.fetchOne(
+                    db, sql: "SELECT value FROM metrics WHERE run_id = ? AND split = ? AND name = 'sources' ORDER BY step DESC LIMIT 1",
+                    arguments: [runID, split]
+                ).map { Int($0) }
             }
-            return (try count("train"), try count("val"))
+            guard let train = try count("train"), let val = try count("val") else { return nil }
+            return (train, val)
         }
     }
 
@@ -415,22 +416,6 @@ nonisolated final class WhoodeoDB: Sendable {
             sizes[id, default: 0] += Self.folderSize(root.appendingPathComponent(rel))
         }
         return sizes
-    }
-
-    func trainingMasters(split: String, rungs: [String]) throws -> [TrainingMaster] {
-        var sql = """
-            SELECT s.id AS source_id, s.name, s.split, m.rung, m.rel_path, m.width, m.height, m.frame_count
-            FROM sources s
-            JOIN source_masters m ON m.source_id = s.id
-            WHERE s.enabled = 1 AND s.split = ?
-            """
-        var arguments: StatementArguments = [split]
-        if !rungs.isEmpty {
-            sql += " AND m.rung IN (\(databaseQuestionMarks(count: rungs.count)))"
-            arguments += StatementArguments(rungs)
-        }
-        sql += " ORDER BY s.name, m.rung, m.start_frame"
-        return try pool.read { [sql, arguments] in try TrainingMaster.fetchAll($0, sql: sql, arguments: arguments) }
     }
 
     // MARK: Training writes
@@ -460,8 +445,7 @@ nonisolated final class WhoodeoDB: Sendable {
         }
     }
 
-    /// Inserts a run and attaches the sources the dataset would actually load
-    /// (enabled, with a master in the config's rungs).
+    /// Inserts a run.
     static func insertRun(
         _ db: Database, name: String, parentCheckpointID: Int?, channels: Int, blocksJSON: String, dtype: String,
         cropSize: Int?, configJSON: String, status: String, startedAt: String, notes: String?, label: String? = nil
@@ -472,48 +456,7 @@ nonisolated final class WhoodeoDB: Sendable {
             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, arguments: [name, parentCheckpointID, channels, blocksJSON, dtype, cropSize, configJSON, status, startedAt, notes,
                               label?.isEmpty == false ? label : nil])
-        let id = Int(db.lastInsertedRowID)
-        try attachRunSources(db, runID: id, configJSON: configJSON)
-        return id
-    }
-
-    /// Same filter as `trainingMasters`: enabled sources with a master in the run's rungs.
-    static func attachRunSources(_ db: Database, runID: Int, configJSON: String) throws {
-        let rungs = trainingRungs(from: configJSON)
-        var sql = """
-            INSERT OR IGNORE INTO run_sources(run_id, source_id, split)
-            SELECT DISTINCT ?, s.id, s.split
-            FROM sources s
-            JOIN source_masters m ON m.source_id = s.id
-            WHERE s.enabled = 1
-            """
-        var arguments: StatementArguments = [runID]
-        if !rungs.isEmpty {
-            sql += " AND m.rung IN (\(databaseQuestionMarks(count: rungs.count)))"
-            arguments += StatementArguments(rungs)
-        }
-        try db.execute(sql: sql, arguments: arguments)
-    }
-
-    /// Grows `run_sources` with sources that now match the run's filters (`INSERT OR IGNORE`).
-    func attachRunSources(runID: Int, configJSON: String) throws {
-        try pool.write { db in
-            try Self.attachRunSources(db, runID: runID, configJSON: configJSON)
-        }
-    }
-
-    /// `rungs` from `runs.config_json`. Empty means every rung.
-    static func trainingRungs(from configJSON: String) -> [String] {
-        guard let data = configJSON.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return [] }
-        if let values = object["rungs"] as? [String] {
-            return values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        }
-        if let text = object["rungs"] as? String {
-            return TrainConfig.intList(text)
-        }
-        return []
+        return Int(db.lastInsertedRowID)
     }
 
     /// Resume may change `.always` parameters; the run keeps the latest config.
@@ -708,12 +651,7 @@ nonisolated final class WhoodeoDB: Sendable {
 
     // MARK: - Schema
 
-    /// A rung with `piece_frames` has no pixel budget: its master is half the source size, cut into pieces.
-    static let pieceRungJSON = "{\"name\":\"1080\",\"piece_frames\":6000}"
-    static let defaultRungsJSON = "[{\"name\":\"720\",\"pixels\":921600},{\"name\":\"480\",\"pixels\":409920},\(pieceRungJSON)]"
-
-    /// Creates schema 5 on a new database. An older version is refused; a database that still has the tables of the
-    /// precomputed lows (`degrade_presets`, `source_variants`) keeps them, nothing reads them any more.
+    /// Creates the schema on a new database. An older version is refused.
     private static func migrate(_ db: Database) throws {
         let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         guard version < schemaVersion else { return }
@@ -721,7 +659,6 @@ nonisolated final class WhoodeoDB: Sendable {
             throw WhoodeoDBError("Datenbank-Version \(version) wird nicht mehr migriert, erwartet 0 oder \(schemaVersion)")
         }
         try createSchema(db)
-        try setSetting(db, defaultRungsJSON, forKey: "rungs")
         try setSetting(db, String(schemaVersion), forKey: "schema_version")
         try db.execute(sql: "PRAGMA user_version = \(schemaVersion)")
     }
@@ -731,27 +668,6 @@ nonisolated final class WhoodeoDB: Sendable {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS sources (
-                id INTEGER PRIMARY KEY,
-                name TEXT UNIQUE NOT NULL,
-                origin_path TEXT,
-                frames INTEGER NOT NULL,
-                split TEXT NOT NULL CHECK(split IN ('train','val')),
-                enabled INTEGER NOT NULL DEFAULT 1,
-                notes TEXT,
-                added_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS source_masters (
-                id INTEGER PRIMARY KEY,
-                source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                rung TEXT NOT NULL,
-                start_frame INTEGER NOT NULL DEFAULT 0 CHECK(start_frame >= 0),
-                frame_count INTEGER NOT NULL CHECK(frame_count > 0),
-                rel_path TEXT NOT NULL UNIQUE,
-                width INTEGER NOT NULL,
-                height INTEGER NOT NULL,
-                UNIQUE(source_id, rung, start_frame)
             );
             CREATE TABLE IF NOT EXISTS runs (
                 id INTEGER PRIMARY KEY,
@@ -766,12 +682,6 @@ nonisolated final class WhoodeoDB: Sendable {
                 started_at TEXT NOT NULL,
                 finished_at TEXT,
                 notes TEXT
-            );
-            CREATE TABLE IF NOT EXISTS run_sources (
-                run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-                source_id INTEGER NOT NULL REFERENCES sources(id),
-                split TEXT NOT NULL,
-                PRIMARY KEY (run_id, source_id)
             );
             CREATE TABLE IF NOT EXISTS checkpoints (
                 id INTEGER PRIMARY KEY,

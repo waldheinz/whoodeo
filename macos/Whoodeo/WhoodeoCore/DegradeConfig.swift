@@ -1,10 +1,11 @@
 import Foundation
 
-/// The degradation toolbox of a training run, read from a JSON file (`--degrade`). Every sample draws a rung by
-/// `rungs`, a recipe by `weight`, then concrete values from the ranges of the recipe's stages, in order.
+/// The degradation toolbox of a training run, read from a JSON file (`--degrade`). Every sample draws the height of
+/// its whole low picture from `low_height` (log-uniform; the target is twice that, scaled down from the original), a
+/// recipe by `weight`, then concrete values from the ranges of the recipe's stages, in order.
 ///
 ///     {
-///       "rungs": {"480": 1, "720": 1, "1080": 1},
+///       "low_height": [240, 720],
 ///       "margin": [32, 64], "preroll": [0, 12], "trail": [0, 2],
 ///       "recipes": [
 ///         {"name": "x264-blur", "weight": 1, "stages": [
@@ -18,15 +19,15 @@ import Foundation
 ///
 /// Ranges are `[low, high]` or `[value]`. `blur.sigma` and `sharpen.radius` are drawn as
 /// `low + (high - low) · u²` (u uniform in 0..1), so small values come more often; the other ranges are uniform.
-/// Stages run in the given order on the master window (with its margin); `scale` halves it (the net upscales 2×)
+/// Stages run in the given order on the target window (with its margin); `scale` halves it (the net upscales 2×)
 /// and comes exactly once, the encoder (`x264`, `mpeg4` or `mpeg2`) is last. `blur` (sigma in pixels at that point
 /// of the chain) and `sharpen` (unsharp mask on luma, `radius` is its Gaussian sigma in pixels, `amount` the
 /// strength: edge enhancement with halos) always run. `noise` (sigma on the 0..1 scale) takes `chance`, the
 /// probability that it runs at all (default 1).
 struct DegradeConfig: Codable, Equatable, Sendable {
-    /// Sampling weight per rung. Missing: every rung of the catalog, weight 1.
-    var rungs: [String: Int]?
-    /// Spatial margin per side in master pixels, drawn per side, so the block grid moves against the content.
+    /// Height of the whole low picture, `[from, to]`, drawn log-uniform per sample.
+    var low_height: [Int]
+    /// Spatial margin per side in target pixels, drawn per side, so the block grid moves against the content.
     var margin: [Int]?
     /// Frames encoded before the input window, so its pictures are P and B frames too.
     var preroll: [Int]?
@@ -39,12 +40,12 @@ struct DegradeConfig: Codable, Equatable, Sendable {
         var weight: Double?
         var stages: [Stage]
 
-        /// Master pictures behind one low picture: the product of the stages' rates.
+        /// Target pictures behind one low picture: the product of the stages' rates.
         var frameRatio: Int { stages.reduce(1) { $0 * DegradeConfig.frameRatio(of: $1) } }
     }
 
     /// Input pictures per output picture of a stage: `decimate` keeps one of `factor`, `interlace` weaves two into one
-    /// (50i to 25p). Both are the same thing for the window: low picture k is made from master pictures from k · ratio on.
+    /// (50i to 25p). Both are the same thing for the window: low picture k is made from target pictures from k · ratio on.
     static func frameRatio(of stage: Stage) -> Int {
         switch stage.type {
         case "decimate": stage.factor ?? 2
@@ -61,8 +62,8 @@ struct DegradeConfig: Codable, Equatable, Sendable {
         var amount: [Double]?
         /// `decimate`: keep every `factor`-th picture (default 2).
         var factor: Int?
-        /// `decimate` and `interlace`: only for masters with at least this frame rate, else the stage is skipped
-        /// (a 30 fps master is not halved again).
+        /// `decimate` and `interlace`: only for originals with at least this frame rate, else the stage is skipped
+        /// (a 30 fps original is not halved again).
         var min_fps: Double?
         var filter: [String]?
         var crf: [Double]?
@@ -90,6 +91,7 @@ struct DegradeConfig: Codable, Equatable, Sendable {
         "mpeg2": ["bpp", "qscale", "gop", "bframes"],
     ]
 
+    var lowHeightRange: [Int] { low_height }
     var marginRange: [Int] { margin ?? [32, 64] }
     var prerollRange: [Int] { preroll ?? [0, 12] }
     var trailRange: [Int] { trail ?? [0, 2] }
@@ -127,7 +129,7 @@ struct DegradeConfig: Codable, Equatable, Sendable {
                 throw CLIError("Degradierungs-Konfig \(path): unbekannter Schlüssel \(unknown.sorted().joined(separator: ", ")) in \(place)")
             }
         }
-        try check(root, ["rungs", "margin", "preroll", "trail", "recipes"], "der Wurzel")
+        try check(root, ["low_height", "margin", "preroll", "trail", "recipes"], "der Wurzel")
         for recipe in root["recipes"] as? [[String: Any]] ?? [] {
             let name = recipe["name"] as? String ?? "?"
             try check(recipe, ["name", "weight", "stages"], "Rezept \(name)")
@@ -151,12 +153,7 @@ struct DegradeConfig: Codable, Equatable, Sendable {
         try range(marginRange, "margin", "-", low: 0)
         try range(prerollRange, "preroll", "-", low: 0)
         try range(trailRange, "trail", "-", low: 0)
-        for (rung, weight) in rungs ?? [:] where weight < 0 {
-            throw CLIError("Stufe \(rung): Gewicht \(weight) ist negativ")
-        }
-        if let rungs, !rungs.values.contains(where: { $0 > 0 }) {
-            throw CLIError("rungs: mindestens eine Stufe braucht ein Gewicht größer als 0")
-        }
+        try range(low_height, "low_height", "-", low: 16)
         if recipes.isEmpty { throw CLIError("Degradierungs-Konfig ohne Rezepte") }
         if Set(recipes.map(\.name)).count != recipes.count { throw CLIError("Rezept-Namen sind doppelt") }
         for recipe in recipes {
@@ -256,7 +253,7 @@ struct DegradePlan {
 
     var recipe: String
     var steps: [Step]
-    /// Master pictures per low picture: the product of the rates of the steps that run. Low picture k belongs to master
+    /// Target pictures per low picture: the product of the rates of the steps that run. Low picture k belongs to target
     /// picture k · ratio, and its window needs that many pictures per low one.
     var frameRatio: Int
     var codec: SourceCodec
@@ -268,8 +265,8 @@ struct DegradePlan {
     var preset: String
     var label: String
 
-    /// `masterFPS` is the frame rate of the master: a stage with `min_fps` above it does not run.
-    init(recipe: DegradeConfig.Recipe, masterFPS: Double, rng: inout SplitMix64) {
+    /// `sourceFPS` is the frame rate of the original: a stage with `min_fps` above it does not run.
+    init(recipe: DegradeConfig.Recipe, sourceFPS: Double, rng: inout SplitMix64) {
         func uniform(_ values: [Double]) -> Double {
             values.count == 1 ? values[0] : values[0] + Double(rng.unit()) * (values[1] - values[0])
         }
@@ -289,7 +286,7 @@ struct DegradePlan {
         var codec = SourceCodec.unknown
         var preset = "medium"
         for stage in recipe.stages {
-            if let minFps = stage.min_fps, masterFPS < minFps { continue }
+            if let minFps = stage.min_fps, sourceFPS < minFps { continue }
             switch stage.type {
             case "decimate":
                 steps.append(.decimate(factor: stage.factor ?? 2))

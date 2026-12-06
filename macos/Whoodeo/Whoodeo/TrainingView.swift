@@ -1374,7 +1374,7 @@ final class TrainingBrowser: ObservableObject {
     }
 
     var lossMetricNames: [String] {
-        let reserved: Set<String> = ["psnr", "ssim", "lr", "seconds", "samples_per_sec"]
+        let reserved: Set<String> = ["psnr", "ssim", "lr", "seconds", "samples_per_sec", "sources"]
         var names = Set(metrics.map(\.name).filter { !reserved.contains($0) && !$0.hasPrefix("_") && !$0.hasPrefix("bias") })
         if names.contains("total") || !names.isEmpty {
             // Keep a stable order: total first, then known terms, then the rest.
@@ -1386,8 +1386,7 @@ final class TrainingBrowser: ObservableObject {
     }
 
     var secondaryNames: [String] {
-        let wanted = ["psnr", "ssim", "bias"] + Set(metrics.map(\.name).filter { $0.hasPrefix("bias_") }).sorted()
-            + ["lr", "seconds", "samples_per_sec"]
+        let wanted = ["psnr", "ssim", "bias", "lr", "seconds", "samples_per_sec"]
         return wanted.filter { name in metrics.contains { $0.name == name } }
     }
 
@@ -1530,11 +1529,7 @@ final class TrainingBrowser: ObservableObject {
             do {
                 guard let db = WhoodeoDB.shared else { return }
                 let metrics = try db.metrics(runID: runID)
-                var sources = try db.runSourceCounts(runID: runID)
-                if sources.train + sources.val == 0 {
-                    let counts = try db.counts()
-                    sources = (counts.train, counts.val)
-                }
+                let sources = try db.runSourceCounts(runID: runID) ?? (0, 0)
                 DispatchQueue.main.async {
                     guard let self, self.selectedRunID == runID else { return }
                     self.set(\.metrics, metrics)

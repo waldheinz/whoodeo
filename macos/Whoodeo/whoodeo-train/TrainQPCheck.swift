@@ -1,9 +1,9 @@
 import Foundation
 import MLX
 
-/// `whoodeo-train qp-check --degrade <datei>`: draws training samples the way the loader makes them (master window,
+/// `whoodeo-train qp-check --degrade <datei>`: draws training samples the way the loader makes them (window of the original scaled to the target,
 /// degradation, encode, decode) and checks the QP plane lines up with the picture. Prints the drawn recipe, the
-/// shape and the QP range of every sample, and writes `NN-low.png` (center input frame), `NN-target.png` (the master
+/// shape and the QP range of every sample, and writes `NN-low.png` (center input frame), `NN-target.png` (the target
 /// crop it trains against), `NN-qp.png` (QP plane, blue is low, red is high) and `NN-overlay.png` to `--out`.
 /// `--plans n` only draws n plans (no video) and prints a histogram of blur sigma, sharpen radius and amount.
 /// `--recipe a,b` keeps only those recipe names (the first part of the plan label). `--dump-encode <file>` writes
@@ -58,7 +58,7 @@ enum TrainQPCheck {
         config = try config.validated()
         let net = try modelPath.map { try loadUpscaleNet(url: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
         let db = try WhoodeoDB.openDefault()
-        let data = try TrainDataset(db: db, split: split, config: config, seed: seed)
+        let data = try TrainDataset(scanner: db.sourceScan(), split: split, config: config, seed: seed)
         if let dumpEncode {
             dumpEncode.withCString { degrade_set_dump($0) }
         }
@@ -67,21 +67,23 @@ enum TrainQPCheck {
         if let out { try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true) }
         let f = config.inFrames
         var biases: [Float] = []
-        var seen: [(String, String, SourceCodec)] = []
+        var seen: [(String, SourceCodec)] = []
         for (index, sample) in samples.enumerated() {
             let low = sample.low
             eval(low)
             let height = low.dim(1), width = low.dim(2), channels = low.dim(3)
             let values = low.asArray(Float.self)
             let finite = values.allSatisfy { $0.isFinite }
-            var line = "\(sample.meta.rung) \(sample.meta.degrade) \(width)x\(height)x\(channels)"
+            var line = "Low \(sample.meta.lowHeight)p \(sample.meta.degrade) \(width)x\(height)x\(channels)"
             let controls = TrainQPCheck.controlValues(sample)
             line += " | Codec \(sample.meta.codec.title)"
             if sample.unknown { line += " (FiLM unknown)" }
             line += " | FiLM " + FilmControl.allCases.map { String(format: "%@ %.2f", $0.title, controls[$0] ?? 0) }.joined(separator: ", ")
+            let condition = sample.condition.asArray(Float.self)
+            line += " | Bedingung " + condition.map { String(format: "%.2f", $0) }.joined(separator: " ") + " (\(condition.count) Werte)"
             let bias = Self.inputMinusTarget(low: values, width: width, height: height, channels: channels, frames: f, high: sample.high)
             biases.append(bias)
-            seen.append((Self.recipeName(sample), sample.meta.rung, sample.meta.codec))
+            seen.append((Self.recipeName(sample), sample.meta.codec))
             line += String(format: " | Eingang-Ziel %+.2f/255", bias)
             line += finite ? "" : " NICHT ENDLICH"
             for frame in 0..<f {
@@ -137,17 +139,31 @@ enum TrainQPCheck {
             }
         }
         printControls(samples)
+        printLowHeights(samples)
         if !biases.isEmpty {
             let mean = biases.reduce(0, +) / Float(biases.count)
             let varSum = biases.reduce(0) { $0 + ($1 - mean) * ($1 - mean) }
             let std = sqrt(varSum / Float(biases.count))
             print(String(format: "Eingang minus Ziel über %d Samples: %+.2f ± %.2f/255", biases.count, mean, std))
             var groups: [String: Int] = [:]
-            for (recipe, rung, codec) in seen {
-                groups["\(recipe) · \(rung) · \(codec.title)", default: 0] += 1
+            for (recipe, codec) in seen {
+                groups["\(recipe) · \(codec.title)", default: 0] += 1
             }
             print("Abdeckung: " + groups.keys.sorted().map { "\($0) \(groups[$0]!)" }.joined(separator: ", "))
         }
+    }
+
+    /// Low heights of the samples: range, median and a histogram in 8 bins on the log scale of 240...720.
+    private static func printLowHeights(_ samples: [TrainSample]) {
+        let heights = samples.map(\.meta.lowHeight).sorted()
+        guard let low = heights.first, let high = heights.last else { return }
+        var bins = [Int](repeating: 0, count: 8)
+        for h in heights {
+            let t = log(Double(h) / 240) / log(3.0)
+            bins[min(max(Int(t * 8), 0), 7)] += 1
+        }
+        let lengths = Set(samples.map { $0.condition.dim(1) }).sorted().map(String.init).joined(separator: ", ")
+        print("Lowhöhe über \(heights.count) Samples: \(low)…\(high), Median \(heights[heights.count / 2]); 8 log-Stufen 240…720: \(bins.map(String.init).joined(separator: " ")); Bedingung \(lengths) Werte")
     }
 
     /// First part of the plan label, the recipe name.
@@ -217,7 +233,7 @@ enum TrainQPCheck {
                 rest -= candidate.weight ?? 1
                 if rest < 0 { recipe = candidate; break }
             }
-            let plan = DegradePlan(recipe: recipe, masterFPS: 24, rng: &rng)
+            let plan = DegradePlan(recipe: recipe, sourceFPS: 24, rng: &rng)
             for step in plan.steps {
                 switch step {
                 case .blur(let sigma): sigmas.append(sigma)

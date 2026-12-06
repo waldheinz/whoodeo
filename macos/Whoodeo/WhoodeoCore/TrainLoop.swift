@@ -13,12 +13,17 @@ enum TrainLoop {
         MLXCache.useTrainLimit()
         seed(config.seed)
 
-        var trainData = try TrainDataset(db: db, split: "train", config: config, seed: config.seed)
-        config.rungs = trainData.rungNames
+        let scanner = try db.sourceScan()
+        var trainData = try TrainDataset(
+            scanner: scanner, split: "train", config: config, seed: config.seed,
+            runName: config.name, writeVal: resumeID == nil
+        )
         var storedJSON = config.configJSON
         var valConfig = config
         valConfig.cropSize = nil
-        let valData = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
+        let valData = try TrainDataset(
+            scanner: scanner, split: "val", config: valConfig, seed: config.seed, runName: config.name
+        )
         var prefetch: TrainPrefetcher?
         if config.workers > 0 {
             prefetch = trainData.prefetcher(workers: config.workers, batch: config.batch)
@@ -103,6 +108,7 @@ enum TrainLoop {
         }
 
         try db.setRunPid(getpid(), runID: runID)
+        try recordSources(db: db, runID: runID, step: startStep, train: trainData.count, val: valData.count)
         (model as? MLXAlignModel)?.trainSpynet = config.trainSpynet
         try db.clearStopRequest(runID: runID)
         stepDecodes = 0
@@ -281,9 +287,8 @@ enum TrainLoop {
                 try db.insertMetrics(runID: runID, step: step, split: "val", values: lastVal.mapValues { Double($0) })
                 fputs(
                     String(
-                        format: "  val  loss %.4f  psnr %.2f  ssim %.4f  bias %+.2f%@  ",
-                        lastVal["total"] ?? 0, lastVal["psnr"] ?? 0, lastVal["ssim"] ?? 0, lastVal["bias"] ?? 0,
-                        biasText(lastVal)
+                        format: "  val  loss %.4f  psnr %.2f  ssim %.4f  bias %+.2f  ",
+                        lastVal["total"] ?? 0, lastVal["psnr"] ?? 0, lastVal["ssim"] ?? 0, lastVal["bias"] ?? 0
                     ) + memoryText(lastVal) + "\n",
                     stderr
                 )
@@ -302,12 +307,12 @@ enum TrainLoop {
                     visible: requested ? true : nil
                 )
             }
-            // After a validation, or a checkpoint that is not also a val step: pick up masters
-            // added since (make-low). The val set stays the one from the start.
+            // After a validation, or a checkpoint that is not also a val step: pick up sources
+            // enabled since. The val set stays the one from the start.
             if !atEnd, !TrainSignals.stopRequested, doVal || doSave || requested {
                 refreshTrainingData(
                     db: db, runID: runID, config: config, step: step,
-                    trainData: &trainData, prefetch: &prefetch
+                    trainData: &trainData, prefetch: &prefetch, valCount: valData.count
                 )
             }
             ran = step
@@ -452,30 +457,29 @@ enum TrainLoop {
         return values
     }
 
-    /// " (480 +0.12, 720 ...)": the brightness offset per rung, in steps of 1/255.
-    static func biasText(_ values: [String: Float]) -> String {
-        let rungs = values.keys.filter { $0.hasPrefix("bias_") }.sorted { $0.count == $1.count ? $0 < $1 : $0.count < $1.count }
-        if rungs.isEmpty { return "" }
-        return " (" + rungs.map { String(format: "%@ %+.2f", String($0.dropFirst(5)), values[$0] ?? 0) }.joined(separator: ", ") + ")"
-    }
-
     static func memoryText(_ values: [String: Float]) -> String {
         String(format: "mem %.1f/%.1f/%.1f GB", values["mem_active"] ?? 0, values["mem_cache"] ?? 0, values["mem_peak"] ?? 0)
     }
 
-    /// Reloads the training catalog after a validation (same filters as at the start, including the window
-    /// length). A failure keeps the previous data and does not stop the run. The val set is not rebuilt.
+    /// The source counts of a scan as metric `sources` (train and val split), for the app.
+    private static func recordSources(db: WhoodeoDB, runID: Int, step: Int, train: Int, val: Int) throws {
+        try db.insertMetrics(runID: runID, step: step, split: "train", values: ["sources": Double(train)])
+        try db.insertMetrics(runID: runID, step: step, split: "val", values: ["sources": Double(val)])
+    }
+
+    /// Scans the dataset root again after a validation or checkpoint (same filters as at the start, including the
+    /// window length). A failure keeps the previous data and does not stop the run. The val set is not rebuilt.
     /// The new sampler starts from `seed + step` so the first clips are not immediately repeated; resume still
     /// opens with the original seed, as before.
     private static func refreshTrainingData(
         db: WhoodeoDB, runID: Int, config: TrainConfig, step: Int,
-        trainData: inout TrainDataset, prefetch: inout TrainPrefetcher?
+        trainData: inout TrainDataset, prefetch: inout TrainPrefetcher?, valCount: Int
     ) {
         do {
-            try db.attachRunSources(runID: runID, configJSON: config.configJSON)
             let previous = trainData
             let fresh = try TrainDataset(
-                db: db, split: "train", config: config, seed: config.seed &+ UInt64(step), log: false
+                scanner: previous.scanner, split: "train", config: config, seed: config.seed &+ UInt64(step), log: false,
+                runName: config.name
             )
             let next = config.workers > 0
                 ? fresh.prefetcher(workers: config.workers, batch: config.batch)
@@ -487,6 +491,7 @@ enum TrainLoop {
             if let line = fresh.changeLog(since: previous) {
                 fputs(line + "\n", stderr)
             }
+            try recordSources(db: db, runID: runID, step: step, train: fresh.count, val: valCount)
         } catch {
             fputs("Warnung: Trainingsdaten nicht aktualisiert: \(error.localizedDescription)\n", stderr)
         }

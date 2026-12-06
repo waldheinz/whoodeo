@@ -27,15 +27,13 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     /// The extractor of each input frame also gets that frame's block QPs (QP/51, 16×16 blocks) as a
     /// fourth plane. Needs frameChannels > 0; every training encoder gives block QPs (MPEG qscale on the H.264 scale). A different model, not a switch at inference.
     var qpMap: Bool = true
-    /// The net is told the codec of the low (one-hot, all zero for unknown) and the controls the degradation drew
+    /// The net is told the codec of the low (one-hot, all zero for unknown), the controls the degradation drew
     /// (`FilmControl`: blur sigma, sharpen amount, each as value / maximum in its own slot, 0 without that stage)
-    /// in a vector `conditionSize` long, and every residual block gets a FiLM from it.
+    /// and the height of the whole low picture (`FilmCondition`), and every residual block gets a FiLM from it.
     /// simple only; stored runs without the key trained without it.
     var codecCond: Bool = true
     /// Master crop side in pixels. `nil` is the full frame. Must be 0 or a multiple of 32.
     var cropSize: Int? = 384
-    /// Rungs the run samples, from the degrade config (written to `runs.config_json` for `run_sources`); empty is every rung.
-    var rungs: [String] = []
     /// Degradation toolbox (`DegradeConfig`): path of the JSON file. A run trains from its copy `Models/<run>/degrade.json`.
     var degrade: String = ""
     var batch: Int = 2
@@ -58,7 +56,8 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var workers: Int = 8
     var hidden: Bool = false
     var codecUnknown: Float = 0.2
-    var conditionSize: Int = 11
+    /// Length of the condition vector (`FilmCondition`).
+    var conditionSize: Int { FilmCondition.size }
     /// Length of the codec vector the net takes: latent_up always, simple only with `codecCond`.
     var netConditionSize: Int { isSimple && !codecCond ? 0 : conditionSize }
     /// The controls of the condition vector: all known ones with a condition, none without.
@@ -183,7 +182,6 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         }
         if let parentCheckpointID { object["parent_checkpoint_id"] = parentCheckpointID }
         object["decay_start"] = decayStart
-        object["rungs"] = rungs
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
            let text = String(data: data, encoding: .utf8)
         {

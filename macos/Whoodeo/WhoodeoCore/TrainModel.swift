@@ -10,7 +10,6 @@ enum TrainModel {
     static let vaeBlocks = 6
     static let decoderBlocks = [2, 3, 2]
     static let activation = "relu"
-    static let conditionSize = 11
     static let inFrames = 3
 
     static func blockWidths(channels: Int, encoderBlocks: [Int], midBlocks: Int) -> [Int] {
@@ -110,6 +109,7 @@ enum TrainModel {
             return SimpleSR(config: config, weights: weights, dtype: train.computeDType)
         }
         var config = try JSONDecoder().decode(MLXAlignModel.Config.self, from: data)
+        try FilmCondition.require(config.condition_size)
         if config.block_widths.first != train.channels {
             throw CLIError(
                 "Checkpoint hat \(config.block_widths.first ?? 0) Kanäle, der Lauf verlangt \(train.channels)"

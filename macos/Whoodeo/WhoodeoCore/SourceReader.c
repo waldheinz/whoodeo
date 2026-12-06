@@ -6,6 +6,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/video_enc_params.h>
@@ -300,11 +301,34 @@ static int timeline_from_packets(SourceFile *file, AVStream *stream) {
     return 0;
 }
 
-static int open_decoder(SourceFile *file, AVStream *stream, char *error, int errorLength) {
+// VideoToolbox pictures only: a stream it cannot decode fails its first picture instead of switching decoders.
+static enum AVPixelFormat pick_videotoolbox(AVCodecContext *dec, const enum AVPixelFormat *formats) {
+    (void)dec;
+    for (; *formats != AV_PIX_FMT_NONE; formats++) {
+        if (*formats == AV_PIX_FMT_VIDEOTOOLBOX) return *formats;
+    }
+    return AV_PIX_FMT_NONE;
+}
+
+static int open_decoder(SourceFile *file, AVStream *stream, int hardware, char *error, int errorLength) {
     const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
     if (codec == NULL) {
         set_error(error, errorLength, "für dieses Bild gibt es keinen Decoder");
         return -1;
+    }
+    if (hardware) {
+        int supported = 0;
+        for (int i = 0;; i++) {
+            const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
+            if (config == NULL) break;
+            if (config->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) supported = 1;
+        }
+        if (!supported) {
+            char text[128];
+            snprintf(text, sizeof text, "VideoToolbox dekodiert %s nicht", codec->name);
+            set_error(error, errorLength, text);
+            return -1;
+        }
     }
     file->dec = avcodec_alloc_context3(codec);
     if (file->dec == NULL) {
@@ -320,6 +344,14 @@ static int open_decoder(SourceFile *file, AVStream *stream, char *error, int err
     // One thread. Frame threading would add pictures the index count does not expect.
     file->dec->thread_count = 1;
     file->dec->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
+    if (hardware) {
+        status = av_hwdevice_ctx_create(&file->dec->hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0);
+        if (status < 0) {
+            set_status(error, errorLength, status, "VideoToolbox startet nicht");
+            return -1;
+        }
+        file->dec->get_format = pick_videotoolbox;
+    }
     if (file->packed) {
         // Coded order, then a one-frame I/P delay in decode_one, so a seek
         // emits the same display order as a sequential read.
@@ -398,7 +430,7 @@ SourceFile *source_open(const char *path, char *error, int errorLength) {
             return NULL;
         }
     }
-    if (open_decoder(file, stream, error, errorLength) != 0) {
+    if (open_decoder(file, stream, 0, error, errorLength) != 0) {
         source_close(file);
         return NULL;
     }
@@ -424,7 +456,7 @@ SourceFile *source_open(const char *path, char *error, int errorLength) {
 }
 
 
-SourceFile *source_open_fast(const char *path, char *error, int errorLength) {
+static SourceFile *open_fast(const char *path, int hardware, char *error, int errorLength) {
     silence_logs();
     SourceFile *file = av_mallocz(sizeof(SourceFile));
     if (file == NULL) {
@@ -481,7 +513,7 @@ SourceFile *source_open_fast(const char *path, char *error, int errorLength) {
             file->count = frames > 0 ? frames : 0;
         }
     }
-    if (open_decoder(file, stream, error, errorLength) != 0) {
+    if (open_decoder(file, stream, hardware, error, errorLength) != 0) {
         source_close(file);
         return NULL;
     }
@@ -489,6 +521,14 @@ SourceFile *source_open_fast(const char *path, char *error, int errorLength) {
         if (file->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) file->audioCount++;
     }
     return file;
+}
+
+SourceFile *source_open_fast(const char *path, char *error, int errorLength) {
+    return open_fast(path, 0, error, errorLength);
+}
+
+SourceFile *source_open_videotoolbox(const char *path, char *error, int errorLength) {
+    return open_fast(path, 1, error, errorLength);
 }
 
 void source_close(SourceFile *file) {
@@ -1266,6 +1306,65 @@ int source_frame_crop(SourceFile *file, int index, int x, int y, int width, int 
     file->nextIndex = index + 1;
     file->positioned = 1;
     return 0;
+}
+
+// The stream's transfer, read as matrix_for reads the matrix: untagged is the BT.709 curve (BT.601 has the same one).
+// Curves without a plain inverse here (PQ, HLG, log, linear, SMPTE 240M) are refused.
+static int transfer_for(const AVFrame *frame) {
+    switch (frame->color_trc) {
+    case AVCOL_TRC_UNSPECIFIED:
+    case AVCOL_TRC_RESERVED0:
+    case AVCOL_TRC_RESERVED:
+    case AVCOL_TRC_BT709:
+    case AVCOL_TRC_SMPTE170M:
+    case AVCOL_TRC_BT2020_10:
+    case AVCOL_TRC_BT2020_12: return SOURCE_TRANSFER_BT709;
+    case AVCOL_TRC_IEC61966_2_1: return SOURCE_TRANSFER_SRGB;
+    case AVCOL_TRC_GAMMA22: return SOURCE_TRANSFER_GAMMA22;
+    case AVCOL_TRC_GAMMA28: return SOURCE_TRANSFER_GAMMA28;
+    default: return -1;
+    }
+}
+
+CVPixelBufferRef source_frame_pixels(SourceFile *file, int index, SourceColor *color) {
+    if (arrive(file, index) != 0) return NULL;
+    AVFrame *frame = file->frame;
+    if (frame->format != AV_PIX_FMT_VIDEOTOOLBOX || frame->data[3] == NULL) {
+        snprintf(file->error, sizeof file->error, "Bild %d kommt nicht aus VideoToolbox", index);
+        av_frame_unref(frame);
+        file->positioned = 0;
+        return NULL;
+    }
+    int transfer = transfer_for(frame);
+    if (transfer < 0) {
+        const char *name = av_color_transfer_name(frame->color_trc);
+        snprintf(file->error, sizeof file->error, "Transferfunktion %s wird nicht unterstützt", name != NULL ? name : "?");
+        av_frame_unref(frame);
+        file->positioned = 0;
+        return NULL;
+    }
+    switch (matrix_for(frame)) {
+    case SWS_CS_ITU601: color->kr = 0.299f; color->kb = 0.114f; break;
+    case SWS_CS_SMPTE240M: color->kr = 0.212f; color->kb = 0.087f; break;
+    case SWS_CS_BT2020: color->kr = 0.2627f; color->kb = 0.0593f; break;
+    default: color->kr = 0.2126f; color->kb = 0.0722f; break;
+    }
+    color->fullRange = frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+    color->transfer = transfer;
+    // Where the chroma samples sit on the luma grid; untagged 4:2:0 is MPEG-2/H.264 "left".
+    switch (frame->chroma_location) {
+    case AVCHROMA_LOC_CENTER: color->chromaX = 0.5f; color->chromaY = 0.5f; break;
+    case AVCHROMA_LOC_TOPLEFT: color->chromaX = 0.0f; color->chromaY = 0.0f; break;
+    case AVCHROMA_LOC_TOP: color->chromaX = 0.5f; color->chromaY = 0.0f; break;
+    case AVCHROMA_LOC_BOTTOMLEFT: color->chromaX = 0.0f; color->chromaY = 1.0f; break;
+    case AVCHROMA_LOC_BOTTOM: color->chromaX = 0.5f; color->chromaY = 1.0f; break;
+    default: color->chromaX = 0.0f; color->chromaY = 0.5f; break;
+    }
+    CVPixelBufferRef pixels = CVPixelBufferRetain((CVPixelBufferRef)frame->data[3]);
+    av_frame_unref(frame);
+    file->nextIndex = index + 1;
+    file->positioned = 1;
+    return pixels;
 }
 
 int source_qp(SourceFile *file, uint8_t *qp, int capacity, int *mbWidth, int *mbHeight) {

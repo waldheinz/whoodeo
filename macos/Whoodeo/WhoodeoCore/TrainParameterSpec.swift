@@ -101,7 +101,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
              "Jedes Eingangsbild bekommt seine Block-QPs (16×16, QP/51; MPEG-qscale auf die H.264-Skala umgerechnet) als vierten Kanal in den Extraktor; braucht frame-channels",
              \.qpMap, only: "simple"),
         bool("codec_cond", "codec-cond", .architecture, .newOnly, "Codec-FiLM mit Reglern",
-             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2, unbekannt) und, was die Degradierung mit ihm gemacht hat (Blur-Sigma, Halo-Stärke; Regler der App), und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
+             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2, unbekannt) und, was die Degradierung mit ihm gemacht hat (Blur-Sigma, Halo-Stärke; Regler der App) und die Höhe des Lowbilds, und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
              \.codecCond, only: "simple"),
         choice("dtype", "dtype", .architecture, .newOnly, "Rechen-Datentyp",
                "fp32 oder bf16 im Training", \.dtype, ["fp32", "bf16"]),
@@ -144,7 +144,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         // Daten & Laufzeit
         TrainParameterSpec(
             key: "crop_size", flag: "crop", section: .data, scope: .always, label: "Crop",
-            help: "Seitenlänge des Master-Ausschnitts in Pixeln, 0 = Vollbild, sonst durch 32 teilbar",
+            help: "Seitenlänge des Ziel-Ausschnitts in Pixeln, 0 = Vollbild, sonst durch 32 teilbar",
             kind: .int(0...4096),
             read: { String($0.cropSize ?? 0) },
             write: { config, text in
@@ -160,7 +160,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         ),
         TrainParameterSpec(
             key: "degrade", flag: "degrade", section: .data, scope: .always, label: "Degradierung",
-            help: "JSON-Datei mit Stufen-Gewichten und Degradierungs-Rezepten (Beispiel configs/degrade-default.json im Repo); der Lauf trainiert mit seiner Kopie Models/<lauf>/degrade.json",
+            help: "JSON-Datei mit Lowhöhen und Degradierungs-Rezepten (Beispiel configs/degrade-default.json im Repo); der Lauf trainiert mit seiner Kopie Models/<lauf>/degrade.json",
             kind: .list,
             read: { $0.degrade },
             write: { config, text in
@@ -175,7 +175,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         float("codec_unknown", "codec-unknown", .data, .always, "Codec unbekannt",
               "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“ (alle Slots null)", \.codecUnknown, 0...1),
         int("workers", "workers", .data, .always, "Prefetch-Threads",
-            "Threads, die Master lesen und degradieren; 0 = synchron ohne Hintergrund-Queue", \.workers, 0...32),
+            "Threads, die Originale lesen und degradieren; 0 = synchron ohne Hintergrund-Queue", \.workers, 0...32),
         TrainParameterSpec(
             key: "seed", flag: "seed", section: .data, scope: .always, label: "Seed",
             help: "Startwert für Zufall und Datenreihenfolge", kind: .int(0...Int.max),

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <stdint.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreVideo/CoreVideo.h>
 
 // Source pictures and audio via the local FFmpeg libraries.
 // The Homebrew build this links is GPL. A later build can swap in an LGPL FFmpeg.
@@ -12,6 +14,9 @@ SourceFile *source_open(const char *path, char *error, int errorLength);
 // Training path: no packet timeline scan. Frame times come from the stream
 // frame rate and start_time; source_frame seeks backward and decodes forward.
 SourceFile *source_open_fast(const char *path, char *error, int errorLength);
+// Like source_open_fast, decoding through VideoToolbox: pictures stay on the media engine and come out as
+// CVPixelBuffers (source_frame_pixels). A codec VideoToolbox cannot decode fails the open.
+SourceFile *source_open_videotoolbox(const char *path, char *error, int errorLength);
 // Sets the picture count after a fast open (catalog/DB is authoritative).
 // Also corrects the frame rate when the container header still carries
 // the master's rate, as 2/1 low files written with -fps_mode passthrough do.
@@ -40,6 +45,24 @@ int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *wid
 // Like source_frame, but converts only the window x, y, width, height (x, y on the chroma grid, so even for 4:2:0).
 // Writes width * height * 3 floats. Reads no block QPs.
 int source_frame_crop(SourceFile *file, int index, int x, int y, int width, int height, float *rgb, int capacity);
+
+// Transfer curves of the stream (see source_frame_pixels).
+enum { SOURCE_TRANSFER_BT709 = 0, SOURCE_TRANSFER_SRGB = 1, SOURCE_TRANSFER_GAMMA22 = 2, SOURCE_TRANSFER_GAMMA28 = 3 };
+
+// How to read the YCbCr codes of a picture: the matrix as Kr and Kb, the range, the transfer curve, and the position of
+// the 4:2:0 chroma samples on the luma grid in luma pixels. All from the stream; untagged as source_frame reads it.
+typedef struct SourceColor {
+    float kr;
+    float kb;
+    int fullRange;
+    int transfer;
+    float chromaX;
+    float chromaY;
+} SourceColor;
+
+// Picture `index` of a source_open_videotoolbox file as the decoder's CVPixelBuffer (biplanar 4:2:0, IOSurface
+// backed), retained for the caller, with its colour description. NULL with source_error on failure.
+CVPixelBufferRef source_frame_pixels(SourceFile *file, int index, SourceColor *color) CF_RETURNS_RETAINED;
 
 // Block QPs of the picture source_frame decoded last: the H.264 luma QP of every 16x16 macroblock,
 // row by row, (width+15)/16 by (height+15)/16 bytes. MPEG-4 and MPEG-1/2 quantiser scales come converted

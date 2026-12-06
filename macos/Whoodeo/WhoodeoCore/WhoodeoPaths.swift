@@ -4,9 +4,8 @@ import Foundation
 nonisolated enum WhoodeoPaths {
     static let appDefaultsSuite = "meins.whoodeo.Whoodeo"
     static let cacheDirectoryKey = "cacheDirectory"
-    static let defaultDatasetRootPath = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("storinator/home/whoodeo/train", isDirectory: true)
-        .path
+    /// The originals the trainer reads; `sources.path` is relative to it.
+    static let defaultDatasetRootPath = "/Volumes/Black Element/Whoodeo Train"
 
     static var supportDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -15,7 +14,7 @@ nonisolated enum WhoodeoPaths {
         return url
     }
 
-    /// `$WHOODEO_DB` (like make-low) points the app and the trainer at another file, e.g. a copy for a test.
+    /// `$WHOODEO_DB` points the app and the trainer at another file, e.g. a copy for a test.
     static var databaseURL: URL {
         if let path = ProcessInfo.processInfo.environment["WHOODEO_DB"], !path.isEmpty {
             return URL(fileURLWithPath: (path as NSString).expandingTildeInPath)

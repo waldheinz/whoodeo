@@ -412,7 +412,7 @@ enum TrainCLI {
         var valConfig = config
         valConfig.cropSize = nil
         if let countOverride { valConfig.valCount = countOverride }
-        let data = try TrainDataset(db: db, split: "val", config: valConfig, seed: config.seed)
+        let data = try TrainDataset(scanner: db.sourceScan(), split: "val", config: valConfig, seed: config.seed, runName: run.name)
         let frames = try ValPreview.frames(data: data, count: valConfig.valCount)
         let scores = try ValPreview.run(
             runName: run.name, step: checkpoint.step, model: model, vae: vae, frames: frames, lossFn: lossFn
@@ -450,10 +450,6 @@ enum TrainCLI {
             fputs("Trainingsdaten \(root.path)\n", stdout)
         }
         fputs("Cache \(try db.cacheRoot().path)\n", stdout)
-        fputs(
-            "sources \(counts.sources) (train \(counts.train), val \(counts.val)) · masters \(counts.masters)\n",
-            stdout
-        )
         fputs(
             "runs \(counts.runs) · checkpoints \(counts.checkpoints) · cache-Dateien \(counts.cacheFiles)\n",
             stdout

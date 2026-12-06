@@ -1,16 +1,18 @@
+import CoreVideo
 import Foundation
 import MLX
 
-/// One packed training example: `in_frames` degraded frames, the master at t, and the condition vector (codec, blur sigma).
+/// One packed training example: `in_frames` degraded frames, the target at t, and the condition vector (`FilmCondition`).
 struct TrainSampleMeta: Sendable {
     var name: String
-    /// Frame of the master file that is the target.
+    /// Frame of the original that is the target.
     var frame: Int
-    var rung: String
+    /// Height of the whole low picture the sample was cut from (the FiLM size input).
+    var lowHeight: Int
     /// Recipe and drawn values, e.g. `x264-blur · bicubic · blur 0.81 · crf 21.4 · gop 37 bf 3`.
     var degrade: String
     var codec: SourceCodec
-    /// What the net was told besides the codec, see `DegradePlan.controls`.
+    /// What the net was told besides the codec and the size, see `DegradePlan.controls`.
     var controls: [FilmControl: Float]
 }
 
@@ -22,77 +24,59 @@ struct TrainSample {
     var meta: TrainSampleMeta
 }
 
-/// Reads master windows from the catalog and degrades them on the fly (`DegradeConfig`): the input and the
-/// target come from the same decoded window, so they line up by construction. A sample picks a rung (by the
-/// config's `rungs`), a master of that rung weighted by its frames, then a recipe by weight.
+/// Reads windows of the originals (`SourceScan`: the video files under the dataset root) and degrades them on the fly
+/// (`DegradeConfig`): the input and the target come from the same decoded window, so they line up by construction.
+/// A sample picks a source weighted by its frames, a low height (`low_height`, log-uniform), scales the window of
+/// the original down to twice that height, then runs a recipe drawn by weight.
 final class TrainDataset {
     let split: String
     let config: TrainConfig
     let degrade: DegradeConfig
-    private let root: URL
-    private let rungGroups: [RungGroup]
+    let scanner: SourceScan
+    private let pool: SourcePool
     private let seed: UInt64
     private let unknownChance: Float
     private var syncCursor: TrainCursor?
 
-    var count: Int { rungGroups.reduce(0) { $0 + $1.masters.count } }
-    var rungNames: [String] { rungGroups.map(\.rung) }
-    var rungCounts: [(rung: String, count: Int)] { rungGroups.map { ($0.rung, $0.masters.count) } }
+    var count: Int { pool.sources.count }
 
-    /// One line when the catalog changed, else nil. Example: `Master: +12 (1080: 247)`.
+    /// One line when the catalog changed, else nil. Example: `Quellen: +12 (289)`.
     func changeLog(since previous: TrainDataset) -> String? {
-        let before = Dictionary(uniqueKeysWithValues: previous.rungCounts.map { ($0.rung, $0.count) })
-        let afterKeys = Set(rungGroups.flatMap { $0.masters.map(\.relPath) })
-        let beforeKeys = Set(previous.rungGroups.flatMap { $0.masters.map(\.relPath) })
-        guard afterKeys != beforeKeys else { return nil }
+        let after = Set(pool.sources.map(\.path)), before = Set(previous.pool.sources.map(\.path))
+        guard after != before else { return nil }
         let delta = count - previous.count
-        let sign = delta > 0 ? "+" : ""
-        let changed = rungCounts.filter { $0.count != before[$0.rung] }
-        let listed = (changed.isEmpty ? rungCounts : changed).map { "\($0.rung): \($0.count)" }.joined(separator: ", ")
-        return "Master: \(sign)\(delta) (\(listed))"
+        return "Quellen: \(delta > 0 ? "+" : "")\(delta) (\(count))"
     }
 
-    init(db: WhoodeoDB, split: String, config: TrainConfig, seed: UInt64, log: Bool = true) throws {
-        guard let root = try db.datasetRoot() else {
-            throw CLIError("kein dataset_root in der Datenbank")
-        }
+    /// The sources of `split` from a fresh scan. One scanner serves a whole run, so what it skipped or blocked is
+    /// logged once. `runName` binds the val list (`Models/<run>/val.txt`); `writeVal` writes it at the start of a new run.
+    init(scanner: SourceScan, split: String, config: TrainConfig, seed: UInt64, log: Bool = true, runName: String? = nil, writeVal: Bool = false) throws {
         if config.outFrames > 1 {
             throw CLIError("out-frames \(config.outFrames) braucht eine Stufe, die die Bildrate halbiert; die gibt es im Degradierungs-Baukasten noch nicht")
         }
-        self.root = root
+        self.scanner = scanner
         self.split = split
         self.config = config
         let degrade = try DegradeConfig.load(path: config.degrade)
         self.degrade = degrade
         self.unknownChance = split == "train" ? config.codecUnknown : 0
         self.seed = seed &+ (split == "val" ? 1 : 0)
-        let wanted = (degrade.rungs ?? [:]).filter { $0.value > 0 }.keys.sorted(by: TrainDataset.rungOrder)
-        let catalog = try db.trainingMasters(split: split, rungs: wanted)
         let window = degrade.longestWindow(inFrames: config.inFrames)
-        var kept: [TrainingMaster] = []
-        var skipped = 0
-        for master in catalog {
-            let crop = config.cropSize ?? 4
-            if master.width < crop || master.height < crop || master.frames < window {
-                skipped += 1
-                continue
+        let heights = degrade.lowHeightRange
+        let found = scanner.scan(minHeight: 2 * heights.last!, minFrames: window)
+        if let runName {
+            try scanner.bindVal(runName: runName, seed: config.seed, write: writeVal, from: found.map(\.path))
+        }
+        let kept = scanner.withSplit(found).filter { $0.split == split }
+        if kept.isEmpty {
+            if split == "val", let runName {
+                throw CLIError("keine der Val-Quellen aus Models/\(runName)/val.txt ist noch vorhanden")
             }
-            kept.append(master)
+            throw CLIError("keine \(split)-Quellen unter \(scanner.root.path)")
         }
-        for rung in wanted where !kept.contains(where: { $0.rung == rung }) {
-            throw CLIError("Stufe \(rung) hat keine \(split)-Master")
-        }
-        if kept.isEmpty { throw CLIError("keine \(split)-Master im Katalog") }
-        self.rungGroups = Dictionary(grouping: kept, by: \.rung).keys.sorted(by: TrainDataset.rungOrder).map { rung in
-            RungGroup(rung: rung, weight: degrade.rungs?[rung] ?? 1, masters: kept.filter { $0.rung == rung })
-        }
+        self.pool = SourcePool(sources: kept)
         if log {
-            fputs("dataset \(split): \(kept.count) Master, \(rungGroups.count) Stufen, \(skipped) übersprungen (zu klein oder kürzer als \(window) Bilder)\n", stderr)
-            let weightSum = rungGroups.reduce(0) { $0 + $1.weight }
-            for group in rungGroups {
-                let share = weightSum > 0 ? 100 * Double(group.weight) / Double(weightSum) : 0
-                fputs("  Stufe \(group.rung): \(group.masters.count) Master, Gewicht \(group.weight) (\(String(format: "%.1f", share)) %)\n", stderr)
-            }
+            fputs("dataset \(split): \(kept.count) Quellen, Lowhöhe \(heights.first!)…\(heights.last!)\n", stderr)
             if split == "train" {
                 let total = degrade.recipes.reduce(0) { $0 + ($1.weight ?? 1) }
                 let recipes = degrade.recipes.map { "\($0.name) \(String(format: "%.0f", 100 * ($0.weight ?? 1) / total)) %" }
@@ -101,19 +85,9 @@ final class TrainDataset {
         }
     }
 
-    /// Numeric rungs (480, 720, 1080) in size order; anything else after them, by name.
-    static func rungOrder(_ a: String, _ b: String) -> Bool {
-        switch (Int(a), Int(b)) {
-        case let (x?, y?) where x != y: return x < y
-        case (_?, nil): return true
-        case (nil, _?): return false
-        default: return a < b
-        }
-    }
-
     func makeCursor(seed: UInt64? = nil) -> TrainCursor {
         TrainCursor(
-            root: root, rungGroups: rungGroups, degrade: degrade, config: config,
+            scanner: scanner, pool: pool, degrade: degrade, config: config,
             unknownChance: unknownChance, seed: seed ?? self.seed
         )
     }
@@ -129,7 +103,7 @@ final class TrainDataset {
         try makeCursor().previewSamples(count, map: map)
     }
 
-    /// The queue holds two batches per worker, so a few slow samples (a cold seek into a 1080 master) do not drain it at once.
+    /// The queue holds two batches per worker, so a few slow samples (a cold seek into an original) do not drain it at once.
     func prefetcher(workers: Int, batch: Int) -> TrainPrefetcher {
         TrainPrefetcher(dataset: self, workers: workers, batchSize: batch, capacity: max(5, 2 * workers), seed: seed)
     }
@@ -191,21 +165,24 @@ final class TrainDataset {
     }
 }
 
-/// One independent reader: own FFmpeg handles and degrade context (contexts are not thread-safe).
+/// One independent reader: own FFmpeg handles, GPU scaler and degrade context (contexts are not thread-safe).
 final class TrainCursor {
-    private let root: URL
-    private let rungGroups: [RungGroup]
+    private let scanner: SourceScan
+    private let pool: SourcePool
     private let degrade: DegradeConfig
     private let config: TrainConfig
     private let unknownChance: Float
     private let seed: UInt64
     private var rng: SplitMix64
-    private var handles = LRUHandleCache(limit: 8)
+    /// Each open VideoToolbox decoder keeps its own pool of 4K pictures in VTDecoderXPCService (about 150 MB), so a
+    /// worker keeps only two files open.
+    private var handles = LRUHandleCache(limit: 2)
     private let context: OpaquePointer
+    private var gpu: GPUScaler?
 
-    init(root: URL, rungGroups: [RungGroup], degrade: DegradeConfig, config: TrainConfig, unknownChance: Float, seed: UInt64) {
-        self.root = root
-        self.rungGroups = rungGroups
+    init(scanner: SourceScan, pool: SourcePool, degrade: DegradeConfig, config: TrainConfig, unknownChance: Float, seed: UInt64) {
+        self.scanner = scanner
+        self.pool = pool
         self.degrade = degrade
         self.config = config
         self.unknownChance = unknownChance
@@ -220,8 +197,16 @@ final class TrainCursor {
         var lows: [MLXArray] = []
         var highs: [MLXArray] = []
         var conds: [MLXArray] = []
-        for _ in 0..<size {
-            let sample = try nextSample(rng: &rng)
+        while lows.count < size {
+            let sample: TrainSample
+            do {
+                sample = try nextSample(rng: &rng)
+            } catch let failure as SourceFailure {
+                // The file is blocked until it changes; the next draw takes another one.
+                scanner.block(failure.source, failure.error)
+                handles.drop(scanner.root.appendingPathComponent(failure.source.path))
+                continue
+            }
             lows.append(sample.low)
             highs.append(sample.high)
             conds.append(sample.condition)
@@ -232,23 +217,45 @@ final class TrainCursor {
     func previewSamples(_ count: Int, map: (TrainSample) -> TrainSample = { $0 }) throws -> [TrainSample] {
         try (0 ..< max(count, 0)).map { index in
             var own = SplitMix64(seed: seed ^ (UInt64(index + 1) &* 0xD1B54A32D192ED03))
-            return map(try nextSample(rng: &own))
+            while true {
+                do {
+                    return map(try nextSample(rng: &own))
+                } catch let failure as SourceFailure {
+                    scanner.block(failure.source, failure.error)
+                    handles.drop(scanner.root.appendingPathComponent(failure.source.path))
+                }
+            }
         }
     }
 
     private func nextSample(rng: inout SplitMix64) throws -> TrainSample {
-        let master = pickMaster(&rng)
-        let handle = try handles.open(root.appendingPathComponent(master.relPath), label: master.relPath, frames: master.frames)
-        let plan = DegradePlan(recipe: pickRecipe(&rng), masterFPS: handle.fps, rng: &rng)
+        let source = try pool.pick(rng.next(), skipping: scanner)
+        let handle: SourceHandle
+        do {
+            handle = try handles.open(scanner.root.appendingPathComponent(source.path), label: source.path)
+        } catch {
+            throw SourceFailure(source: source, error: error)
+        }
+        let plan = DegradePlan(recipe: pickRecipe(&rng), sourceFPS: handle.fps, rng: &rng)
         let radius = config.inFrames / 2
         let pre = Self.integer(degrade.prerollRange, &rng)
         let post = Self.integer(degrade.trailRange, &rng)
         // Low pictures pre + inFrames + post; a stage that changes the rate (`interlace`) makes each of them from
-        // `ratio` master pictures, so the window holds that many more.
+        // `ratio` target pictures, so the window holds that many more.
         let lowLength = pre + config.inFrames + post
         let ratio = plan.frameRatio
         let length = lowLength * ratio
-        let start = Int(rng.next() % UInt64(master.frames - length + 1))
+        let start = Int(rng.next() % UInt64(source.frames - length + 1))
+
+        // The target picture: twice a low height drawn log-uniform from `low_height` (even, so both sides of the whole
+        // target are multiples of 4), the width in the original's aspect. The original is only ever scaled down.
+        let heights = degrade.lowHeightRange.map { log(Double($0)) }
+        let lowHeight = Int((exp(heights.first! + Double(rng.unit()) * (heights.last! - heights.first!)) / 2).rounded()) * 2
+        let pictureH = 2 * lowHeight
+        guard pictureH <= handle.height else {
+            throw CLIError("\(source.path): \(handle.height) Zeilen, zu wenig für ein Ziel von \(pictureH)")
+        }
+        let pictureW = min(Int((Double(handle.width * pictureH) / Double(handle.height) / 4).rounded()) * 4, handle.width - handle.width % 4)
 
         // Target crop at an even origin; around it a margin per side (even, inside the picture) that is encoded too
         // and cut away afterwards. Width and height of the encoded half-size window stay even for 4:2:0.
@@ -257,38 +264,46 @@ final class TrainCursor {
         if let crop = config.cropSize {
             cropW = crop
             cropH = crop
-            ox = Int(rng.next() % UInt64((handle.width - crop) / 2 + 1)) * 2
-            oy = Int(rng.next() % UInt64((handle.height - crop) / 2 + 1)) * 2
+            ox = Int(rng.next() % UInt64((pictureW - crop) / 2 + 1)) * 2
+            oy = Int(rng.next() % UInt64((pictureH - crop) / 2 + 1)) * 2
             let margin = degrade.marginRange
             func side(_ room: Int) -> Int { min(Self.integer(margin, &rng) & ~1, room) }
             left = side(ox)
-            right = side(handle.width - ox - crop)
+            right = side(pictureW - ox - crop)
             top = side(oy)
-            bottom = side(handle.height - oy - crop)
+            bottom = side(pictureH - oy - crop)
             if (left + right) % 4 != 0 { if right >= 2 { right -= 2 } else { left -= 2 } }
             if (top + bottom) % 4 != 0 { if bottom >= 2 { bottom -= 2 } else { top -= 2 } }
         } else {
-            cropW = handle.width - handle.width % 4
-            cropH = handle.height - handle.height % 4
+            cropW = pictureW
+            cropH = pictureH
         }
         let fullW = cropW + left + right, fullH = cropH + top + bottom
 
-        let tMaster = Date()
+        // The same window of the original, decoded by VideoToolbox and scaled down to the target on the GPU
+        // (linear light, Lanczos3), picture by picture while the next one decodes.
+        let tSource = Date()
+        let targetWindow = GPUScaler.Window(pictureWidth: pictureW, pictureHeight: pictureH, x: ox - left, y: oy - top, width: fullW, height: fullH)
         var pixels = [Float](repeating: 0, count: length * fullW * fullH * 3)
-        try pixels.withUnsafeMutableBufferPointer { buffer in
-            for i in 0..<length {
-                try handle.readCrop(
-                    frame: start + i, x: ox - left, y: oy - top, width: fullW, height: fullH,
-                    into: buffer.baseAddress! + i * fullW * fullH * 3
-                )
+        let scaler = try gpu ?? GPUScaler()
+        gpu = scaler
+        try scaler.begin(count: length, width: fullW, height: fullH)
+        for i in 0..<length {
+            let picture: (pixels: CVPixelBuffer, color: SourceColor)
+            do {
+                picture = try handle.pixels(frame: start + i)
+            } catch {
+                throw SourceFailure(source: source, error: error)
             }
+            try scaler.scale(picture.pixels, color: picture.color, window: targetWindow, index: i)
         }
-        // Low picture k is made from master pictures k · ratio ..< (k + 1) · ratio, its target is the first of them.
+        try pixels.withUnsafeMutableBufferPointer { try scaler.finish(into: $0.baseAddress!, floats: $0.count) }
+        // Low picture k is made from target pictures k · ratio ..< (k + 1) · ratio, its target is the first of them.
         let target = (pre + radius) * ratio
         let highPlanar = pixels.withUnsafeBufferPointer {
             TrainDataset.cut($0, index: target, fullWidth: fullW, fullHeight: fullH, x: left, y: top, width: cropW, height: cropH)
         }
-        ValClock.decodeMaster += Date().timeIntervalSince(tMaster)
+        ValClock.decodeSource += Date().timeIntervalSince(tSource)
 
         let tDegrade = Date()
         var w = fullW, h = fullH
@@ -324,7 +339,7 @@ final class TrainCursor {
                         }
                     }
                 }
-                if failed { throw CLIError("\(master.relPath): \(String(cString: degrade_error(context)))") }
+                if failed { throw CLIError("\(source.path): \(String(cString: degrade_error(context)))") }
                 pixels = scaled
                 w = sw
                 h = sh
@@ -343,7 +358,7 @@ final class TrainCursor {
                         degrade_interlace(context, src.baseAddress!, Int32(count), Int32(w), Int32(h), dst.baseAddress!) != 0
                     }
                 }
-                if failed { throw CLIError("\(master.relPath): \(String(cString: degrade_error(context)))") }
+                if failed { throw CLIError("\(source.path): \(String(cString: degrade_error(context)))") }
                 pixels = woven
                 count /= 2
             }
@@ -357,7 +372,7 @@ final class TrainCursor {
             return degrade_encode(context, &encode, pixels, Int32(count), Int32(w), Int32(h), &decoded, &qp, Int32(qp.count))
         }
         if status != 0 {
-            throw CLIError("\(master.relPath) ab Bild \(start) (\(plan.label)): \(String(cString: degrade_error(context)))")
+            throw CLIError("\(source.path) ab Bild \(start) (\(plan.label)): \(String(cString: degrade_error(context)))")
         }
         let lx = left / 2, ly = top / 2, lw = cropW / 2, lh = cropH / 2
         let window = pre ..< pre + config.inFrames
@@ -380,9 +395,12 @@ final class TrainCursor {
         let sample = TrainSample(
             low: MLXArray(lowNHWC, [1, lh, lw, (config.qpMap ? 4 : 3) * config.inFrames]),
             high: MLXArray(highNHWC, [1, cropH, cropW, 3]),
-            condition: MLXArray(codec.vector(size: config.netConditionSize, controls: plan.controls), [1, config.netConditionSize]),
+            condition: MLXArray(
+                Array(codec.vector(controls: plan.controls, lowHeight: lowHeight).prefix(config.netConditionSize)),
+                [1, config.netConditionSize]
+            ),
             unknown: unknown,
-            meta: TrainSampleMeta(name: master.name, frame: start + target, rung: master.rung, degrade: plan.label, codec: plan.codec, controls: plan.controls)
+            meta: TrainSampleMeta(name: source.name, frame: start + target, lowHeight: lowHeight, degrade: plan.label, codec: plan.codec, controls: plan.controls)
         )
         ValClock.preprocess += Date().timeIntervalSince(tPrep)
         return sample
@@ -390,20 +408,6 @@ final class TrainCursor {
 
     private static func integer(_ values: [Int], _ rng: inout SplitMix64) -> Int {
         values.count == 1 ? values[0] : values[0] + Int(rng.next() % UInt64(values[1] - values[0] + 1))
-    }
-
-    private func pickMaster(_ rng: inout SplitMix64) -> TrainingMaster {
-        let total = rungGroups.reduce(0) { $0 + $1.weight }
-        var rest = Int(rng.next() % UInt64(total))
-        var group = rungGroups.last!
-        for candidate in rungGroups {
-            if rest < candidate.weight {
-                group = candidate
-                break
-            }
-            rest -= candidate.weight
-        }
-        return group.pick(rng.next())
     }
 
     private func pickRecipe(_ rng: inout SplitMix64) -> DegradeConfig.Recipe {
@@ -417,29 +421,25 @@ final class TrainCursor {
     }
 }
 
-/// The masters of one rung. A sample draws this rung by `weight`, then `pick` draws a master weighted by its frames.
-struct RungGroup {
-    let rung: String
-    let weight: Int
-    let masters: [TrainingMaster]
-    private let ends: [Int]
+/// A source that failed to open or decode in the middle of a sample.
+struct SourceFailure: Error {
+    var source: TrainingSource
+    var error: Error
+}
 
-    init(rung: String, weight: Int, masters: [TrainingMaster]) {
-        self.rung = rung
-        self.weight = weight
-        self.masters = masters
-        var sum = 0
-        ends = masters.map { sum += $0.frames; return sum }
-    }
+/// The sources of a split; `pick` draws one weighted by its frames, leaving out the ones the scanner blocked since.
+struct SourcePool {
+    let sources: [TrainingSource]
 
-    func pick(_ random: UInt64) -> TrainingMaster {
-        let r = Int(random % UInt64(ends.last!))
-        var lo = 0, hi = ends.count - 1
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if ends[mid] > r { hi = mid } else { lo = mid + 1 }
+    func pick(_ random: UInt64, skipping scanner: SourceScan) throws -> TrainingSource {
+        let live = sources.filter { !scanner.isBlocked($0) }
+        guard !live.isEmpty else { throw CLIError("alle Quellen sind gesperrt") }
+        var r = Int(random % UInt64(live.reduce(0) { $0 + $1.frames }))
+        for source in live {
+            if r < source.frames { return source }
+            r -= source.frames
         }
-        return masters[lo]
+        return live.last!
     }
 }
 
@@ -548,6 +548,12 @@ final class LRUHandleCache {
 
     init(limit: Int) { self.limit = limit }
 
+    /// Closes and forgets the handle of `url`, so the next sample from it opens the file again.
+    func drop(_ url: URL) {
+        maps.removeValue(forKey: url.path)?.close()
+        order.removeAll { $0 == url.path }
+    }
+
     func open(_ url: URL, label: String? = nil, frames: Int? = nil, qp: Bool = false) throws -> SourceHandle {
         let key = url.path
         if let hit = maps[key] {
@@ -571,7 +577,8 @@ final class LRUHandleCache {
     }
 }
 
-/// Thin wrapper around `source_open_fast` / `source_frame`: master windows for training, whole pictures with QPs for qp-check.
+/// Thin wrapper around the FFmpeg reader: VideoToolbox pictures of the originals for training, or (with `qp`) whole
+/// pictures with block QPs for qp-check, which only the software decoder gives.
 final class SourceHandle {
     let url: URL
     /// What errors call the file: its path relative to the dataset root, else the full path.
@@ -595,11 +602,13 @@ final class SourceHandle {
         self.qp = qp
         var message = [CChar](repeating: 0, count: 512)
         let opened = message.withUnsafeMutableBufferPointer { buffer in
-            url.path.withCString { source_open_fast($0, buffer.baseAddress, Int32(buffer.count)) }
+            url.path.withCString {
+                qp ? source_open_fast($0, buffer.baseAddress, Int32(buffer.count)) : source_open_videotoolbox($0, buffer.baseAddress, Int32(buffer.count))
+            }
         }
         guard let opened else {
             let detail = String(cString: message)
-            throw CLIError(detail.isEmpty ? "kein Bild in \(label)" : "\(label): \(detail)")
+            throw CLIError(detail.isEmpty ? "kein Bild in \(self.label)" : "\(self.label): \(detail)")
         }
         var count = Int(source_count(opened))
         if let expected = expectedCount, expected > 0 {
@@ -610,7 +619,7 @@ final class SourceHandle {
         let height = Int(source_height(opened))
         guard count > 0, width > 0, height > 0 else {
             source_close(opened)
-            throw CLIError("keine Bilder in \(label)")
+            throw CLIError("keine Bilder in \(self.label)")
         }
         self.reader = opened
         self.width = width
@@ -618,11 +627,14 @@ final class SourceHandle {
         self.count = count
     }
 
-    /// Planar RGB of the window x, y, width, height of `frame` into `rgb` (width · height · 3 floats), without the cache.
-    func readCrop(frame: Int, x: Int, y: Int, width cropW: Int, height cropH: Int, into rgb: UnsafeMutablePointer<Float>) throws {
+    /// Picture `frame` as VideoToolbox gave it, with the stream's colour description.
+    func pixels(frame: Int) throws -> (pixels: CVPixelBuffer, color: SourceColor) {
         guard let reader else { throw CLIError("Quelle schon geschlossen: \(label)") }
-        let status = source_frame_crop(reader, Int32(frame), Int32(x), Int32(y), Int32(cropW), Int32(cropH), rgb, Int32(cropW * cropH * 3))
-        guard status == 0 else { throw CLIError("\(label) Bild \(frame): \(String(cString: source_error(reader)))") }
+        var color = SourceColor()
+        guard let pixels = source_frame_pixels(reader, Int32(frame), &color) else {
+            throw CLIError("\(label) Bild \(frame): \(String(cString: source_error(reader)))")
+        }
+        return (pixels, color)
     }
 
     /// The same window of the picture and, when this handle reads them, of its QP plane (QP/51 per pixel).

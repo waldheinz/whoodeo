@@ -25,7 +25,7 @@ extension TrainLoop {
         MLXCache.useTrainLimit()
         seed(config.seed)
 
-        let trainData = try TrainDataset(db: db, split: "train", config: config, seed: config.seed)
+        let trainData = try TrainDataset(scanner: db.sourceScan(), split: "train", config: config, seed: config.seed)
         let prefetch: TrainPrefetcher?
         if config.workers > 0 {
             prefetch = trainData.prefetcher(workers: config.workers, batch: config.batch)

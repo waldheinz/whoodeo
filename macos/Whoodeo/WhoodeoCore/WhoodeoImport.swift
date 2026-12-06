@@ -2,8 +2,6 @@ import Foundation
 import GRDB
 
 nonisolated struct ImportReport: Sendable {
-    var sourcesInserted = 0
-    var mastersInserted = 0
     var runsInserted = 0
     var checkpointsInserted = 0
     var cacheFilesInserted = 0
@@ -137,16 +135,6 @@ nonisolated extension WhoodeoDB {
     }
 
     // MARK: - Package and catalog helpers
-
-    /// Stable 10% validation split from the title name (FNV-1a), independent of catalog order.
-    static func titleSplit(_ name: String) -> String {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in name.utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 1_099_511_628_211
-        }
-        return hash % 10 == 0 ? "val" : "train"
-    }
 
     static func collectPackages(in folder: URL) -> [URL] {
         let items = (try? FileManager.default.contentsOfDirectory(
