@@ -11,6 +11,8 @@ struct QueuedFilm {
     var known: Coverage
     /// The pictures of the film's range, or of the whole film.
     var range: Range<Int>
+    /// The FiLM inputs this archive was opened with; passed with every request.
+    var condition: RequestCondition?
 }
 
 /// Fills the films that are not on screen, one after another in list order, each with its stored
@@ -80,7 +82,7 @@ final class FilmQueue {
     }
 
     private func needsWork(_ film: OpenFilm) -> Bool {
-        guard film.id != session.scriptCurrentFilmID, skipped[film.id] == nil else { return false }
+        guard film.id != session.scriptCurrentFilmID, skipped[film.id] == nil, film.fill else { return false }
         guard let path = film.upscaler, !path.isEmpty, session.libraryModel(path: path) != nil else { return false }
         if session.exports[film.id] != nil, session.exports[film.id]?.isDone != true { return false }
         if (session.progress[film.id] ?? 0) < 1 { return true }
@@ -132,15 +134,18 @@ final class FilmQueue {
                                 case .failure(let error):
                                     self.fail(film.id, error.localizedDescription)
                                 case .success(let facts):
-                                    var condition: String?
+                                    var tag: String?
+                                    var condition: RequestCondition?
                                     if info.takesCondition {
                                         let codec = CLI.wantedCodec(choice, film: facts.codec)
-                                        let controls = self.session.controls.filter { info.controls.contains($0.key) }
+                                        let stored = InferenceSettings.controls(from: film.controls)
+                                        let controls = Dictionary(uniqueKeysWithValues: info.controls.map { ($0, stored[$0] ?? 0) })
+                                        condition = RequestCondition(codec: codec, controls: controls)
                                         self.engine.setCondition(codec, controls: controls)
-                                        condition = InferenceSettings.cacheTag(codec: codec, controls: controls)
+                                        tag = InferenceSettings.cacheTag(codec: codec, controls: controls)
                                     }
                                     let used = facts.cycle == nil ? nil : map
-                                    self.adopt(film, model: model.url, source: source, facts: facts, map: used, fields: info.outFrames, condition: condition)
+                                    self.adopt(film, model: model.url, source: source, facts: facts, map: used, fields: info.outFrames, tag: tag, condition: condition)
                                 }
                             }
                         }
@@ -175,14 +180,15 @@ final class FilmQueue {
         }
     }
 
-    private func adopt(_ film: OpenFilm, model: URL, source: URL, facts: FilmFacts, map: FrameMap?, fields: Int, condition: String?) {
-        let tag = FrameStore.archiveTag(condition, map, fields: fields)
+    private func adopt(_ film: OpenFilm, model: URL, source: URL, facts: FilmFacts, map: FrameMap?, fields: Int, tag: String?, condition: RequestCondition?) {
+        let archive = FrameStore.archiveTag(tag, map, fields: fields)
         do {
-            let store = try FrameStore.open(filmID: film.id, model: model, count: facts.count, condition: tag)
+            let store = try FrameStore.open(filmID: film.id, model: model, count: facts.count, condition: archive)
             let span = Session.span(film.range, starts: facts.starts, count: facts.count)
             target = QueuedFilm(
                 id: film.id, source: source, map: map, fields: fields, store: store,
-                known: store.coverage(), range: span.lowerBound..<(span.upperBound + 1)
+                known: store.coverage(), range: span.lowerBound..<(span.upperBound + 1),
+                condition: condition
             )
             loading = nil
             noteProgress()
@@ -200,10 +206,14 @@ final class FilmQueue {
         pump()
     }
 
+    /// Every film in the queue has its fill on, so what it computes goes to its archive.
+    private static let writing = FillGate(on: true)
+
     private func request(_ index: Int, in target: QueuedFilm) {
         inFlight.append(index)
         let mine = token
-        engine.request(index, store: target.store, qos: .utility) { [weak self] result in
+        let pictures = Pictures(key: target.id, archive: target.store, ram: nil, gate: Self.writing)
+        engine.request(index, pictures: pictures, condition: target.condition, qos: .utility) { [weak self] result in
             Task { @MainActor in
                 guard let self, self.token == mine else { return }
                 self.inFlight.removeAll { $0 == index }

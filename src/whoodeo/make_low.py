@@ -16,6 +16,7 @@ the masters while it trains (see `DegradeConfig` and README).
 
 import argparse
 import json
+import random
 import shutil
 import signal
 import subprocess
@@ -435,21 +436,26 @@ def sar_factors(sar):
     return num, den
 
 
-def input_matrix(color_space):
-    if not color_space:
-        return "bt709"
-    return MATRIX_ALL.get(color_space)
+def input_matrix(color_space, width=None, height=None):
+    if color_space:
+        return MATRIX_ALL.get(color_space)
+    # Untagged: same rule as SourceReader and typical players.
+    if height is not None and width is not None and height < 720 and width < 1280:
+        return "smpte170m"
+    return "bt709"
 
 
 def master_filter(width, height, matrix, color_range, scale_flags="lanczos"):
     irange = "pc" if color_range in {"pc", "jpeg"} else "tv"
-    fast = "1" if matrix == "bt709" else "0"
+    # Matrix only. ffmpeg's full primaries path (fast=0) is inaccurate here (errors of tens
+    # of /255); BT.601 and BT.709 primaries are close, and the YUV coefficients are what
+    # the tag change must follow.
     # setpts numbers frames in display order. A source can name two pictures
     # with one timestamp; passthrough would keep that, and mpeg4 then refuses it.
     return (
         "setpts=N/(FRAME_RATE*TB),"
         f"colorspace=iall={matrix}:all=bt709:irange={irange}:range=tv:"
-        f"format=yuv444p12:dither=none:fast={fast},"
+        f"format=yuv444p12:dither=none:fast=1,"
         f"scale={width}:{height}:flags={scale_flags}+accurate_rnd+full_chroma_int+full_chroma_inp:"
         "sws_dither=none,setsar=1,format=yuv444p10le,"
         "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
@@ -730,7 +736,7 @@ def encode_master(
     """Encode src to a 10-bit 4:4:4 HEVC master at out_w by out_h.
 
     With `seek` (seconds) the master starts there and holds in_packets frames: a piece."""
-    matrix = input_matrix(matrix_name)
+    matrix = input_matrix(matrix_name, width, height)
     if matrix is None:
         print(f"{label}: unsupported color matrix {matrix_name}", file=sys.stderr)
         return None
@@ -918,7 +924,7 @@ def produce_planned(src, title, planned, probed, orig_dir, force, conn, dry_run=
                 names.append(name)
                 continue
             if kind == "encode":
-                if input_matrix(probed["matrix"]) is None:
+                if input_matrix(probed["matrix"], probed["width"], probed["height"]) is None:
                     print(
                         f"{name}: unsupported color matrix {probed['matrix']}",
                         file=sys.stderr,
@@ -1138,7 +1144,10 @@ def masters_main(argv):
             )
             failed = failed or one_failed
         pieces = PieceMaker(conn, root, rungs)
-        for master in catalog.unwritten_pieces(conn, catalog.load_masters(conn)):
+        # Random order, so every interrupted run still spreads its pieces over many titles.
+        todo = list(catalog.unwritten_pieces(conn, catalog.load_masters(conn)))
+        random.shuffle(todo)
+        for master in todo:
             if not pieces.usable(master):
                 continue
             if args.dry_run:

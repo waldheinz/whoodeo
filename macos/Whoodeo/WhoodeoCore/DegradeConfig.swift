@@ -9,17 +9,20 @@ import Foundation
 ///       "recipes": [
 ///         {"name": "x264-blur", "weight": 1, "stages": [
 ///           {"type": "scale", "filter": ["bicubic"]},
-///           {"type": "blur", "chance": 1, "sigma": [0.4, 1.2]},
+///           {"type": "blur", "sigma": [0, 2]},
+///           {"type": "sharpen", "radius": [0, 3], "amount": [0, 0.75]},
 ///           {"type": "x264", "crf": [18, 26], "preset": "medium", "gop": [12, 250], "bframes": [0, 3]}
 ///         ]}
 ///       ]
 ///     }
 ///
-/// Ranges are `[low, high]` (uniform) or `[value]`. Stages run in the given order on the master window (with its
-/// margin); `scale` halves it (the net upscales 2×) and comes exactly once, the encoder (`x264`, `mpeg4` or `mpeg2`)
-/// is last. `blur` (sigma in pixels at that point of the chain), `sharpen` (unsharp mask on luma, `radius` is its Gaussian
-/// sigma in pixels, `amount` the strength: edge enhancement with halos) and `noise` (sigma on the 0..1 scale) take
-/// `chance`, the probability that they run at all (default 1).
+/// Ranges are `[low, high]` or `[value]`. `blur.sigma` and `sharpen.radius` are drawn as
+/// `low + (high - low) · u²` (u uniform in 0..1), so small values come more often; the other ranges are uniform.
+/// Stages run in the given order on the master window (with its margin); `scale` halves it (the net upscales 2×)
+/// and comes exactly once, the encoder (`x264`, `mpeg4` or `mpeg2`) is last. `blur` (sigma in pixels at that point
+/// of the chain) and `sharpen` (unsharp mask on luma, `radius` is its Gaussian sigma in pixels, `amount` the
+/// strength: edge enhancement with halos) always run. `noise` (sigma on the 0..1 scale) takes `chance`, the
+/// probability that it runs at all (default 1).
 struct DegradeConfig: Codable, Equatable, Sendable {
     /// Sampling weight per rung. Missing: every rung of the catalog, weight 1.
     var rungs: [String: Int]?
@@ -77,9 +80,9 @@ struct DegradeConfig: Codable, Equatable, Sendable {
     ]
     private static let stageKeys: [String: Set<String>] = [
         "scale": ["filter"],
-        "blur": ["chance", "sigma"],
+        "blur": ["sigma"],
         "noise": ["chance", "sigma"],
-        "sharpen": ["chance", "radius", "amount"],
+        "sharpen": ["radius", "amount"],
         "interlace": ["min_fps"],
         "decimate": ["factor", "min_fps"],
         "x264": ["crf", "preset", "gop", "bframes"],
@@ -177,6 +180,9 @@ struct DegradeConfig: Codable, Equatable, Sendable {
                     }
                 case "blur", "noise":
                     try range(stage.sigma, "\(stage.type).sigma", name, low: 0)
+                    if stage.type == "blur", let high = stage.sigma?.last, high > Double(FilmControl.sharpness.maximum) {
+                        throw CLIError("Rezept \(name): blur.sigma reicht bis \(high), das FiLM-Maximum ist \(FilmControl.sharpness.maximum)")
+                    }
                 case "decimate":
                     if (stage.factor ?? 2) < 2 { throw CLIError("Rezept \(name): decimate braucht factor ab 2") }
                     if let minFps = stage.min_fps, minFps < 0 { throw CLIError("Rezept \(name): min_fps ist negativ") }
@@ -189,8 +195,11 @@ struct DegradeConfig: Codable, Equatable, Sendable {
                         throw CLIError("Rezept \(name): interlace läuft nach scale")
                     }
                 case "sharpen":
-                    try range(stage.radius, "sharpen.radius", name, low: 0.1)
+                    try range(stage.radius, "sharpen.radius", name, low: 0)
                     try range(stage.amount, "sharpen.amount", name, low: 0)
+                    if let high = stage.amount?.last, high > Double(FilmControl.halo.maximum) {
+                        throw CLIError("Rezept \(name): sharpen.amount reicht bis \(high), das FiLM-Maximum ist \(FilmControl.halo.maximum)")
+                    }
                 case "x264":
                     try range(stage.crf, "x264.crf", name, low: 0)
                     try range(stage.gop, "x264.gop", name, low: 1)
@@ -252,7 +261,7 @@ struct DegradePlan {
     var frameRatio: Int
     var codec: SourceCodec
     /// What the net is told about the low besides the codec (`FilmControl`): sharpness is the blur sigma that was applied,
-    /// halo the sharpen amount. 0 without that stage or when its chance missed; noise does not count. Several blurs add up
+    /// halo the sharpen amount. 0 without that stage; a noise stage does not count. Several blurs add up
     /// as Gaussians do (root of the sum of squares), several sharpens add their amounts.
     var controls: [FilmControl: Float]
     var encode: DegradeEncode
@@ -263,6 +272,12 @@ struct DegradePlan {
     init(recipe: DegradeConfig.Recipe, masterFPS: Double, rng: inout SplitMix64) {
         func uniform(_ values: [Double]) -> Double {
             values.count == 1 ? values[0] : values[0] + Double(rng.unit()) * (values[1] - values[0])
+        }
+        /// Small values more often: x = lo + (hi - lo) · u².
+        func quadratic(_ values: [Double]) -> Double {
+            if values.count == 1 { return values[0] }
+            let u = Double(rng.unit())
+            return values[0] + u * u * (values[1] - values[0])
         }
         func integer(_ values: [Int]) -> Int {
             values.count == 1 ? values[0] : values[0] + Int(rng.next() % UInt64(values[1] - values[0] + 1))
@@ -288,15 +303,15 @@ struct DegradePlan {
                 steps.append(.interlace)
                 parts.append("yadif")
             case "sharpen":
-                let radius = uniform(stage.radius!)
+                let radius = quadratic(stage.radius!)
                 let amount = uniform(stage.amount!)
-                guard Double(rng.unit()) < (stage.chance ?? 1) else { continue }
                 steps.append(.sharpen(radius: Float(radius), amount: Float(amount)))
                 parts.append(String(format: "sharpen %.1f/%.2f", radius, amount))
             case "blur", "noise":
-                // Draw the value either way, so the chance does not shift the following draws.
-                let sigma = uniform(stage.sigma!)
-                guard Double(rng.unit()) < (stage.chance ?? 1) else { continue }
+                let sigma = stage.type == "blur" ? quadratic(stage.sigma!) : uniform(stage.sigma!)
+                if stage.type == "noise" {
+                    guard Double(rng.unit()) < (stage.chance ?? 1) else { continue }
+                }
                 steps.append(stage.type == "blur" ? .blur(sigma: Float(sigma)) : .noise(sigma: Float(sigma)))
                 parts.append(String(format: "%@ %.2f", stage.type, sigma))
             default:

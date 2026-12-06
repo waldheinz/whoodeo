@@ -56,8 +56,14 @@
             <property name="comparison cached" code="Wcmk" type="boolean" access="r" description="Das aktuelle Bild liegt im Cache des Vergleichsmodells.">
                 <cocoa key="scriptComparisonCached"/>
             </property>
-            <property name="fill enabled" code="Wfil" type="boolean" access="rw" description="Fehlende Bilder im Hintergrund rechnen und speichern.">
+            <property name="fill enabled" code="Wfil" type="boolean" access="rw" description="Fehlende Bilder des gezeigten Films im Hintergrund rechnen und in den Cache schreiben. Gilt pro Film. Nur damit gelangen Bilder in den Cache; Modell, Codec, Regler oder Zeitstruktur zu ändern schaltet es aus.">
                 <cocoa key="scriptFillEnabled"/>
+            </property>
+            <property name="sharpness" code="Wshp" type="real" access="rw" description="Regler Schärfe des gezeigten Films, 0 bis 1 in Schritten von 0,05. Die Skala ist quadratisch: der Wert r ist die Reglerstellung, das Weichzeichner-Sigma ist 2 · r² (bei 1 also 2 Pixel). Wie der Regler im Fenster: Der Cache-Schlüssel ändert sich, „Cache füllen“ geht aus, die Werte des Bildes werden vorberechnet.">
+                <cocoa key="scriptSharpness"/>
+            </property>
+            <property name="halo" code="Whal" type="real" access="rw" description="Regler Halo entfernen des gezeigten Films, 0 bis 0,75 in Schritten von 0,05. Wirkt wie die Schärfe.">
+                <cocoa key="scriptHalo"/>
             </property>
             <property name="status" code="Wsta" type="text" access="r" description="Untertitel des Fensters.">
                 <cocoa key="scriptStatus"/>

@@ -8,23 +8,32 @@ nonisolated enum ScreenSource: Sendable {
     case upscale, original, comparison
 }
 
+/// The sound of a film for the screen: one track of the file, and where the first picture sits in file time.
+nonisolated struct Sound: Sendable {
+    let url: URL
+    let track: AudioFacts
+    let origin: Double
+}
+
 /// What the screen can show for one film, timed on the film clock: the stored upscale when there
 /// is a model, the decoded original, and the stored upscale of a comparison model.
 nonisolated struct Reel: Sendable {
-    let store: FrameStore?
+    let pictures: Pictures?
     let originals: Originals?
-    /// The archive of the comparison model. The session computes a missing frame into it before showing it.
-    let comparison: FrameStore?
+    /// The comparison model's pictures. The session computes a missing frame before showing it.
+    let comparison: Pictures?
     /// Mean rate; only sizes the clock's observer period. Frame times are `starts`.
     let fps: Double
     /// Start of every frame on the film clock, from zero, and the end of the last: `count + 1` entries.
     let starts: [CMTime]
     let count: Int
+    /// Nil for a silent film.
+    let sound: Sound?
 
     func has(_ frame: Int, source: ScreenSource) -> Bool {
         guard frame >= 0, frame < count else { return false }
         switch source {
-        case .upscale: return store?.contains(frame) == true
+        case .upscale: return pictures?.contains(frame) == true
         case .original: return originals != nil
         case .comparison: return comparison?.contains(frame) == true
         }
@@ -41,8 +50,8 @@ nonisolated struct Reel: Sendable {
             guard let comparison else { throw CLIError("Vergleichsmodell fehlt") }
             return try comparison.sample(at: frame, time: time, duration: duration)
         case .upscale:
-            guard let store else { throw CLIError("Cache fehlt") }
-            return try store.sample(at: frame, time: time, duration: duration)
+            guard let pictures else { throw CLIError("Bilder fehlen") }
+            return try pictures.sample(at: frame, time: time, duration: duration)
         }
     }
 
@@ -82,39 +91,14 @@ nonisolated final class Originals: @unchecked Sendable {
     }
 
     /// One original frame as 16-bit RGB, tagged BT.709 like the cache. The layer scales it.
-    /// The color profile matters: without it the layer renders 709 darker than the ProRes upscales,
-    /// whose decoder attaches the same profile.
     func sample(at index: Int, time: CMTime, duration: CMTime) throws -> CMSampleBuffer {
         lock.lock()
         defer { lock.unlock() }
         if film == nil { film = try Film.open(url, map: map, fields: fields) }
         let decoded = try film!.decode(at: index)
         let buffer = try Pixels.rgba16(decoded.rgb, width: decoded.width, height: decoded.height)
-        CVBufferRemoveAllAttachments(buffer)
-        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-        if let tags = CVBufferCopyAttachments(buffer, .shouldPropagate),
-           let space = CVImageBufferCreateColorSpaceFromAttachments(tags)?.takeRetainedValue() {
-            CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, space, .shouldPropagate)
-        }
-        var format: CMVideoFormatDescription?
-        var status = CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: buffer,
-            formatDescriptionOut: &format
-        )
-        guard status == noErr, let format else { throw CLIError("Original \(index + 1) ohne Bildformat (\(status))") }
-        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: time, decodeTimeStamp: .invalid)
-        var sample: CMSampleBuffer?
-        status = CMSampleBufferCreateReadyWithImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: buffer,
-            formatDescription: format,
-            sampleTiming: &timing,
-            sampleBufferOut: &sample
-        )
-        guard status == noErr, let sample else { throw CLIError("Original \(index + 1) (\(status))") }
-        return sample
+        PictureSample.tag(buffer)
+        return try PictureSample.make(buffer, time: time, duration: duration)
     }
 }
 
@@ -137,6 +121,11 @@ final class FrameScreen {
     private let display = AVSampleBufferDisplayLayer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private var receiver: AVSampleBufferVideoRenderer.Receiver?
+    /// The sound rides on the same clock as the picture. It is attached only while the film has sound:
+    /// an attached renderer without samples would keep the clock from starting.
+    private var speaker = AVSampleBufferAudioRenderer()
+    private var soundReceiver: AVSampleBufferAudioRenderer.Receiver?
+    private var soundFeed: Task<Void, Never>?
     private var observer: Any?
     private var feed: Task<Void, Never>?
     nonisolated private let tokenLock = OSAllocatedUnfairLock(initialState: 0)
@@ -145,6 +134,7 @@ final class FrameScreen {
     private weak var view: PictureView?
     private var onEvent: ((Event) -> Void)?
     private var playing = false
+    private var soundFailed = false
     private var reel: Reel?
     /// The original or the comparison instead of the upscale, while the mouse button is down.
     private(set) var source = ScreenSource.upscale
@@ -195,6 +185,18 @@ final class FrameScreen {
         updateScale()
         setSharp(view.sharp)
         applyGrade()
+    }
+
+    private func attachSound(_ wanted: Bool) {
+        if wanted, soundReceiver == nil {
+            // A renderer of its own each time: a removal runs in the background and must not meet the next attach.
+            speaker = AVSampleBufferAudioRenderer()
+            soundReceiver = synchronizer.sampleBufferReceiver(adding: speaker)
+        } else if !wanted, let old = soundReceiver {
+            soundReceiver = nil
+            let synchronizer = synchronizer
+            Task { _ = await synchronizer.removeReceiver(old, at: .invalid) }
+        }
     }
 
     /// Light and color over whatever the screen shows, stills and playback alike. Core Animation
@@ -287,11 +289,15 @@ final class FrameScreen {
         let source = source
         synchronizer.setRate(0, time: mediaTime(index))
         let previous = feed
+        let previousSound = soundFeed
+        let soundReceiver = soundReceiver
         feed = Task.detached {
             await previous?.value
+            await previousSound?.value
             guard let sample = try? reel.sample(index, source: source) else { return }
             Self.displayImmediately(sample)
             await receiver.flush(removingDisplayedImage: false)
+            soundReceiver?.flush()
             guard self.tokenMatches(token) else { return }
             _ = try? await receiver.enqueue(CMReadySampleBuffer<CMSampleBuffer.DynamicContent>(unsafeBuffer: sample))
         }
@@ -325,10 +331,14 @@ final class FrameScreen {
         shutdownFeed()
         reel = nil
         let receiver = receiver
+        let soundReceiver = soundReceiver
         let previous = feed
+        let previousSound = soundFeed
         feed = Task { @MainActor in
             await previous?.value
+            await previousSound?.value
             await receiver?.flush(removingDisplayedImage: true)
+            soundReceiver?.flush()
         }
     }
 
@@ -354,6 +364,13 @@ final class FrameScreen {
         enqueued = index
         failures.withLock { $0 = 0 }
         cursorLock.withLock { $0.reset() }
+        attachSound(reel.sound != nil)
+        speaker.isMuted = false
+        speaker.volume = 1
+        soundFailed = false
+        if reel.sound == nil {
+            Log.play.info("Film ohne Tonspur, Wiedergabe bleibt stumm")
+        }
         playing = true
         display.preventsDisplaySleepDuringVideoPlayback = true
         // The first sample shows as soon as it is decoded; the clock starts after the cushion.
@@ -367,15 +384,24 @@ final class FrameScreen {
         }
         let source = source
         let previous = feed
+        let previousSound = soundFeed
+        let soundReceiver = soundReceiver
         feed = Task { @MainActor in
             await previous?.value
+            await previousSound?.value
             // Drop the queued samples. A seek also drops the picture, or it flashes the old frame.
             await receiver.flush(removingDisplayedImage: !keepPicture)
+            soundReceiver?.flush()
             guard self.tokenMatches(token), self.playing else { return }
             self.installObserver()
             let screen = self
             self.feed = Task.detached {
                 await screen.read(token: token, receiver: receiver, reel: reel, source: source, from: index)
+            }
+            if let soundReceiver, let sound = reel.sound {
+                self.soundFeed = Task.detached {
+                    await screen.readSound(token: token, receiver: soundReceiver, reel: reel, sound: sound, from: index)
+                }
             }
         }
     }
@@ -389,6 +415,7 @@ final class FrameScreen {
         display.preventsDisplaySleepDuringVideoPlayback = false
         _ = invalidate()
         feed?.cancel()
+        soundFeed?.cancel()
         if let observer {
             synchronizer.removeTimeObserver(observer)
             self.observer = nil
@@ -439,12 +466,20 @@ final class FrameScreen {
         cursorLock.withLock { $0.wake = false }
     }
 
+    /// The sound follows the clock, but at a clearly slower speed it would only stutter: it is muted below this.
+    private static let slowestSound: Float = 0.9
+
+    private func setPlayRate(_ rate: Float) {
+        synchronizer.rate = rate
+        speaker.isMuted = rate < Self.slowestSound
+    }
+
     /// Continues after a gap. A cached span waits for decoded media; a gap starts on the frame in hand.
     private func resumeTiming() {
         enqueued = cursorLock.withLock { $0.next }
         holding = false
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = preroll(enqueued)
-        synchronizer.rate = pacedRate(ahead: enqueued - lastShown)
+        setPlayRate(pacedRate(ahead: enqueued - lastShown))
         cursorLock.withLock { $0.wake = false }
     }
 
@@ -464,6 +499,7 @@ final class FrameScreen {
 
     private func consider(_ time: CMTime) {
         guard playing, clockStarted else { return }
+        noteSpeakerFailure()
         let end = mediaTime(count)
         if CMTimeCompare(time, end) >= 0 {
             onEvent?(.ended)
@@ -481,7 +517,7 @@ final class FrameScreen {
         onEvent?(.show(shown))
         if synchronizer.rate > 0 {
             let target = pacedRate(ahead: enqueued - raw)
-            if abs(synchronizer.rate - target) > 0.02 { synchronizer.rate = target }
+            if abs(synchronizer.rate - target) > 0.02 { setPlayRate(target) }
         }
         if raw >= enqueued, enqueued < count {
             if synchronizer.rate > 0 {
@@ -511,6 +547,13 @@ final class FrameScreen {
         } else if holding, next > lastShown {
             resumeTiming()
         }
+    }
+
+    private func noteSpeakerFailure() {
+        guard !soundFailed, soundReceiver != nil, speaker.status == .failed else { return }
+        soundFailed = true
+        let message = speaker.error?.localizedDescription ?? "fehlgeschlagen"
+        Log.play.error("Ton-Renderer: \(message, privacy: .public)")
     }
 
     private func mediaTime(_ frame: Int) -> CMTime {
@@ -588,6 +631,44 @@ final class FrameScreen {
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+    }
+
+    /// Off the main actor. Feeds the sound from picture `start` to the out point; `enqueue` waits until the renderer wants more.
+    /// Without sound the clock would wait for it, so a track that fails to play is detached.
+    private nonisolated func readSound(
+        token: Int,
+        receiver: AVSampleBufferAudioRenderer.Receiver,
+        reel: Reel,
+        sound: Sound,
+        from start: Int
+    ) async {
+        let begin = sound.origin + Reel.time(start, starts: reel.starts).seconds
+        let end = sound.origin + Reel.time(reel.count, starts: reel.starts).seconds
+        Log.play.info("Ton ab \(begin, format: .fixed(precision: 3), privacy: .public)s, bis \(end, format: .fixed(precision: 3), privacy: .public)s, Versatz \(sound.origin, format: .fixed(precision: 3), privacy: .public)s, \(sound.track.channels, privacy: .public) Kanäle, \(sound.track.sampleRate, format: .fixed(precision: 0), privacy: .public) Hz")
+        do {
+            let reader = try AudioReader(url: sound.url, track: sound.track, start: begin, end: end, origin: sound.origin)
+            var chunks = 0
+            defer { Log.play.info("Ton: \(chunks, privacy: .public) Blöcke eingereiht") }
+            while !Task.isCancelled, tokenMatches(token) {
+                guard let chunk = try reader.next() else { return }
+                chunks += 1
+                switch try await receiver.enqueue(chunk) {
+                case .cancelledDueToFlush:
+                    return
+                case .cancelledDueToError(let error):
+                    throw error
+                default:
+                    continue
+                }
+            }
+        } catch {
+            let message = error.localizedDescription
+            Log.play.error("Ton fällt aus: \(message, privacy: .public)")
+            await MainActor.run {
+                guard tokenMatches(token) else { return }
+                attachSound(false)
             }
         }
     }

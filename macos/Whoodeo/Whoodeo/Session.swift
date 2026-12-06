@@ -135,21 +135,16 @@ final class Session: ObservableObject {
     @Published private(set) var estimatingGrade = false
     /// Why the background fill waits for the cache: limit reached or folder not reachable. Nil otherwise.
     @Published private(set) var cacheNote: String?
-    /// Idle fill of missing frames. Playback and export still store what they compute.
-    @Published var fillCache: Bool {
-        didSet {
-            guard fillCache != oldValue else { return }
-            UserDefaults.standard.set(fillCache, forKey: Self.fillCacheKey)
-            if fillCache {
-                resetFillHolds()
-                Log.fill.info("fill an")
-                scheduleFill()
-                queue.reset()
-            } else {
-                Log.fill.info("fill aus")
-            }
-        }
+    /// "Cache füllen" of the film on screen, stored with the film. The only way pictures reach the archive: the idle
+    /// fill and the queue. Everything else that is computed stays in memory (`ram`).
+    var fillCache: Bool {
+        get { shownFilmID.flatMap { id in films.first { $0.id == id }?.fill } ?? false }
+        set { if let id = shownFilmID { setFill(newValue, filmID: id) } }
     }
+    /// What the engine may write to the archive. Follows `fillCache`; see `syncFillGate`.
+    private let fillGate = FillGate()
+    /// The last pictures computed without an archive, for every film and setting.
+    private let ram = RamPictures()
 
     private let engine = Engine()
     /// Writes exports from the archives, beside the engines.
@@ -178,10 +173,13 @@ final class Session: ObservableObject {
     private var cacheObserver: NSObjectProtocol?
     private var exportObserver: NSObjectProtocol?
     private var store: FrameStore?
+    /// `store` was looked up (it may be nil: no archive yet) for the settings with `openedTag`.
+    private var archiveOpen = false
+    private var openedTag: String?
     /// The open film's originals for the screen. Nil without a film.
     private var originals: Originals?
-    /// The comparison model's archive for the open film and codec. Opened on first use.
-    private var comparisonStore: FrameStore?
+    /// The comparison model's pictures for the open film and codec. Its archive is read when there is one, never written.
+    private var comparisonPictures: Pictures?
     private var comparisonOpened = false
     /// Runs the comparison model, one frame on request. Created on the first missing frame.
     private var comparisonEngine: Engine?
@@ -219,7 +217,6 @@ final class Session: ObservableObject {
     private weak var stage: PictureStage?
     private var removeTarget: String?
     private var loadingFilmID: String?
-    private static let fillCacheKey = "fillCache"
     private static let mainPaneKey = "mainPane"
     /// Counts model loads. A load that finishes after a newer one started is dropped.
     private var modelLoad = 0
@@ -230,8 +227,6 @@ final class Session: ObservableObject {
         } else {
             mainPane = .films
         }
-        let stored = UserDefaults.standard.object(forKey: Self.fillCacheKey) as? Bool
-        fillCache = stored ?? true
         Session.current = self
         cacheObserver = NotificationCenter.default.addObserver(forName: CacheSettings.changed, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.cacheSettingsChanged() }
@@ -971,7 +966,7 @@ final class Session: ObservableObject {
     private func persistReference(_ settings: InferenceSettings?, id: String) {
         let path = settings.map { WhoodeoDB.relativeModelPath(of: $0.model) } ?? ""
         let codec = settings?.codec?.rawValue
-        let values = settings.flatMap { $0.controls.isEmpty ? nil : Dictionary(uniqueKeysWithValues: $0.controls.map { ($0.key.rawValue, $0.value) }) }
+        let values = settings.flatMap { InferenceSettings.stored($0.controls) }
         let entry = films.first(where: { $0.id == id })
         guard entry?.reference ?? "" != path || entry?.referenceCodec != codec || entry?.referenceControls != values else { return }
         do {
@@ -1089,25 +1084,100 @@ final class Session: ObservableObject {
         selectedModel.map { controls(of: $0) } ?? [:]
     }
 
-    /// Slider of a control, in steps of 0.1. Changes the condition of the loaded package; the frame cache follows.
+    /// Slider of a control, on its grid (`FilmControl.step`). Changes the condition of the loaded package. The picture
+    /// for the new value comes from memory when it was precomputed, else it is computed now, first in line.
     func changeControl(_ control: FilmControl, _ value: Float) {
-        let next = min(max((value * 10).rounded() / 10, 0), control.maximum)
+        let next = control.snap(value)
         guard next != controls[control] ?? 0 else { return }
         controls[control] = next
         Log.model.info("\(control.rawValue, privacy: .public) \(next, privacy: .public)")
-        guard conditionSize > 0, controlSelectable(control) else { return }
-        engine.setCondition(activeCodec ?? wantedCodec(), controls: wantedControls())
-        reopenConditionArchives()
+        if let id = shownFilmID { persistControls(id: id) }
+        guard conditionSize > 0, controlSelectable(control), facts != nil, modelURL != nil else { return }
+        keyChanged()
+        beginPreload(control)
         showCurrent()
     }
 
-    /// The codec actually fed: automatic MPEG-2 uses unknown until that slot has been trained.
-    private func wantedCodec() -> SourceCodec {
-        let wanted = codecChoice.resolve(film: filmCodec)
-        if codecChoice == .auto, wanted == .mpeg2 {
-            return .unknown
+    /// What goes into the archive key changed (model setting, FiLM control, codec, time structure). What is in flight
+    /// belongs to the old key; the archive for the new one is opened by `adoptStore` when a picture is shown.
+    private func keyChanged() {
+        epoch += 1
+        if playing { stopPlay() }
+        scrubTask?.cancel()
+        scrubbing = false
+        fillInFlight.removeAll()
+        busy = false
+        resetFillHolds()
+        // A reference that is now the same as the main view needs no archive of its own.
+        if comparisonOpened, referenceIsCurrent { dropComparison() }
+        resetScale()
+    }
+
+    /// The FiLM inputs of a request, captured with it so a later slider change cannot put this frame under another key.
+    private func requestCondition(_ controls: [FilmControl: Float]? = nil) -> RequestCondition? {
+        guard conditionSize > 0 else { return nil }
+        return RequestCondition(codec: activeCodec ?? wantedCodec(), controls: controls ?? wantedControls())
+    }
+
+    /// The pictures of a frame under the settings now, or under `controls` for another slider value: the open archive
+    /// when it is the one for these settings, the memory always. Nothing here opens or creates an archive.
+    private func pictures(controls: [FilmControl: Float]? = nil) -> Pictures? {
+        guard let modelURL, let shownFilmID else { return nil }
+        let tag = conditionTag(controls: controls)
+        let key = ModelCacheKey.relativePath(filmID: shownFilmID, model: modelURL, condition: tag)
+        let archive = controls == nil && archiveOpen && tag == openedTag ? store : nil
+        return Pictures(key: key, archive: archive, ram: ram, gate: fillGate)
+    }
+
+    /// Pipeline, list and scripts: switch the fill of `filmID`. For the film on screen it starts or stops at once.
+    func setFill(_ on: Bool, filmID: String) {
+        guard !filmID.isEmpty, films.first(where: { $0.id == filmID })?.fill != on else { return }
+        persistFill(on, id: filmID)
+        if shownFilmID == filmID {
+            if on {
+                Log.fill.info("fill an")
+                resetFillHolds()
+                adoptStore()
+                scheduleFill()
+            } else {
+                Log.fill.info("fill aus")
+            }
+            refreshStatus()
         }
-        return wanted
+        if !on, queue.activeFilmID == filmID {
+            queue.stop()
+        }
+        queue.reset()
+    }
+
+    /// The gate follows the list: the fill of the film on screen. Every change of films.json comes through `reloadFilms`.
+    private func syncFillGate() {
+        fillGate.set(fillCache)
+    }
+
+    private func persistFill(_ value: Bool, id: String) {
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, fill: value, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+        reloadFilms()
+    }
+
+    private func persistControls(id: String) {
+        let values = InferenceSettings.stored(controls)
+        guard films.first(where: { $0.id == id })?.controls != values else { return }
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, controls: values, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+        reloadFilms()
+    }
+
+    /// The codec actually fed: automatic follows the film, or a fixed choice.
+    private func wantedCodec() -> SourceCodec {
+        codecChoice.resolve(film: filmCodec)
     }
 
     /// The selected package, and the codec to feed a `-cond` package. The codec is nil without FiLM.
@@ -1115,24 +1185,21 @@ final class Session: ObservableObject {
         guard let selection else { return nil }
         guard let model = selectedModel else { return (selection, nil) }
         guard model.conditionInput else { return (model.url, nil) }
-        let wanted = wantedCodec()
-        if codecChoice == .auto, filmCodec == .mpeg2, wanted == .unknown {
-            Log.model.info("MPEG-2 noch ohne Training, nehme unknown")
-        }
-        return (model.url, wanted)
+        return (model.url, wantedCodec())
     }
 
     /// Suffix of the frame cache: the condition of a `-cond` package, then the preprocessing.
     /// Nil for a package without FiLM on an unprocessed film, so older caches keep their names.
-    private func conditionTag() -> String? {
+    private func conditionTag(controls: [FilmControl: Float]? = nil) -> String? {
         let condition = conditionSize > 0
-            ? InferenceSettings.cacheTag(codec: activeCodec ?? wantedCodec(), controls: wantedControls())
+            ? InferenceSettings.cacheTag(codec: activeCodec ?? wantedCodec(), controls: controls ?? wantedControls())
             : nil
         return FrameStore.archiveTag(condition, frameMap, fields: fields)
     }
 
     /// Menu: automatic or a fixed codec. Swaps the package or the vector; the frame cache follows.
     func changeCodec(_ next: CodecChoice) {
+        if next != codecChoice, let id = shownFilmID { setFill(false, filmID: id) }
         codecChoice = next
         Log.model.info("Codec-Wahl \(next.rawValue, privacy: .public)")
         if !syncCodecPackage() {
@@ -1159,32 +1226,13 @@ final class Session: ObservableObject {
                 Log.model.info("Codec \(codec.rawValue, privacy: .public) am selben Paket")
                 activeCodec = codec
                 engine.setCondition(codec, controls: wantedControls())
-                reopenConditionArchives()
+                keyChanged()
             }
             return false
         }
         Log.model.info("Codec \(codec?.rawValue ?? "-", privacy: .public): \(url.lastPathComponent, privacy: .public)")
         loadModel(url, codec: codec)
         return true
-    }
-
-    /// Drop and reopen the frame caches after the condition of a loaded `-cond` package changes.
-    /// The model stays; fill starts over. The reference is dropped to be opened again: it may now be the same as the main view.
-    private func reopenConditionArchives() {
-        epoch += 1
-        stopPlay(clear: true)
-        scrubTask?.cancel()
-        scrubbing = false
-        fillInFlight.removeAll()
-        resetFillHolds()
-        store?.flush()
-        store = nil
-        dropComparison()
-        hasPicture = false
-        milliseconds = nil
-        known = Coverage(count: frameCount)
-        flushCoverage()
-        resetScale()
     }
 
     /// End of the line under the picture: the codec for a package with FiLM, empty otherwise.
@@ -1329,7 +1377,7 @@ final class Session: ObservableObject {
         fillInFlight.removeAll()
         index = min(max(next, inPoint), outPoint)
         adoptStore()
-        if modelURL == nil || store?.contains(index) == true {
+        if modelURL == nil || pictures()?.contains(index) == true {
             display()
         }
         scrubTask?.cancel()
@@ -1437,15 +1485,12 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Forget the comparison archive and its engine. Frames it stored stay on disk.
+    /// Forget the comparison pictures and its engine.
     private func dropComparison() {
         comparisonEpoch += 1
-        if let engine = comparisonEngine {
-            let store = comparisonStore
-            engine.settle { store?.flush() }
-        }
+        comparisonEngine?.settle {}
         comparisonEngine = nil
-        comparisonStore = nil
+        comparisonPictures = nil
         comparisonPackage = nil
         comparisonOpened = false
         comparisonComputing = nil
@@ -1453,27 +1498,24 @@ final class Session: ObservableObject {
         comparisonError = nil
     }
 
-    /// The archive of the reference: its own model and codec, whatever the main view is set to. Same as the main view: nothing to open.
+    /// The pictures of the reference: its own model and codec, whatever the main view is set to. Same as the main view: nothing to open.
     private func adoptComparison() {
         guard !comparisonOpened, let reference, let facts, let shownFilmID, facts.count > 0,
               let model = library.first(where: { $0.url == reference.model }), !referenceIsCurrent else { return }
         comparisonOpened = true
         let package = model.url
-        do {
-            let tag = FrameStore.archiveTag(reference.cacheTag, frameMap, fields: fields)
-            comparisonStore = try FrameStore.open(filmID: shownFilmID, model: package, count: facts.count, condition: tag)
-            comparisonPackage = package
-        } catch {
-            comparisonError = error.localizedDescription
-            Log.model.error("Vergleichs-Cache: \(error.localizedDescription, privacy: .public)")
-        }
+        let tag = FrameStore.archiveTag(reference.cacheTag, frameMap, fields: fields)
+        let key = ModelCacheKey.relativePath(filmID: shownFilmID, model: package, condition: tag)
+        let archive = FrameStore.openExisting(filmID: shownFilmID, model: package, count: facts.count, condition: tag)
+        comparisonPictures = Pictures(key: key, archive: archive, ram: ram, gate: nil)
+        comparisonPackage = package
     }
 
-    /// Compute one frame with the comparison model and store it in its archive. Its own engine loads
+    /// Compute one frame with the comparison model into memory. Its own engine loads
     /// the film and the package on first use, so the main model and its fill keep going.
     private func requestComparison(_ frame: Int) {
         guard comparisonComputing != frame, let facts, let shownFilmID,
-              let package = comparisonPackage, let store = comparisonStore else { return }
+              let package = comparisonPackage, let pictures = comparisonPictures else { return }
         let token = comparisonEpoch
         let engine: Engine
         if let comparisonEngine {
@@ -1497,7 +1539,10 @@ final class Session: ObservableObject {
         }
         comparisonComputing = frame
         comparisonError = nil
-        engine.request(frame, store: store) { [weak self] result in
+        let condition = reference.flatMap { settings in
+            settings.codec.map { RequestCondition(codec: $0, controls: settings.controls) }
+        }
+        engine.request(frame, pictures: pictures, condition: condition) { [weak self] result in
             Task { @MainActor in
                 guard let self, token == self.comparisonEpoch else { return }
                 if self.comparisonComputing == frame { self.comparisonComputing = nil }
@@ -1517,10 +1562,10 @@ final class Session: ObservableObject {
         }
     }
 
-    /// The comparison archive holds the frame under the playhead. For scripts.
+    /// The comparison has the frame under the playhead. For scripts.
     var comparisonCached: Bool {
         adoptComparison()
-        return comparisonStore?.contains(index) == true
+        return comparisonPictures?.contains(index) == true
     }
 
     func markIn() {
@@ -1596,6 +1641,8 @@ final class Session: ObservableObject {
         let entry = films.first { $0.id == id }
         preprocess = entry?.preprocess ?? .none
         grade = entry?.grade ?? .neutral
+        controls = InferenceSettings.controls(from: entry?.controls)
+        syncFillGate()
         adoptFilmUpscaler(from: entry)
         adoptFilmReference(from: entry)
         // A measurement from before resolves at once. The film checks that it was made for this file.
@@ -1660,6 +1707,7 @@ final class Session: ObservableObject {
     private func reloadFilms() {
         filmList = FilmLibrary.load()
         films = filmList.films
+        syncFillGate()
     }
 
     private func rememberShownFacts(_ facts: FilmFacts, id: String) {
@@ -1681,6 +1729,7 @@ final class Session: ObservableObject {
         preprocess = .none
         decimateNote = ""
         shownFilmID = nil
+        controls = [:]
         filmCodec = nil
         loadingFilmID = nil
         facts = nil
@@ -1797,12 +1846,12 @@ final class Session: ObservableObject {
     func flushStore() {
         store?.flush()
         queue.target?.store.flush()
-        comparisonStore?.flush()
     }
 
     /// Drop the pictures on screen. The archive on disk stays with its model.
     private func releaseArchive() {
         epoch += 1
+        preload = nil
         stopPlay(clear: true)
         scrubTask?.cancel()
         scrubbing = false
@@ -1810,7 +1859,9 @@ final class Session: ObservableObject {
         playFetching = false
         busy = false
         resetFillHolds()
+        store?.flush()
         store = nil
+        archiveOpen = false
         dropComparison()
         hasPicture = false
         milliseconds = nil
@@ -1828,18 +1879,34 @@ final class Session: ObservableObject {
         noteProgress()
     }
 
+    /// The archive for the settings now: the one that exists, or a new one only while the film's fill is on.
+    /// Nothing else creates an archive. The archive of other settings is closed.
     private func adoptStore() {
-        guard store == nil, !cacheSuspended, let facts, let modelURL, let shownFilmID, facts.count > 0 else { return }
+        guard !cacheSuspended, let facts, let modelURL, let shownFilmID, facts.count > 0 else { return }
+        let tag = conditionTag()
+        if archiveOpen, tag == openedTag, store != nil || !fillCache { return }
+        if archiveOpen, tag != openedTag, fillCache {
+            // Whatever the cause (time structure, codec, ...): the fill was for the other key.
+            Log.fill.info("fill aus: Cache-Schlüssel hat sich geändert")
+            persistFill(false, id: shownFilmID)
+        }
+        store?.flush()
+        store = nil
         do {
-            let opened = try FrameStore.open(filmID: shownFilmID, model: modelURL, count: facts.count, condition: conditionTag())
-            store = opened
-            known = opened.coverage()
-            flushCoverage()
-            noteProgress()
+            if fillCache {
+                store = try FrameStore.open(filmID: shownFilmID, model: modelURL, count: facts.count, condition: tag)
+            } else {
+                store = FrameStore.openExisting(filmID: shownFilmID, model: modelURL, count: facts.count, condition: tag)
+            }
         } catch {
             failure = error.localizedDescription
             status = failure!
         }
+        archiveOpen = true
+        openedTag = tag
+        known = store?.coverage() ?? Coverage(count: frameCount)
+        flushCoverage()
+        noteProgress()
     }
 
     private func showCurrent() {
@@ -1852,7 +1919,8 @@ final class Session: ObservableObject {
         }
         resetFillHolds()
         adoptStore()
-        if store?.contains(index) == true {
+        guard let pictures = pictures() else { return }
+        if pictures.contains(index) {
             busy = false
             display()
             scheduleFill()
@@ -1863,7 +1931,7 @@ final class Session: ObservableObject {
         let wanted = index
         let token = epoch
         fillInFlight.removeAll()
-        engine.request(wanted, store: store) { [weak self] result in
+        engine.request(wanted, pictures: pictures, condition: requestCondition()) { [weak self] result in
             Task { @MainActor in
                 guard let self, token == self.epoch else { return }
                 self.deliver(result)
@@ -1960,14 +2028,14 @@ final class Session: ObservableObject {
         playFetching = true
         let generation = playGeneration
         let token = epoch
-        engine.request(frame, store: store) { [weak self] result in
+        engine.request(frame, pictures: pictures(), condition: requestCondition()) { [weak self] result in
             Task { @MainActor in
                 guard let self, generation == self.playGeneration else { return }
                 self.playFetching = false
                 guard token == self.epoch else { return }
                 switch result {
                 case .success(let shown):
-                    if shown.stored { self.noteStored(shown.index) }
+                    if shown.archived { self.noteStored(shown.index) }
                     if !shown.fromCache { self.noteScaled(1) }
                     guard self.playing else { return }
                     self.scheduleFill(allowWhilePlaying: true)
@@ -1998,9 +2066,9 @@ final class Session: ObservableObject {
         busy = false
         switch result {
         case .success(let shown):
-            if shown.stored { noteStored(shown.index) }
+            if shown.archived { noteStored(shown.index) }
             if !shown.fromCache { noteScaled(1) }
-            if shown.index == index, shown.stored, !playing {
+            if shown.index == index, !playing {
                 display(milliseconds: shown.fromCache ? nil : shown.milliseconds)
             }
             if !playing { scheduleFill() }
@@ -2026,20 +2094,27 @@ final class Session: ObservableObject {
             showStill()
             return
         }
-        guard let size = store?.dimensions() else { return }
+        guard let pictures = pictures(), let size = pictures.dimensions(at: index) else { return }
         if pixelWidth != size.width { pixelWidth = size.width }
         if pixelHeight != size.height { pixelHeight = size.height }
         if !hasPicture { hasPicture = true }
         if milliseconds != computed { milliseconds = computed }
         if failure != nil { failure = nil }
-        let text: String
-        if let computed {
-            text = "Bild \(index + 1) von \(frameCount) · \(String(format: "%.0f ms", computed))\(codecNote)"
-        } else {
-            text = "Bild \(index + 1) von \(frameCount) · Cache\(codecNote)"
-        }
-        if status != text { status = text }
+        refreshStatus()
         showStill()
+    }
+
+    /// The line under the picture for a still with a model: frame, time, where it comes from, what runs in the
+    /// background. "Cache" is the archive, "RAM" a picture that was computed without one.
+    private func refreshStatus() {
+        guard modelURL != nil, hasPicture, !playing, let pictures = pictures() else { return }
+        var parts = ["Bild \(index + 1) von \(frameCount)"]
+        if let milliseconds { parts.append(String(format: "%.0f ms", milliseconds)) }
+        parts.append(pictures.archived(index) ? "Cache" : "RAM")
+        if let preloadNote { parts.append(preloadNote) }
+        if fillCache { parts.append("Cache füllen") }
+        let text = parts.joined(separator: " · ") + codecNote
+        if status != text { status = text }
     }
 
     private func showStill() {
@@ -2052,13 +2127,11 @@ final class Session: ObservableObject {
     /// What the screen may show for the open film and model.
     private func reel() -> Reel? {
         guard let facts else { return nil }
-        if modelURL != nil {
-            guard store != nil else { return nil }
-        } else {
-            guard originals != nil else { return nil }
-        }
+        let pictures = modelURL == nil ? nil : pictures()
+        guard modelURL == nil ? originals != nil : pictures != nil else { return nil }
         adoptComparison()
-        return Reel(store: store, originals: originals, comparison: comparisonStore, fps: max(facts.fps, 1), starts: facts.starts, count: outPoint + 1)
+        return Reel(pictures: pictures, originals: originals, comparison: comparisonPictures, fps: max(facts.fps, 1), starts: facts.starts, count: outPoint + 1,
+                    sound: facts.audio.map { Sound(url: facts.url, track: $0, origin: facts.origin) })
     }
 
     private func resetFillHolds() {
@@ -2089,8 +2162,92 @@ final class Session: ObservableObject {
         return hole
     }
 
+    // MARK: Slider values in memory
+
+    /// All values of one FiLM control for the frame on screen, computed ahead into memory (`ram`), so the slider shows
+    /// each of them at once. `others` are the other controls' values the set was made with.
+    private struct Preload {
+        var control: FilmControl
+        var frame = -1
+        var others: [FilmControl: Float] = [:]
+        var remaining: [Float] = []
+        var inFlight: Set<Float> = []
+        var total = 0
+    }
+
+    private var preload: Preload?
+    /// Counts new sets. A result of an older set is not counted.
+    private var preloadToken = 0
+
+    /// Values of the set that are not in memory yet.
+    private var preloading: Bool { preload.map { !$0.remaining.isEmpty || !$0.inFlight.isEmpty } ?? false }
+
+    /// "Vorberechnung Schärfe 7/21" while a set is being computed.
+    private var preloadNote: String? {
+        guard let preload, preloading else { return nil }
+        return "Vorberechnung \(preload.control.shortTitle) \(preload.total - preload.remaining.count - preload.inFlight.count)/\(preload.total)"
+    }
+
+    /// A slider was touched: its set for the frame on screen is computed ahead. It follows the frame and the other
+    /// slider from then on, until the film, the model or playback changes.
+    func beginPreload(_ control: FilmControl) {
+        guard conditionSize > 0, modelURL != nil, controlSelectable(control) else { return }
+        if preload?.control != control { preload = Preload(control: control) }
+        scheduleFill()
+    }
+
+    /// Asks the engine for the values of the set, the one nearest the slider first. Only while the frame on screen
+    /// is there and nothing else is asked of the engine. True while the set has work, so fill and the queue wait.
+    private func pumpPreload(allowWhilePlaying: Bool) -> Bool {
+        guard var work = preload, conditionSize > 0, modelURL != nil, facts != nil else { return false }
+        if playing { return false }
+        guard !scrubbing, !busy, !playFetching else { return preloading }
+        let others = wantedControls().filter { $0.key != work.control }
+        if work.frame != index || work.others != others {
+            preloadToken += 1
+            work.frame = index
+            work.others = others
+            work.remaining = work.control.grid
+            work.inFlight = []
+            work.total = work.remaining.count
+        }
+        let current = controls[work.control] ?? 0
+        while work.inFlight.count < Self.fillDepth, let value = work.remaining.min(by: { abs($0 - current) < abs($1 - current) }) {
+            work.remaining.removeAll { $0 == value }
+            var values = work.others
+            values[work.control] = value
+            guard let pictures = pictures(controls: values), !pictures.contains(work.frame) else { continue }
+            work.inFlight.insert(value)
+            requestPreload(value, controls: values, pictures: pictures, frame: work.frame)
+        }
+        preload = work
+        refreshStatus()
+        return preloading
+    }
+
+    private func requestPreload(_ value: Float, controls: [FilmControl: Float], pictures: Pictures, frame: Int) {
+        let token = preloadToken
+        engine.request(frame, pictures: pictures, condition: requestCondition(controls)) { [weak self] result in
+            Task { @MainActor in
+                guard let self, token == self.preloadToken, var work = self.preload else { return }
+                work.inFlight.remove(value)
+                if case .failure(let error) = result {
+                    if error is CancellationError {
+                        work.remaining.append(value)
+                    } else {
+                        Log.model.error("Vorberechnung \(value, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+                self.preload = work
+                self.scheduleFill()
+            }
+        }
+    }
+
     private func scheduleFill(allowWhilePlaying: Bool = false) {
-        guard fillCache, !quitting, !cacheSuspended else { return }
+        guard !quitting, !cacheSuspended else { return }
+        if pumpPreload(allowWhilePlaying: allowWhilePlaying) { return }
+        guard fillCache, store != nil else { return }
         guard !fillHalted else {
             queue.pump()
             return
@@ -2127,7 +2284,7 @@ final class Session: ObservableObject {
             fillAnnounced = true
             Log.fill.info("fill startet Bild \(next + 1, privacy: .public)")
         }
-        engine.request(next, store: store, qos: .utility) { [weak self] result in
+        engine.request(next, pictures: pictures(), condition: requestCondition(), qos: .utility) { [weak self] result in
             Task { @MainActor in
                 guard let self else { return }
                 self.fillInFlight.removeAll { $0 == next }
@@ -2136,7 +2293,7 @@ final class Session: ObservableObject {
                 case .success(let shown):
                     self.fillStrikes = 0
                     self.fillError = nil
-                    if shown.stored { self.noteStored(shown.index) }
+                    if shown.archived { self.noteStored(shown.index) }
                     if !shown.fromCache { self.noteScaled(1) }
                     Log.fill.debug("fill speichert Bild \(shown.index + 1, privacy: .public)")
                     if self.playing {
@@ -2198,7 +2355,6 @@ final class Session: ObservableObject {
     func suspendCache(done: @escaping @MainActor () -> Void) {
         cacheSuspended = true
         store?.flush()
-        comparisonStore?.flush()
         queue.target?.store.flush()
         queue.stop()
         let engines = [engine, queue.engine] + (comparisonEngine.map { [$0] } ?? [])
@@ -2260,7 +2416,7 @@ final class Session: ObservableObject {
         var archive: FrameStore?
         if modelURL != nil {
             adoptStore()
-            guard let store else { return "Cache fehlt" }
+            guard let store else { return "Kein Cache. „Cache füllen“ einschalten, dann geht der Export." }
             let missing = known.missing(from: range.lowerBound, until: range.upperBound)
             if missing > 0 {
                 return "Im Bereich fehlen noch \(missing) Bilder. Cache füllen rechnet sie, dann geht der Export."
@@ -2414,9 +2570,9 @@ final class Session: ObservableObject {
 
     /// The queue may use the GPU: fill is on and the film on screen needs no model work.
     var queueMayRun: Bool {
-        guard fillCache, !quitting, !cacheSuspended, !CacheBudget.isFull else { return false }
-        guard !busy, !loadingModel, loadingFilmID == nil, !playFetching, !scrubbing, fillInFlight.isEmpty else { return false }
-        guard shownFilmID != nil, facts != nil, modelURL != nil, !fillHalted else { return true }
+        guard !quitting, !cacheSuspended, !CacheBudget.isFull else { return false }
+        guard !busy, !loadingModel, loadingFilmID == nil, !playFetching, !scrubbing, fillInFlight.isEmpty, !preloading else { return false }
+        guard shownFilmID != nil, facts != nil, modelURL != nil, !fillHalted, fillCache else { return true }
         guard store != nil else { return false }
         return known.missing(from: inPoint, until: outPoint + 1) == 0
     }
@@ -2647,7 +2803,7 @@ final class Session: ObservableObject {
         let fields = fields
         let id = shownFilmID
         let frame = min(max(index, 0), frameCount - 1)
-        let cached = store?.contains(frame) == true ? store : nil
+        let cached = pictures().flatMap { $0.contains(frame) ? $0 : nil }
         Task.detached(priority: .userInitiated) { [weak self] in
             let result = Result { () throws -> ColorGrade in
                 let buffer: CVPixelBuffer

@@ -24,6 +24,10 @@ nonisolated struct FilmFacts: Sendable {
     /// Start time of every picture the app sees, from zero, plus the end of the last one.
     /// So `count + 1` entries; a gap or a varying rate in the file shows up here as it is.
     var starts: [CMTime] = []
+    /// The first audio track, nil for a silent film.
+    var audio: AudioFacts?
+    /// Where the first picture sits in the file's own time. `starts` begin at zero; the sound keeps file time.
+    var origin: Double = 0
 
     /// What the codec condition of a latent_up with FiLM calls this film.
     var codec: SourceCodec { SourceCodec.detect(ffmpegName: codecName) }
@@ -65,6 +69,8 @@ nonisolated final class Film {
             shown.fps *= Double(fields)
         }
         shown.starts = clock()
+        shown.audio = audio.first
+        shown.origin = time(for: 0).seconds
         return shown
     }
     /// The file as it is.

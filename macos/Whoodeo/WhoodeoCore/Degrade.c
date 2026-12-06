@@ -67,6 +67,28 @@ static void *grow(void *buffer, size_t *have, size_t want) {
     return grown;
 }
 
+// RGB24 <-> YUV420P around the encoder. Plain SWS_BILINEAR rounds with a downward bias, about -0.35/255 on the
+// vectorised path (width a multiple of 16) and about -1.5/255 on the C path (any other width), so the degraded input
+// came out darker than its target by an amount that depends on the window width. The full-chroma flags with exact
+// rounding give a bias of 0 at every width.
+#define YUV_FLAGS (SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT | SWS_FULL_CHR_H_INP)
+
+// Intermediate 4:2:0 around the encoder and yadif is BT.709, limited range. RGB on
+// either side is full range. The same coefficients go on the encoder, the pictures,
+// and both swscale contexts, so a later reader does not have to guess from the size.
+static void tag_limited_709(AVFrame *frame) {
+    frame->colorspace = AVCOL_SPC_BT709;
+    frame->color_primaries = AVCOL_PRI_BT709;
+    frame->color_trc = AVCOL_TRC_BT709;
+    frame->color_range = AVCOL_RANGE_MPEG;
+}
+
+static void set_yuv_details(struct SwsContext *sws, int yuv_to_rgb) {
+    const int *c = sws_getCoefficients(SWS_CS_ITU709);
+    if (yuv_to_rgb) sws_setColorspaceDetails(sws, c, 0, c, 1, 0, 1 << 16, 1 << 16);
+    else sws_setColorspaceDetails(sws, c, 1, c, 0, 0, 1 << 16, 1 << 16);
+}
+
 static inline uint16_t to16(float v) {
     float s = v * 65535.0f + 0.5f;
     return (uint16_t)(s < 0 ? 0 : s > 65535.0f ? 65535 : s);
@@ -223,6 +245,10 @@ static int open_encoder(DegradeContext *context, const DegradeEncode *encode, in
     enc->width = width;
     enc->height = height;
     enc->pix_fmt = AV_PIX_FMT_YUV420P;
+    enc->colorspace = AVCOL_SPC_BT709;
+    enc->color_primaries = AVCOL_PRI_BT709;
+    enc->color_trc = AVCOL_TRC_BT709;
+    enc->color_range = AVCOL_RANGE_MPEG;
     enc->time_base = (AVRational){ 1, 25 };
     enc->framerate = (AVRational){ 25, 1 };
     enc->gop_size = encode->gop;
@@ -231,8 +257,12 @@ static int open_encoder(DegradeContext *context, const DegradeEncode *encode, in
     if (encode->codec == DEGRADE_X264) {
         av_opt_set(enc->priv_data, "preset", encode->preset != NULL ? encode->preset : "medium", 0);
         av_opt_set_double(enc->priv_data, "crf", encode->crf, 0);
+        av_opt_set(enc->priv_data, "colorprim", "bt709", 0);
+        av_opt_set(enc->priv_data, "transfer", "bt709", 0);
+        av_opt_set(enc->priv_data, "colormatrix", "bt709", 0);
+        av_opt_set(enc->priv_data, "range", "tv", 0);
     } else {
-        // MPEG-4 options: rate control with these quantiser factors and RD decisions.
+        // MPEG-2 and MPEG-4 share this rate-control path (qscale or bits per pixel).
         enc->qmin = 2;
         enc->qmax = 31;
         enc->i_quant_factor = 0.8f;
@@ -242,6 +272,10 @@ static int open_encoder(DegradeContext *context, const DegradeEncode *encode, in
         av_opt_set(enc->priv_data, "mpv_flags", "+naq+qp_rd", 0);
         av_opt_set_double(enc, "lumi_mask", 0.08, 0);
         av_opt_set_double(enc, "dark_mask", 0.05, 0);
+        // MPEG-2 writes colour_description (BT.709 limited) in the sequence display extension.
+        if (av_opt_find(enc->priv_data, "seq_disp_ext", NULL, 0, AV_OPT_SEARCH_CHILDREN)) {
+            av_opt_set(enc->priv_data, "seq_disp_ext", "1", 0);
+        }
         if (encode->qscale > 0) {
             enc->flags |= AV_CODEC_FLAG_QSCALE;
             enc->global_quality = (int)lround(FF_QP2LAMBDA * encode->qscale);
@@ -320,7 +354,8 @@ static int drain(Sink *sink) {
             return fail(context, "decodiertes Bild ohne Block-QPs", 0);
         }
         context->toRGB = sws_getCachedContext(context->toRGB, sink->width, sink->height, AV_PIX_FMT_YUV420P,
-                                              sink->width, sink->height, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+                                              sink->width, sink->height, AV_PIX_FMT_RGB24, YUV_FLAGS, NULL, NULL, NULL);
+        if (context->toRGB != NULL) set_yuv_details(context->toRGB, 1);
         if (context->toRGB == NULL) {
             av_frame_unref(frame);
             return fail(context, "Farbwandlung startet nicht", 0);
@@ -347,12 +382,29 @@ static int pass(Sink *sink, AVPacket *packet) {
     return drain(sink);
 }
 
+// Optional elementary-stream dump of the next encodes (`degrade_set_dump`), for ffprobe checks.
+static FILE *encode_dump;
+
+void degrade_set_dump(const char *path) {
+    if (encode_dump != NULL) {
+        fclose(encode_dump);
+        encode_dump = NULL;
+    }
+    if (path != NULL && path[0] != 0) {
+        encode_dump = fopen(path, "wb");
+        if (encode_dump == NULL) fprintf(stderr, "degrade_set_dump: %s lässt sich nicht schreiben\n", path);
+    }
+}
+
 // Takes every packet the encoder has ready and hands it to the decoder.
 static int forward(AVCodecContext *enc, AVPacket *packet, Sink *sink) {
     for (;;) {
         int status = avcodec_receive_packet(enc, packet);
         if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return 0;
         if (status < 0) return fail(sink->context, "Encode fehlgeschlagen", status);
+        if (encode_dump != NULL && packet->size > 0) {
+            fwrite(packet->data, 1, (size_t)packet->size, encode_dump);
+        }
         status = pass(sink, packet);
         av_packet_unref(packet);
         if (status != 0) return status;
@@ -394,10 +446,12 @@ int degrade_interlace(DegradeContext *context, const float *frames, int count, i
     if (packed == NULL) return fail(context, "Bildpuffer fehlt", 0);
     context->packed = packed;
     context->toYUV = sws_getCachedContext(context->toYUV, width, height, AV_PIX_FMT_RGB24, width, height,
-                                          AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
+                                          AV_PIX_FMT_YUV420P, YUV_FLAGS, NULL, NULL, NULL);
     context->toRGB = sws_getCachedContext(context->toRGB, width, height, AV_PIX_FMT_YUV420P, width, height,
-                                          AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+                                          AV_PIX_FMT_RGB24, YUV_FLAGS, NULL, NULL, NULL);
     if (context->toYUV == NULL || context->toRGB == NULL) return fail(context, "Farbwandlung startet nicht", 0);
+    set_yuv_details(context->toYUV, 0);
+    set_yuv_details(context->toRGB, 1);
 
     int status = -1;
     AVFilterGraph *graph = avfilter_graph_alloc();
@@ -413,7 +467,7 @@ int degrade_interlace(DegradeContext *context, const float *frames, int count, i
     // The filter chain: two pictures become the fields of one (the first the top field), and yadif
     // takes the first field of every woven picture and interpolates the other: half the rate.
     char args[160];
-    snprintf(args, sizeof args, "video_size=%dx%d:pix_fmt=%d:time_base=1/25:pixel_aspect=1/1", width, height, AV_PIX_FMT_YUV420P);
+    snprintf(args, sizeof args, "video_size=%dx%d:pix_fmt=%d:time_base=1/25:pixel_aspect=1/1:colorspace=bt709:range=tv", width, height, AV_PIX_FMT_YUV420P);
     int made = avfilter_graph_create_filter(&source, avfilter_get_by_name("buffer"), "in", args, NULL, graph);
     if (made >= 0) made = avfilter_graph_create_filter(&sink, avfilter_get_by_name("buffersink"), "out", NULL, NULL, graph);
     if (made < 0) {
@@ -443,6 +497,7 @@ int degrade_interlace(DegradeContext *context, const float *frames, int count, i
     picture->format = AV_PIX_FMT_YUV420P;
     picture->width = width;
     picture->height = height;
+    tag_limited_709(picture);
     if (av_frame_get_buffer(picture, 0) < 0) {
         fail(context, "Bildpuffer fehlt", 0);
         goto done;
@@ -503,8 +558,9 @@ int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const f
     if (packed == NULL) return fail(context, "Bildpuffer fehlt", 0);
     context->packed = packed;
     context->toYUV = sws_getCachedContext(context->toYUV, width, height, AV_PIX_FMT_RGB24, width, height,
-                                          AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
+                                          AV_PIX_FMT_YUV420P, YUV_FLAGS, NULL, NULL, NULL);
     if (context->toYUV == NULL) return fail(context, "Farbwandlung startet nicht", 0);
+    set_yuv_details(context->toYUV, 0);
 
     AVCodecContext *enc = NULL;
     Sink sink = { context, NULL, NULL, count, width, height, 0, out, qp, mbWidth, mbHeight };
@@ -521,6 +577,7 @@ int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const f
     picture->format = AV_PIX_FMT_YUV420P;
     picture->width = width;
     picture->height = height;
+    tag_limited_709(picture);
     if (av_frame_get_buffer(picture, 0) < 0) {
         fail(context, "Bildpuffer fehlt", 0);
         goto done;

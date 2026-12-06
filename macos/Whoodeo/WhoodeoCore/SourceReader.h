@@ -102,3 +102,5 @@ void degrade_noise(float *rgb, int width, int height, float sigma, uint64_t seed
 // count * mbWidth * mbHeight bytes, mbWidth = (width + 15) / 16).
 int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const float *frames, int count, int width, int height,
                    float *out, uint8_t *qp, int qpCapacity);
+// Writes the elementary stream of later `degrade_encode` calls to `path`. NULL or empty closes the file.
+void degrade_set_dump(const char *path);

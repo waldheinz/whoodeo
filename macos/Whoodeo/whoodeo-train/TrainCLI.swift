@@ -28,7 +28,7 @@ enum TrainCLI {
           stop [run-id|name]              Lauf nach dem aktuellen Schritt pausieren
           val-preview <ckpt-id> [--val-count <n>]  Val-Bilder für einen Checkpoint schreiben
           lr-find [Optionen]              Lernraten-Sweep, ohne Lauf und ohne Checkpoints
-          qp-check --degrade <datei> [--count n] [--out <ordner>]  degradierte Trainings-Crops als PNG ansehen
+          qp-check --degrade <datei> [--count n] [--plans n] [--recipe a,b] [--dump-encode <datei>] [--out <ordner>]  degradierte Trainings-Crops als PNG ansehen; --plans zeichnet nur die Werte, --recipe filtert, --dump-encode schreibt den Elementarstrom
           run delete <run-id|name> --yes   Lauf, seine Checkpoints und Dateien löschen
           status                           wie tree
           help                             diese Hilfe

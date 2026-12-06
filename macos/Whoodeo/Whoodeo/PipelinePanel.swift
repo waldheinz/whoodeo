@@ -102,6 +102,7 @@ struct PipelinePanel: View {
             .help(codecHelp)
             ForEach(FilmControl.allCases) { control in
                 ControlSlider(control: control)
+                    .id("\(control.rawValue)-\(filmID)")
             }
             HStack {
                 Button("Als Referenz") { session.setReferenceToCurrent() }
@@ -241,28 +242,35 @@ private struct GradeSlider: View {
     }
 }
 
-/// Slider of a FiLM control (`FilmControl`). Only for a package trained with it; the value applies when the thumb is let go.
+/// Slider of a FiLM control (`FilmControl`), in grid steps. Only for a package trained with it. Touching it computes
+/// the frame on screen for every value ahead into memory; each step shows its picture at once, or computed first in line.
+/// A step changes the cache key, which turns "Cache füllen" of the film off.
 private struct ControlSlider: View {
     @EnvironmentObject private var session: Session
     var control: FilmControl
     @State private var draft = 0.0
+    @State private var dragging = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(control.title)
                 Spacer()
-                Text(draft, format: .number.precision(.fractionLength(1)))
+                Text(draft, format: .number.precision(.fractionLength(2)))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            Slider(value: $draft, in: 0...Double(control.maximum), step: 0.1) { editing in
-                if !editing { session.changeControl(control, Float(draft)) }
+            Slider(value: $draft, in: 0...Double(control.sliderEnd), step: Double(FilmControl.step)) { editing in
+                dragging = editing
+                if editing { session.beginPreload(control) }
             }
         }
         .disabled(!session.controlSelectable(control))
         .onAppear { draft = Double(session.controls[control] ?? 0) }
-        .onChange(of: session.controls[control]) { _, value in draft = Double(value ?? 0) }
+        .onChange(of: draft) { _, value in session.changeControl(control, Float(value)) }
+        .onChange(of: session.controls[control]) { _, value in
+            if !dragging { draft = Double(value ?? 0) }
+        }
         .help(session.controlSelectable(control)
               ? control.help
               : "Dieses Modell hat diesen Regler nicht. Nur Modelle, die damit trainiert wurden, haben ihn.")

@@ -281,8 +281,9 @@ enum TrainLoop {
                 try db.insertMetrics(runID: runID, step: step, split: "val", values: lastVal.mapValues { Double($0) })
                 fputs(
                     String(
-                        format: "  val  loss %.4f  psnr %.2f  ssim %.4f  ",
-                        lastVal["total"] ?? 0, lastVal["psnr"] ?? 0, lastVal["ssim"] ?? 0
+                        format: "  val  loss %.4f  psnr %.2f  ssim %.4f  bias %+.2f%@  ",
+                        lastVal["total"] ?? 0, lastVal["psnr"] ?? 0, lastVal["ssim"] ?? 0, lastVal["bias"] ?? 0,
+                        biasText(lastVal)
                     ) + memoryText(lastVal) + "\n",
                     stderr
                 )
@@ -449,6 +450,13 @@ enum TrainLoop {
         ]
         Memory.peakMemory = 0
         return values
+    }
+
+    /// " (480 +0.12, 720 ...)": the brightness offset per rung, in steps of 1/255.
+    static func biasText(_ values: [String: Float]) -> String {
+        let rungs = values.keys.filter { $0.hasPrefix("bias_") }.sorted { $0.count == $1.count ? $0 < $1 : $0.count < $1.count }
+        if rungs.isEmpty { return "" }
+        return " (" + rungs.map { String(format: "%@ %+.2f", String($0.dropFirst(5)), values[$0] ?? 0) }.joined(separator: ", ") + ")"
     }
 
     static func memoryText(_ values: [String: Float]) -> String {

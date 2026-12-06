@@ -76,7 +76,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             "latent_up: Blöcke in der Mitte; simple: Blöcke in voller Größe", \.midBlocks, 1...64),
         TrainParameterSpec(
             key: "levels", flag: "levels", section: .architecture, scope: .newOnly, label: "U-Net-Stufen",
-            help: "Kanäle x Blöcke je halbierter Stufe, z. B. 128x4,192x2; leer = flaches Netz", kind: .list,
+            help: "Kanäle x Blöcke je halbierter Stufe, z. B. 128x6,128x2; leer = flaches Netz", kind: .list,
             read: { $0.levels.map(\.text).joined(separator: ",") },
             write: { config, text in
                 let parts = TrainConfig.intList(text)

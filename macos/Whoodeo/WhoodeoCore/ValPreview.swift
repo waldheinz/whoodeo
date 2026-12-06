@@ -79,6 +79,8 @@ enum ValPreview {
         var outputs: Int?
         var psnrB: Double?
         var ssimB: Double?
+        /// Mean of output minus original over all pixels and channels, in steps of 1/255 (brightness offset).
+        var bias: Double?
 
         var id: Int { index }
         var outputCount: Int { outputs ?? 1 }
@@ -98,6 +100,7 @@ enum ValPreview {
             }
             if let psnr = psnr(output: output) { parts.append(String(format: "PSNR %.2f", psnr)) }
             if let ssim = ssim(output: output) { parts.append(String(format: "SSIM %.3f", ssim)) }
+            if let bias { parts.append(String(format: "Helligkeit %+.2f", bias)) }
             return parts.joined(separator: " · ")
         }
     }
@@ -200,6 +203,7 @@ enum ValPreview {
         var sums: [String: Float] = [:]
         var psnrSum: Float = 0
         var ssimSum: Float = 0
+        var biasSum: Float = 0
         for (index, sample) in frames.samples.enumerated() {
             let (row, scalars, psnr, ssim) = try evaluate(
                 sample, index: index, model: model, vae: vae, lossFn: lossFn,
@@ -209,6 +213,7 @@ enum ValPreview {
             for (name, value) in scalars { sums[name, default: 0] += value }
             psnrSum += psnr
             ssimSum += ssim
+            biasSum += Float(row.bias ?? 0)
         }
         let tImages = Date()
         try writer.finish()
@@ -221,6 +226,11 @@ enum ValPreview {
         var mean = Dictionary(uniqueKeysWithValues: sums.map { ($0.key, $0.value / seen) })
         mean["psnr"] = psnrSum / seen
         mean["ssim"] = ssimSum / seen
+        mean["bias"] = biasSum / seen
+        // The same offset per rung (`bias_480`, ...): a rung that sits off the others shows here.
+        for (rung, group) in Dictionary(grouping: rows, by: \.rung) where !rung.isEmpty {
+            mean["bias_\(rung)"] = Float(group.reduce(0) { $0 + ($1.bias ?? 0) } / Double(group.count))
+        }
         try JSONEncoder().encode(Meta(step: step, run: runName, samples: rows))
             .write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
         fputs("val-bilder \(runName)/val/step-\(String(format: "%06d", step))  \(rows.count) Samples\n", stderr)
@@ -265,6 +275,7 @@ enum ValPreview {
         let scalars = lossFn.scalars(values)
         let psnrAll = TrainLoss.psnr(pred, high)
         let ssimAll = scalars["ms_ssim"].map { 1 - $0 } ?? 0
+        let bias = (mean(pred - high) * 255).item(Float.self)
         ValClock.loss += Date().timeIntervalSince(t1)
 
         let t2 = Date()
@@ -304,7 +315,8 @@ enum ValPreview {
             index: index, name: info.name, frame: info.frame,
             lowFrame: nil, rung: info.rung, preset: info.degrade,
             psnr: psnr[0], ssim: ssim[0], outputs: outputs > 1 ? outputs : nil,
-            psnrB: outputs > 1 ? psnr[1] : nil, ssimB: outputs > 1 ? ssim[1] : nil
+            psnrB: outputs > 1 ? psnr[1] : nil, ssimB: outputs > 1 ? ssim[1] : nil,
+            bias: Double(bias)
         )
         ValClock.images += Date().timeIntervalSince(t2)
         return (row, scalars, psnrAll, ssimAll)

@@ -10,23 +10,23 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var label: String? = nil
     var parentCheckpointID: Int? = nil
     /// `latent_up` (VAE latent, SPyNet alignment, FiLM) or `simple` (early-fusion pixel net, see `SimpleSR`).
-    var arch: String = "latent_up"
+    var arch: String = SimpleSR.arch
     /// Low frames per window, centered on the target. latent_up is fixed at 3.
     var inFrames: Int = 3
     /// Pictures the net yields per window. 2 would be both master frames behind a low frame of half the frame
     /// rate (both fields of a 50i → 25p blend); the degrade toolbox has no such stage yet, so training takes 1. simple only.
     var outFrames: Int = 1
-    var channels: Int = 64
+    var channels: Int = 128
     var encoderBlocks: [Int] = [2, 4]
-    var midBlocks: Int = 12
+    var midBlocks: Int = 9
     /// U-Net levels of simple, outermost first; empty is the flat net.
-    var levels: [SimpleSR.Level] = []
+    var levels: [SimpleSR.Level] = [.init(channels: 128, blocks: 6), .init(channels: 128, blocks: 2)]
     /// Shared per-frame extractor of simple (late fusion); 0 stacks the frames (early fusion).
-    var frameChannels: Int = 32
+    var frameChannels: Int = 64
     var frameBlocks: Int = 2
     /// The extractor of each input frame also gets that frame's block QPs (QP/51, 16×16 blocks) as a
     /// fourth plane. Needs frameChannels > 0; every training encoder gives block QPs (MPEG qscale on the H.264 scale). A different model, not a switch at inference.
-    var qpMap: Bool = false
+    var qpMap: Bool = true
     /// The net is told the codec of the low (one-hot, all zero for unknown) and the controls the degradation drew
     /// (`FilmControl`: blur sigma, sharpen amount, each as value / maximum in its own slot, 0 without that stage)
     /// in a vector `conditionSize` long, and every residual block gets a FiLM from it.
@@ -167,7 +167,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
 
     var configJSON: String {
         var object: [String: Any] = [
-            "activation": "relu",
+            "activation": isSimple ? SimpleSR.activation : "relu",
             "condition_size": netConditionSize,
             "compute": dtype == "bf16" ? "bfloat16" : "float32",
         ]

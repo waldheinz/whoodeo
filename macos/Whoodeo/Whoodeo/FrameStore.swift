@@ -204,11 +204,23 @@ nonisolated final class FrameStore: @unchecked Sendable {
         return parts.isEmpty ? nil : parts.joined(separator: "-")
     }
 
-    static func open(filmID: String, model: URL, count: Int, condition: String? = nil) throws -> FrameStore {
-        guard count > 0 else { throw CLIError("der Film hat keine Bilder") }
-        let root = try CacheSettings.availableRoot()
+    private static func directory(filmID: String, model: URL, condition: String?) throws -> URL {
+        try CacheSettings.availableRoot()
             .appendingPathComponent(filmID, isDirectory: true)
             .appendingPathComponent(folderName(model: model, condition: condition), isDirectory: true)
+    }
+
+    /// The archive when there is one for this key; never creates one. Only the fill (`open`) creates archives.
+    static func openExisting(filmID: String, model: URL, count: Int, condition: String? = nil) -> FrameStore? {
+        guard let root = try? directory(filmID: filmID, model: model, condition: condition),
+              FileManager.default.fileExists(atPath: root.appendingPathComponent("meta.json").path)
+        else { return nil }
+        return try? open(filmID: filmID, model: model, count: count, condition: condition)
+    }
+
+    static func open(filmID: String, model: URL, count: Int, condition: String? = nil) throws -> FrameStore {
+        guard count > 0 else { throw CLIError("der Film hat keine Bilder") }
+        let root = try directory(filmID: filmID, model: model, condition: condition)
         gate.lock()
         defer { gate.unlock() }
         guard !isBlocked(root) else { throw CLIError("Dieser Cache wird gerade gelöscht") }

@@ -9,8 +9,8 @@
       "weight": 1,
       "stages": [
         {"type": "scale", "filter": ["bicubic"]},
-        {"type": "blur", "sigma": [0, 2], "chance": 0.75},
-        {"type": "sharpen", "radius": [1, 3], "amount": [0.2, 1.5], "chance": 0.4},
+        {"type": "blur", "sigma": [0, 2]},
+        {"type": "sharpen", "radius": [0, 3], "amount": [0, 0.75]},
         {"type": "x264", "crf": [18, 26], "preset": "medium", "gop": [12, 250], "bframes": [0, 3]}
       ]
     }

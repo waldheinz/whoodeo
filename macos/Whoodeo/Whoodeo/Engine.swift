@@ -1,25 +1,35 @@
 import CoreGraphics
 import Foundation
 
-/// One frame the engine stored or found in the archive. The screen reads it from there.
+/// One frame the engine computed or found. The screen reads it from its `Pictures`: the archive or the memory.
 nonisolated struct Shown {
     var index: Int
     var milliseconds: Double
     var width: Int
     var height: Int
+    /// Found, not computed.
     var fromCache: Bool
-    var stored: Bool
+    /// Now in the archive.
+    var archived: Bool
 }
 
 /// The main actor only enqueues work. `queue` runs the model, and `lock` covers the request slot.
 /// The queue runs at utility, below the main thread, so background fill never competes with
 /// scrolling or a pinch. A frame the user asks for raises its own work to user-initiated.
+/// The FiLM inputs a frame request was made with. Applied at the start of the run so a later
+/// change of the sliders cannot write this frame into another archive.
+nonisolated struct RequestCondition: Sendable {
+    var codec: SourceCodec
+    var controls: [FilmControl: Float]
+}
+
 nonisolated final class Engine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "whoodeo.engine", qos: .utility)
     private let lock = NSLock()
     private var wanted: Int?
     private var handler: ((Result<Shown, Error>) -> Void)?
-    private var store: FrameStore?
+    private var pictures: Pictures?
+    private var wantedCondition: RequestCondition?
     private var busy = false
     private var film: Film?
     private var predictor: Predictor?
@@ -85,7 +95,8 @@ nonisolated final class Engine: @unchecked Sendable {
     /// frame on screen. Enforced, so fill does not inherit the main thread's priority.
     func request(
         _ index: Int,
-        store: FrameStore?,
+        pictures: Pictures?,
+        condition: RequestCondition? = nil,
         qos: DispatchQoS = .userInitiated,
         done: @escaping (Result<Shown, Error>) -> Void
     ) {
@@ -99,7 +110,8 @@ nonisolated final class Engine: @unchecked Sendable {
         let displaced = handler
         wanted = index
         handler = done
-        self.store = store
+        self.pictures = pictures
+        self.wantedCondition = condition
         let start = !busy
         if start { busy = true }
         lock.unlock()
@@ -124,21 +136,23 @@ nonisolated final class Engine: @unchecked Sendable {
         closing = true
         wanted = nil
         handler = nil
-        store = nil
+        pictures = nil
+        wantedCondition = nil
         lock.unlock()
         let idle = DispatchSemaphore(value: 0)
         queue.async { idle.signal() }
         return idle.wait(timeout: .now() + timeout) == .success
     }
 
-    /// Forget the frame store and return once both queues have finished work that already holds one.
+    /// Forget the pictures and return once the queue has finished work that already holds them.
     /// `done` runs on the engine queue.
     func settle(done: @escaping () -> Void) {
         lock.lock()
         let displaced = handler
         wanted = nil
         handler = nil
-        store = nil
+        pictures = nil
+        wantedCondition = nil
         lock.unlock()
         displaced?(.failure(CancellationError()))
         queue.async { [weak self] in
@@ -147,7 +161,8 @@ nonisolated final class Engine: @unchecked Sendable {
                 return
             }
             self.lock.lock()
-            self.store = nil
+            self.pictures = nil
+            self.wantedCondition = nil
             self.lock.unlock()
             done()
         }
@@ -168,9 +183,11 @@ nonisolated final class Engine: @unchecked Sendable {
             }
             let index = wanted
             let done = handler
-            let store = store
+            let pictures = pictures
+            let condition = wantedCondition
             wanted = nil
             handler = nil
+            wantedCondition = nil
             if index == nil || done == nil {
                 busy = false
                 lock.unlock()
@@ -179,7 +196,7 @@ nonisolated final class Engine: @unchecked Sendable {
             lock.unlock()
             let result: Result<Shown, Error>
             do {
-                result = .success(try make(index!, store: store))
+                result = .success(try make(index!, pictures: pictures, condition: condition))
             } catch {
                 result = .failure(error)
             }
@@ -187,24 +204,31 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    /// Runs the model for a frame the archive does not have yet and stores the result.
-    private func make(_ index: Int, store: FrameStore?) throws -> Shown {
+    /// Runs the model for a frame that has no picture yet. The result goes to the archive when the film's fill is on,
+    /// into the memory otherwise.
+    private func make(_ index: Int, pictures: Pictures?, condition: RequestCondition?) throws -> Shown {
         guard film != nil else { throw CLIError("kein Film") }
         let started = CFAbsoluteTimeGetCurrent()
-        if let store, store.contains(index) {
-            let size = store.dimensions()
-            return Shown(index: index, milliseconds: 0, width: size?.width ?? 0, height: size?.height ?? 0, fromCache: true, stored: true)
+        if let pictures, pictures.complete(index) {
+            let size = pictures.dimensions(at: index)
+            return Shown(
+                index: index, milliseconds: 0, width: size?.width ?? 0, height: size?.height ?? 0,
+                fromCache: true, archived: pictures.archived(index)
+            )
         }
         guard let film, let predictor else { throw CLIError("kein Modell") }
-        // With two fields per frame one run yields both pictures; both go to the archive.
-        let pictures = try Self.wait { try await Self.predictPictures(index, film: film, predictor: predictor) }
-        guard let mine = pictures.first(where: { $0.index == index }) else { throw CLIError("Bild \(index + 1) fehlt") }
-        var stored = false
-        if let store {
-            for picture in pictures where picture.index == index || !store.contains(picture.index) {
-                try store.put(rgb: picture.rgb, width: picture.width, height: picture.height, index: picture.index)
+        if let condition {
+            predictor.setCondition(condition.codec, controls: condition.controls)
+        }
+        // With two fields per frame one run yields both pictures; both are kept.
+        let computed = try Self.wait { try await Self.predictPictures(index, film: film, predictor: predictor) }
+        guard let mine = computed.first(where: { $0.index == index }) else { throw CLIError("Bild \(index + 1) fehlt") }
+        var archived = false
+        if let pictures {
+            for picture in computed where picture.index == index || !pictures.complete(picture.index) {
+                let stored = try pictures.put(rgb: picture.rgb, width: picture.width, height: picture.height, index: picture.index)
+                if picture.index == index { archived = stored }
             }
-            stored = true
         }
         return Shown(
             index: index,
@@ -212,7 +236,7 @@ nonisolated final class Engine: @unchecked Sendable {
             width: mine.width,
             height: mine.height,
             fromCache: false,
-            stored: stored
+            archived: archived
         )
     }
 

@@ -33,13 +33,13 @@ nonisolated func loadUpscaleNet(url: URL) throws -> UpscaleNet {
 /// (early fusion), or each first goes through a small shared extractor, `frame_channels` wide
 /// with `frame_blocks` residual blocks, and its features are stacked instead (late fusion). A 3×3
 /// stem goes to `channels`. Optional U-Net `levels`: each halves the size with a stride-2 3×3 conv
-/// and ReLU and runs its residual blocks; on the way back a 1×1 conv and pixel shuffle add it to
-/// the features one level up. Then `blocks` residual blocks (conv, ReLU, conv, skip) at full size,
+/// and SiLU and runs its residual blocks; on the way back a 1×1 conv and pixel shuffle add it to
+/// the features one level up. Then `blocks` residual blocks (conv, SiLU, conv, skip) at full size,
 /// a 3×3 conv to outFrames·3·2² channels, pixel shuffle to 2× per output picture, plus the
 /// bilinearly upscaled center frame for each. With 2 outputs the net yields both fields of a blend.
 /// A size that does not divide by 2^levels is edge-padded and the output cropped back.
 /// With `qp_map` the extractor of each frame gets a fourth input plane: the frame's block QPs (QP/51).
-/// With `condition_size` the condition vector (codec one-hot, sharpness) goes through a small MLP (`film.inner`, ReLU, `film.outer`) to a gamma and
+/// With `condition_size` the condition vector (codec one-hot, sharpness) goes through a small MLP (`film.inner`, SiLU, `film.outer`) to a gamma and
 /// beta per channel of every residual block (extractor, U-Net levels, full size) and each block's output becomes
 /// x·(1 + gamma) + beta, as in latent_up. `film.outer` starts at zero, so FiLM is the identity at first.
 /// Without levels and extractor this is exactly the original early-fusion net.
@@ -47,6 +47,8 @@ nonisolated final class SimpleSR: UpscaleNet {
     struct Config: Codable {
         var arch: String = SimpleSR.arch
         var step: Int?
+        /// "silu". Missing (a model from before the SiLU switch) cannot be loaded: it was trained with ReLU.
+        var activation: String? = SimpleSR.activation
         var in_frames: Int
         var channels: Int
         var blocks: Int
@@ -87,6 +89,7 @@ nonisolated final class SimpleSR: UpscaleNet {
     }
 
     static let arch = "simple"
+    static let activation = "silu"
     static let scale = 2
 
     let config: Config
@@ -106,12 +109,20 @@ nonisolated final class SimpleSR: UpscaleNet {
     init(url: URL) throws {
         let data = try Data(contentsOf: url.appendingPathComponent("config.json"))
         config = try JSONDecoder().decode(Config.self, from: data)
+        try Self.requireCurrent(config)
         let precision = ProcessInfo.processInfo.environment["WHOODEO_MLX_PRECISION"] ?? config.compute ?? "float16"
         let dtype: DType = precision == "float32" ? .float32 : .float16
         self.dtype = dtype
         let stored = try loadArrays(url: url.appendingPathComponent("model.safetensors"))
         p = stored.mapValues { $0.asType(dtype) }
         eval(Array(p.values))
+    }
+
+    /// Models of the ReLU generation have the same weight names but compute something else, so they are refused.
+    static func requireCurrent(_ config: Config) throws {
+        guard config.activation == activation else {
+            throw CLIError("Dieses Modell ist mit ReLU trainiert (alte Architektur) und lässt sich nicht mehr laden.")
+        }
     }
 
     init(config: Config, weights: [String: MLXArray], dtype: DType) {
@@ -175,8 +186,10 @@ nonisolated final class SimpleSR: UpscaleNet {
         return conv2d(x, weight, stride: .init(stride), padding: .init(weight.dim(1) / 2)) + bias
     }
 
+    private func silu(_ x: MLXArray) -> MLXArray { x * sigmoid(x) }
+
     private func residual(_ name: String, _ x: MLXArray) -> MLXArray {
-        x + conv(name + ".conv2", maximum(conv(name + ".conv1", x), Float(0)))
+        x + conv(name + ".conv2", silu(conv(name + ".conv1", x)))
     }
 
     /// (gamma, beta) per residual block, each (B, 1, 1, width), from the codec vector (B, condition_size).
@@ -184,7 +197,7 @@ nonisolated final class SimpleSR: UpscaleNet {
         guard let innerW = p["film.inner.weight"], let innerB = p["film.inner.bias"],
               let outerW = p["film.outer.weight"], let outerB = p["film.outer.bias"]
         else { fatalError("SimpleSR: film fehlt") }
-        let hidden = maximum(matmul(condition.asType(dtype), innerW.T) + innerB, Float(0))
+        let hidden = silu(matmul(condition.asType(dtype), innerW.T) + innerB)
         let out = matmul(hidden, outerW.T) + outerB
         let b = condition.dim(0)
         var pairs: [(MLXArray, MLXArray)] = []
@@ -263,7 +276,7 @@ nonisolated final class SimpleSR: UpscaleNet {
         var skips: [MLXArray] = []
         for (level, l) in levels.enumerated() {
             skips.append(x)
-            x = maximum(conv("levels.\(level).down", x, stride: 2), Float(0))
+            x = silu(conv("levels.\(level).down", x, stride: 2))
             for index in 0..<l.blocks {
                 x = block("levels.\(level).blocks.\(index)", x)
             }

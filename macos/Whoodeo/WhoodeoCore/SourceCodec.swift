@@ -49,10 +49,12 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// A FiLM input behind the codec slots that the app sets with a slider. In training the degradation draws its value
-/// (`DegradePlan.controls`), so a net trained with it lists it in `controls` of its config.
+/// A FiLM input behind the codec slots that the app sets with a slider. In training the degradation draws its
+/// physical value (`DegradePlan.controls`); the app stores and tags the slider position, and `setCondition`
+/// turns that into the physical value the net was trained with.
 nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
     /// How much blur the low got (Gaussian sigma in half-size pixels), the net undoes that much: sharpens.
+    /// The slider is 0...1 in 0.05 steps (21 values); the net sees sigma = maximum · r².
     case sharpness
     /// How much edge enhancement the low got (unsharp mask amount), the net takes its halos out.
     case halo
@@ -64,17 +66,37 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
 
     var slot: Int { self == .sharpness ? 3 : 4 }
     /// Value at slot value 1; more is clamped.
-    var maximum: Float { self == .sharpness ? 2 : 1.5 }
+    var maximum: Float { self == .sharpness ? 2 : 0.75 }
+    /// Upper end of the slider. Sharpness is 0...1 (quadratic mapping to sigma); halo is 0...maximum (linear).
+    var sliderEnd: Float { self == .sharpness ? 1 : maximum }
     var title: String { self == .sharpness ? "Schärfe" : "Halo entfernen" }
-    /// Letter of the frame cache suffix: `s12` is sharpness 1.2.
+    var shortTitle: String { self == .sharpness ? "Schärfe" : "Halo" }
+    /// Letter of the frame cache suffix: `s7` is slider 0.7 (for sharpness, sigma 0.98).
     var letter: String { self == .sharpness ? "s" : "h" }
+
+    /// The slider moves in these steps, so a control has few values and all of them can be computed ahead.
+    static let step: Float = 0.05
+
+    /// Every position of the slider, from 0 to `sliderEnd`.
+    var grid: [Float] { (0...Int((sliderEnd / Self.step).rounded())).map { Float($0) * Self.step } }
+
+    /// The nearest slider position on the grid.
+    func snap(_ value: Float) -> Float {
+        Float(min(max((value / Self.step).rounded(), 0), (sliderEnd / Self.step).rounded())) * Self.step
+    }
+
+    /// Physical value the net was trained with: blur sigma or sharpen amount.
+    func physical(slider t: Float) -> Float {
+        let s = min(max(t, 0), sliderEnd)
+        return self == .sharpness ? maximum * s * s : s
+    }
 
     var help: String {
         switch self {
         case .sharpness:
-            "Wie viel das Modell schärfen soll. 0 entfernt nur Kompressionsartefakte, höhere Werte machen das Bild zusätzlich schärfer (Weichzeichner-Sigma 0 bis 2, das das Modell rückgängig macht). Wirkt nach dem Loslassen."
+            "Wie viel das Modell schärfen soll. 0 entfernt nur Kompressionsartefakte, höhere Werte machen das Bild zusätzlich schärfer. Die Skala ist quadratisch: bei 1 ist das Weichzeichner-Sigma 2 Pixel, bei 0,5 ist es 0,5. Beim Anfassen werden alle 21 Stufen für das aktuelle Bild vorberechnet, danach ist der Regler live."
         case .halo:
-            "Wie stark das Modell Kantenanhebung (dunkle und helle Säume an Kanten durch Nachschärfen) herausnehmen soll. 0 lässt sie, höhere Werte entfernen mehr. Wirkt nach dem Loslassen."
+            "Wie stark das Modell Kantenanhebung (dunkle und helle Säume an Kanten durch Nachschärfen) herausnehmen soll. 0 lässt sie, höhere Werte entfernen mehr. Beim Anfassen werden alle Stufen für das aktuelle Bild vorberechnet, danach ist der Regler live."
         }
     }
 }

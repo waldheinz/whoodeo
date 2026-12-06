@@ -155,13 +155,16 @@ nonisolated final class Predictor {
         }
     }
 
-    /// `controls` the net was not trained with are ignored.
+    /// `controls` are the app's slider positions (`FilmControl.grid`). They are turned into the physical
+    /// values the net was trained with (sharpness: sigma = maximum · r²; halo: the amount, linear).
+    /// Controls the net was not trained with are ignored.
     func setCondition(_ codec: SourceCodec, controls: [FilmControl: Float]) {
         guard info.takesCondition else {
             condition = nil
             return
         }
-        condition = codec.vector(size: info.conditionSize, controls: controls.filter { info.controls.contains($0.key) })
+        let physical = Dictionary(uniqueKeysWithValues: controls.map { ($0, $0.physical(slider: $1)) })
+        condition = codec.vector(size: info.conditionSize, controls: physical.filter { info.controls.contains($0.key) })
     }
 
     func predict(stack: [Float], width: Int, height: Int, frames: FrameKeys? = nil) throws -> Prediction {

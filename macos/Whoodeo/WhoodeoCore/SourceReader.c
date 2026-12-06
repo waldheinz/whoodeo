@@ -32,6 +32,8 @@ struct SourceFile {
     int swsWidth;
     int swsHeight;
     int swsBits;
+    int swsMatrix;
+    int swsRange;
     uint8_t *rgb;
     int rgbBytes;
     int64_t *pts;
@@ -949,6 +951,21 @@ static int position(SourceFile *file, int index) {
     return 0;
 }
 
+// swscale's own default is BT.601 whatever the stream says. The matrix comes from the stream: BT.709 and BT.601
+// (BT.470BG and SMPTE 170M) as tagged, BT.2020 and SMPTE 240M too. Untagged pictures follow the size, as players do:
+// BT.709 from 720 lines or 1280 columns up, BT.601 below. The range is the stream's (limited unless tagged full).
+static int matrix_for(const AVFrame *frame) {
+    switch (frame->colorspace) {
+    case AVCOL_SPC_BT709: return SWS_CS_ITU709;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M: return SWS_CS_ITU601;
+    case AVCOL_SPC_SMPTE240M: return SWS_CS_SMPTE240M;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL: return SWS_CS_BT2020;
+    default: return frame->height >= 720 || frame->width >= 1280 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+    }
+}
+
 // Converts the window x, y, w, h of the picture (the whole picture when w or h is 0). A window that does not start
 // at 0, 0 needs a planar format and a start on the chroma grid.
 static int convert(SourceFile *file, const AVFrame *frame, int x, int y, int w, int h, float *rgb, int capacity, int *width, int *height) {
@@ -988,7 +1005,10 @@ static int convert(SourceFile *file, const AVFrame *frame, int x, int y, int w, 
     int bits = desc != NULL && desc->comp[0].depth > 8 ? 16 : 8;
     enum AVPixelFormat dest = bits > 8 ? AV_PIX_FMT_RGB48LE : AV_PIX_FMT_RGB24;
     int pixelBytes = bits > 8 ? 6 : 3;
-    if (file->sws == NULL || file->swsFormat != frame->format || file->swsWidth != w || file->swsHeight != h || file->swsBits != bits) {
+    int matrix = matrix_for(frame);
+    int range = frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+    if (file->sws == NULL || file->swsFormat != frame->format || file->swsWidth != w || file->swsHeight != h || file->swsBits != bits
+        || file->swsMatrix != matrix || file->swsRange != range) {
         sws_freeContext(file->sws);
         file->sws = sws_getContext(
             w, h, (enum AVPixelFormat)frame->format,
@@ -999,9 +1019,15 @@ static int convert(SourceFile *file, const AVFrame *frame, int x, int y, int w, 
         file->swsWidth = w;
         file->swsHeight = h;
         file->swsBits = bits;
+        file->swsMatrix = matrix;
+        file->swsRange = range;
         if (file->sws == NULL) {
             snprintf(file->error, sizeof file->error, "Farbwandlung startet nicht");
             return -1;
+        }
+        if (!(desc != NULL && (desc->flags & AV_PIX_FMT_FLAG_RGB))) {
+            sws_setColorspaceDetails(file->sws, sws_getCoefficients(matrix), range, sws_getCoefficients(SWS_CS_DEFAULT), 1,
+                                     0, 1 << 16, 1 << 16);
         }
     }
     int bytes = w * h * pixelBytes;
@@ -1427,10 +1453,11 @@ SourceAudio *source_audio_begin(const char *path, int ordinal, double start, dou
     audio->startSample = (int64_t)llrint(start * audio->rate);
     audio->endSample = (int64_t)llrint(end * audio->rate);
     if (audio->endSample < audio->startSample) audio->endSample = audio->startSample;
-    int64_t stamp = av_rescale_q((int64_t)llrint(start * AV_TIME_BASE), AV_TIME_BASE_Q, stream->time_base);
-    // Containers without an index (e.g. FLV) refuse to seek. The file was just opened, so
-    // decoding then starts at the beginning and the sample trim below skips up to start.
-    if (start > 0 && av_seek_frame(audio->fmt, audio->stream, stamp, AVSEEK_FLAG_BACKWARD) >= 0) {
+    // Seek on the file's default stream, not on the audio stream: AVI with MP3 refuses an audio
+    // seek and is left past its end. The seek lands on or before start in every stream, and the
+    // sample trim below skips the rest. Containers without an index (e.g. FLV) refuse to seek:
+    // the file was just opened, so decoding then starts at the beginning.
+    if (start > 0 && av_seek_frame(audio->fmt, -1, (int64_t)llrint(start * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD) >= 0) {
         avcodec_flush_buffers(audio->dec);
     }
     return audio;
@@ -1572,7 +1599,9 @@ int source_audio_read(SourceAudio *audio, int16_t *dst, int maxFrames, int *fram
         if (audio->pendingPos >= audio->pendingCount) {
             int status = pull_audio(audio);
             if (status < 0) return -1;
-            if (status > 0 || audio->pendingPos >= audio->pendingCount) break;
+            if (status > 0) break;
+            // A frame wholly before start is trimmed away: pull the next one.
+            if (audio->pendingPos >= audio->pendingCount) continue;
         }
         if (audio->pendingSample >= audio->endSample) {
             audio->finished = 1;

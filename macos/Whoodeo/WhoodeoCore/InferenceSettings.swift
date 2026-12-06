@@ -13,11 +13,15 @@ nonisolated struct InferenceSettings: Equatable, Sendable {
     /// Cache name suffix of this setting's archive, before the preprocessing: the inputs that change the pictures.
     var cacheTag: String? { Self.cacheTag(codec: codec, controls: controls) }
 
-    /// `h264`, `h264-s12` for sharpness 1.2, `h264-s12-h5` with halo 0.5 too. A control at 0 adds nothing.
+    /// `h264`, `h264-s7` for sharpness slider 0.7 (sigma 0.98), `h264-s7-h5` with halo 0.5 too. A control at 0
+    /// adds nothing. The tag encodes the slider position, not the sigma: the sharpness slider is quadratic
+    /// (`sigma = 2 · r²`). A value that is not a multiple of 0.1 (the slider steps by 0.05) is written in
+    /// hundredths behind a `c`: `s5` is 0.5, `sc15` is 0.15.
     static func cacheTag(codec: SourceCodec?, controls: [FilmControl: Float]) -> String? {
         let levels = FilmControl.allCases.compactMap { control -> String? in
-            let value = controls[control] ?? 0
-            return value > 0 ? "\(control.letter)\(Int((value * 10).rounded()))" : nil
+            let hundredths = Int(((controls[control] ?? 0) * 100).rounded())
+            guard hundredths > 0 else { return nil }
+            return hundredths % 10 == 0 ? "\(control.letter)\(hundredths / 10)" : "\(control.letter)c\(hundredths)"
         }
         let parts = [codec?.cacheTag].compactMap { $0 } + levels
         return parts.isEmpty ? nil : parts.joined(separator: "-")
@@ -28,8 +32,27 @@ nonisolated struct InferenceSettings: Equatable, Sendable {
         var text = title
         if let codec { text += " · \(codec.title)" }
         for control in FilmControl.allCases {
-            if let value = controls[control], value > 0 { text += String(format: " · %@ %.1f", control.title, value) }
+            if let value = controls[control], value > 0 { text += String(format: " · %@ %.2f", control.title, value) }
         }
         return text
+    }
+
+    /// Stored form in the film list: control name to value. Nil or a missing name is 0.
+    static func stored(_ controls: [FilmControl: Float]) -> [String: Float]? {
+        let kept = Dictionary(uniqueKeysWithValues: controls.compactMap { key, value in
+            value == 0 ? nil : (key.rawValue, value)
+        })
+        return kept.isEmpty ? nil : kept
+    }
+
+    /// Reads a stored dictionary; unknown names are dropped, the values go to the slider grid.
+    static func controls(from stored: [String: Float]?) -> [FilmControl: Float] {
+        guard let stored else { return [:] }
+        var values: [FilmControl: Float] = [:]
+        for (name, value) in stored {
+            guard let control = FilmControl(rawValue: name) else { continue }
+            values[control] = control.snap(value)
+        }
+        return values
     }
 }

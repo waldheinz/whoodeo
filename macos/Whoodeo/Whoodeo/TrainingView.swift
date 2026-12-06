@@ -766,6 +766,7 @@ struct TrainingView: View {
         case "vgg": "VGG"
         case "psnr": "PSNR"
         case "ssim": "SSIM"
+        case "bias": "Helligkeit (Ausgabe − Original, /255)"
         case "lr": "Lernrate"
         case "seconds": "Sekunden / Schritt"
         case "samples_per_sec": "Samples / s"
@@ -1374,7 +1375,7 @@ final class TrainingBrowser: ObservableObject {
 
     var lossMetricNames: [String] {
         let reserved: Set<String> = ["psnr", "ssim", "lr", "seconds", "samples_per_sec"]
-        var names = Set(metrics.map(\.name).filter { !reserved.contains($0) && !$0.hasPrefix("_") })
+        var names = Set(metrics.map(\.name).filter { !reserved.contains($0) && !$0.hasPrefix("_") && !$0.hasPrefix("bias") })
         if names.contains("total") || !names.isEmpty {
             // Keep a stable order: total first, then known terms, then the rest.
             let preferred = ["total", "latent_l1", "oklab", "ms_ssim", "vgg"]
@@ -1385,7 +1386,8 @@ final class TrainingBrowser: ObservableObject {
     }
 
     var secondaryNames: [String] {
-        let wanted = ["psnr", "ssim", "lr", "seconds", "samples_per_sec"]
+        let wanted = ["psnr", "ssim", "bias"] + Set(metrics.map(\.name).filter { $0.hasPrefix("bias_") }).sorted()
+            + ["lr", "seconds", "samples_per_sec"]
         return wanted.filter { name in metrics.contains { $0.name == name } }
     }
 

@@ -97,6 +97,7 @@ enum TrainModel {
         let data = try Data(contentsOf: url.appendingPathComponent("config.json"))
         if train.isSimple {
             let config = try JSONDecoder().decode(SimpleSR.Config.self, from: data)
+            try SimpleSR.requireCurrent(config)
             guard config.arch == SimpleSR.arch, config.channels == train.channels,
                   config.blocks == train.midBlocks, config.in_frames == train.inFrames,
                   (config.out_frames ?? 1) == train.outFrames, config.levels ?? [] == train.levels,

@@ -114,6 +114,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         set { MainActor.assumeIsolated { Session.current?.fillCache = newValue } }
     }
 
+    @objc var scriptSharpness: Double {
+        get { MainActor.assumeIsolated { Double(Session.current?.controls[.sharpness] ?? 0) } }
+        set { MainActor.assumeIsolated { Session.current?.changeControl(.sharpness, Float(newValue)) } }
+    }
+
+    @objc var scriptHalo: Double {
+        get { MainActor.assumeIsolated { Double(Session.current?.controls[.halo] ?? 0) } }
+        set { MainActor.assumeIsolated { Session.current?.changeControl(.halo, Float(newValue)) } }
+    }
+
     @objc var scriptStatus: String {
         MainActor.assumeIsolated { Session.current?.status ?? "" }
     }
@@ -313,7 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let keys: Set<String> = [
         "scriptFrame", "scriptFrameCount", "scriptPlaying", "scriptShowingOriginal", "scriptFillEnabled",
         "scriptShowingComparison", "scriptComparisonComputing", "scriptComparisonCached", "scriptComparisonModel",
-        "scriptStatus", "scriptFillError", "scriptCachedFrames", "scriptFilling",
+        "scriptSharpness", "scriptHalo", "scriptStatus", "scriptFillError", "scriptCachedFrames", "scriptFilling",
         "scriptScaleRate", "scriptShownRate", "scriptShownGaps", "scriptClockRate",
         "scriptModel", "scriptModels",
         "scriptCodec", "scriptSourceCodec", "scriptActiveCodec", "scriptTiming", "scriptPipeline", "scriptPipelineShown", "scriptColorGrade", "scriptInPoint", "scriptOutPoint", "scriptRange", "scriptExportFolder", "scriptQueueFilm", "scriptExporting",

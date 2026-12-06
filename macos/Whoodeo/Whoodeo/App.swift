@@ -68,7 +68,7 @@ struct WhoodeoApp: App {
                 Button("100 %") { session.chooseZoom(.full) }
                     .disabled(session.frameCount == 0 || session.mainPane != .films)
                 Divider()
-                Toggle("Cache im Hintergrund füllen", isOn: $session.fillCache)
+                Toggle("Cache dieses Films im Hintergrund füllen", isOn: $session.fillCache)
                 Divider()
                 PlaygroundMenuButton()
             }
@@ -99,8 +99,8 @@ nonisolated enum CLI {
 
     --upscale scales one picture through the frame cache, as the window does (with the film's stored
     time plan, when it is on and measured): a latent_up with
-    FiLM uses the condition of the given codec (auto: the film's codec; MPEG-2 automatic
-    falls back to unknown). The picture comes from that cache when it is there. A model
+    FiLM uses the condition of the given codec (auto: the film's codec). The picture
+    comes from that cache when it is there. A model
     with two outputs shows the film at twice the source rate; both pictures of a frame go
     to the cache. --timing overrides the film's stored time-plan setting. --export writes every output picture the same way and takes --source-codec
     too; --frames N is the number of pictures as shown. --decimate is an alias of --timeplan.
@@ -267,11 +267,9 @@ nonisolated enum CLI {
         return (rest, choice)
     }
 
-    /// The codec the window would feed: automatic MPEG-2 uses unknown until that slot is trained.
+    /// The codec the window would feed: automatic follows the film, or a fixed choice.
     static func wantedCodec(_ choice: CodecChoice, film: SourceCodec) -> SourceCodec {
-        let wanted = choice.resolve(film: film)
-        if choice == .auto, wanted == .mpeg2 { return .unknown }
-        return wanted
+        choice.resolve(film: film)
     }
 
     /// Cache suffix of a `-cond` package, nil without FiLM.

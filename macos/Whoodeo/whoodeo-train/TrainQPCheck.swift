@@ -5,6 +5,9 @@ import MLX
 /// degradation, encode, decode) and checks the QP plane lines up with the picture. Prints the drawn recipe, the
 /// shape and the QP range of every sample, and writes `NN-low.png` (center input frame), `NN-target.png` (the master
 /// crop it trains against), `NN-qp.png` (QP plane, blue is low, red is high) and `NN-overlay.png` to `--out`.
+/// `--plans n` only draws n plans (no video) and prints a histogram of blur sigma, sharpen radius and amount.
+/// `--recipe a,b` keeps only those recipe names (the first part of the plan label). `--dump-encode <file>` writes
+/// the elementary stream of the encodes to `file`, so ffprobe can read the codec and colour tags.
 /// `--file <video> --frame N` instead reads one frame of a file whole and a window of it, and checks that the window's
 /// QP plane is the same cut of the full plane; the sum of the full plane (QP/51 · 51) is for comparing with other tools.
 /// With `--model <dir>` (a `.mlxmodel` with qp_map) it also runs the net and prints how much the output changes
@@ -16,13 +19,20 @@ enum TrainQPCheck {
         let crop = flags.int("crop") ?? 256
         let seed = flags.uint64("seed") ?? 7
         let split = flags.string("split") ?? "train"
-        let degrade = flags.string("degrade") ?? ""
+        var degrade = flags.string("degrade") ?? ""
         let out = flags.string("out").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
         let modelPath = flags.string("model")
         let file = flags.string("file")
         let frame = flags.int("frame") ?? 0
         let random = flags.int("random")
+        let plans = flags.int("plans")
+        let recipeFlag = flags.string("recipe")
+        let dumpEncode = flags.string("dump-encode")
         try flags.finish()
+        if let plans {
+            try printDrawnPlans(path: degrade, count: plans, seed: seed)
+            return
+        }
         if let file {
             try checkFile(URL(fileURLWithPath: (file as NSString).expandingTildeInPath), frame: frame, random: random)
             return
@@ -32,14 +42,32 @@ enum TrainQPCheck {
         config.qpMap = true
         config.inFrames = 5
         config.cropSize = crop == 0 ? nil : crop
+        config.codecUnknown = 0
+        if let recipeFlag {
+            let wanted = Set(recipeFlag.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+            var toolbox = try DegradeConfig.load(path: degrade)
+            toolbox.recipes = toolbox.recipes.filter { wanted.contains($0.name) }
+            if toolbox.recipes.isEmpty {
+                throw CLIError("--recipe: keines der Rezepte \(wanted.sorted().joined(separator: ", ")) steht in \(degrade)")
+            }
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("whoodeo-qp-check-degrade.json")
+            try JSONEncoder().encode(toolbox).write(to: tmp, options: .atomic)
+            degrade = tmp.path
+        }
         try TrainParameterSpec.spec(key: "degrade")!.write(&config, degrade)
         config = try config.validated()
         let net = try modelPath.map { try loadUpscaleNet(url: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
         let db = try WhoodeoDB.openDefault()
         let data = try TrainDataset(db: db, split: split, config: config, seed: seed)
+        if let dumpEncode {
+            dumpEncode.withCString { degrade_set_dump($0) }
+        }
+        defer { if dumpEncode != nil { degrade_set_dump(nil) } }
         let samples = try data.previewSamples(count)
         if let out { try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true) }
         let f = config.inFrames
+        var biases: [Float] = []
+        var seen: [(String, String, SourceCodec)] = []
         for (index, sample) in samples.enumerated() {
             let low = sample.low
             eval(low)
@@ -48,7 +76,13 @@ enum TrainQPCheck {
             let finite = values.allSatisfy { $0.isFinite }
             var line = "\(sample.meta.rung) \(sample.meta.degrade) \(width)x\(height)x\(channels)"
             let controls = TrainQPCheck.controlValues(sample)
+            line += " | Codec \(sample.meta.codec.title)"
+            if sample.unknown { line += " (FiLM unknown)" }
             line += " | FiLM " + FilmControl.allCases.map { String(format: "%@ %.2f", $0.title, controls[$0] ?? 0) }.joined(separator: ", ")
+            let bias = Self.inputMinusTarget(low: values, width: width, height: height, channels: channels, frames: f, high: sample.high)
+            biases.append(bias)
+            seen.append((Self.recipeName(sample), sample.meta.rung, sample.meta.codec))
+            line += String(format: " | Eingang-Ziel %+.2f/255", bias)
             line += finite ? "" : " NICHT ENDLICH"
             for frame in 0..<f {
                 let channel = 3 * f + frame
@@ -103,6 +137,37 @@ enum TrainQPCheck {
             }
         }
         printControls(samples)
+        if !biases.isEmpty {
+            let mean = biases.reduce(0, +) / Float(biases.count)
+            let varSum = biases.reduce(0) { $0 + ($1 - mean) * ($1 - mean) }
+            let std = sqrt(varSum / Float(biases.count))
+            print(String(format: "Eingang minus Ziel über %d Samples: %+.2f ± %.2f/255", biases.count, mean, std))
+            var groups: [String: Int] = [:]
+            for (recipe, rung, codec) in seen {
+                groups["\(recipe) · \(rung) · \(codec.title)", default: 0] += 1
+            }
+            print("Abdeckung: " + groups.keys.sorted().map { "\($0) \(groups[$0]!)" }.joined(separator: ", "))
+        }
+    }
+
+    /// First part of the plan label, the recipe name.
+    private static func recipeName(_ sample: TrainSample) -> String {
+        String(sample.meta.degrade.split(separator: "·", maxSplits: 1, omittingEmptySubsequences: true).first ?? "").trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Mean of the centre low RGB minus the mean of the target, in steps of 1/255.
+    private static func inputMinusTarget(low: [Float], width: Int, height: Int, channels: Int, frames: Int, high: MLXArray) -> Float {
+        eval(high)
+        let highValues = high.asArray(Float.self)
+        let center = 3 * (frames / 2)
+        var lowSum: Float = 0
+        let lowN = width * height * 3
+        for pix in 0 ..< (width * height) {
+            for c in 0..<3 { lowSum += low[pix * channels + center + c] }
+        }
+        let highSum = highValues.reduce(0, +)
+        let highN = max(highValues.count, 1)
+        return (lowSum / Float(lowN) - highSum / Float(highN)) * 255
     }
 
     /// The control values in the sample's condition vector (slot value times the control's maximum).
@@ -134,6 +199,64 @@ enum TrainQPCheck {
             for c in 0..<3 { out[c * plane + pix] = nhwc[pix * 3 + c] }
         }
         return out
+    }
+
+    /// Draws plans from `--degrade` without reading video, and prints how sigma, radius and amount are spread.
+    private static func printDrawnPlans(path: String, count: Int, seed: UInt64) throws {
+        guard count > 0 else { throw CLIError("--plans braucht eine Zahl größer als 0") }
+        let config = try DegradeConfig.load(path: path)
+        var rng = SplitMix64(seed: seed)
+        var sigmas: [Float] = []
+        var radii: [Float] = []
+        var amounts: [Float] = []
+        let total = config.recipes.reduce(0) { $0 + ($1.weight ?? 1) }
+        for _ in 0..<count {
+            var rest = Double(rng.unit()) * total
+            var recipe = config.recipes[0]
+            for candidate in config.recipes {
+                rest -= candidate.weight ?? 1
+                if rest < 0 { recipe = candidate; break }
+            }
+            let plan = DegradePlan(recipe: recipe, masterFPS: 24, rng: &rng)
+            for step in plan.steps {
+                switch step {
+                case .blur(let sigma): sigmas.append(sigma)
+                case .sharpen(let radius, let amount):
+                    radii.append(radius)
+                    amounts.append(amount)
+                default: break
+                }
+            }
+        }
+        func describe(_ name: String, _ values: [Float], high: Float) {
+            let sorted = values.sorted()
+            let n = max(sorted.count, 1)
+            func pct(_ p: Double) -> Float {
+                guard !sorted.isEmpty else { return 0 }
+                let i = min(Int((p / 100) * Double(sorted.count - 1)), sorted.count - 1)
+                return sorted[i]
+            }
+            var bins = [Int](repeating: 0, count: 10)
+            for value in values { bins[min(Int(value / high * 10), 9)] += 1 }
+            let mean = values.reduce(0, +) / Float(n)
+            let below: [(String, Float)] = [("0.1", 0.1), ("0.5", 0.5), ("1", 1)]
+            let shares = below.map { label, limit in
+                String(format: "<%@ %.1f %%", label, 100 * Float(values.filter { $0 < limit }.count) / Float(n))
+            }.joined(separator: ", ")
+            print(String(
+                format: "%@ über %d Ziehungen: mittel %.3f, p10 %.3f, p25 %.3f, p50 %.3f, p75 %.3f, p90 %.3f, max %.3f; %@; 10 Stufen bis %.2f: %@",
+                name, values.count, mean, pct(10), pct(25), pct(50), pct(75), pct(90), sorted.last ?? 0, shares, high,
+                bins.map(String.init).joined(separator: " ")
+            ))
+        }
+        describe("blur.sigma", sigmas, high: FilmControl.sharpness.maximum)
+        describe("sharpen.radius", radii, high: 3)
+        describe("sharpen.amount", amounts, high: FilmControl.halo.maximum)
+        let r = FilmControl.sharpness.grid
+        let tags = r.map { value in InferenceSettings.cacheTag(codec: nil, controls: [.sharpness: value]) ?? "0" }
+        print("Schärfe-Regler: " + zip(r, tags).map { t, tag in
+            String(format: "r=%.2f σ=%.3f %@", t, FilmControl.sharpness.physical(slider: t), tag)
+        }.joined(separator: ", "))
     }
 
     private static func checkFile(_ url: URL, frame: Int, random: Int?) throws {

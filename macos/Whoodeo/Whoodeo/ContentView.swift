@@ -180,22 +180,39 @@ struct ContentView: View {
     }
 
     private func filmRow(_ film: OpenFilm) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(film.name)
-                .lineLimit(1)
-            Text(film.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            if let work = workLine(film) {
-                Text(work)
-                    .font(.caption.monospacedDigit())
+        HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(film.name)
+                    .lineLimit(1)
+                Text(film.subtitle)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if let work = workLine(film) {
+                    Text(work)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
+            Spacer(minLength: 0)
+            Button {
+                session.setFill(!film.fill, filmID: film.id)
+            } label: {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(.caption)
+                    .foregroundStyle(film.fill ? .secondary : .quaternary)
+            }
+            .buttonStyle(.plain)
+            .help(film.fill
+                  ? "Cache füllen ist an. Klicken schaltet es für diesen Film aus."
+                  : "Cache füllen ist aus. Klicken schaltet es für diesen Film an.")
         }
         .tag(film.id)
         .contextMenu {
+            Button(film.fill ? "Cache füllen ausschalten" : "Cache füllen einschalten") {
+                session.setFill(!film.fill, filmID: film.id)
+            }
             Button("Aus der Liste entfernen", role: .destructive) {
                 session.askRemoveFilm(film.id)
             }
@@ -411,7 +428,7 @@ struct ContentView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .fixedSize()
-                    .help("Der Schalter ist an, wenn der Knopf auf der rechten Seite liegt. Dann werden fehlende Bilder im Hintergrund gerechnet und gespeichert. Die Wahl bleibt nach einem Neustart erhalten.")
+                    .help("Der Schalter ist an, wenn der Knopf auf der rechten Seite liegt. Dann werden fehlende Bilder dieses Films im Hintergrund gerechnet und gespeichert. Die Wahl gilt pro Film und bleibt nach einem Neustart erhalten.")
         }
     }
 
