@@ -7,12 +7,14 @@ nonisolated enum WhoodeoPaths {
     /// The originals the trainer reads; `sources.path` is relative to it.
     static let defaultDatasetRootPath = "/Volumes/Black Element/Whoodeo Train"
 
-    static var supportDirectory: URL {
+    private static let supportDirectoryURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let url = base.appendingPathComponent("Whoodeo", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
-    }
+    }()
+
+    static var supportDirectory: URL { supportDirectoryURL }
 
     /// `$WHOODEO_DB` points the app and the trainer at another file, e.g. a copy for a test.
     static var databaseURL: URL {
@@ -22,11 +24,13 @@ nonisolated enum WhoodeoPaths {
         return supportDirectory.appendingPathComponent("whoodeo.sqlite")
     }
 
-    static var modelsDirectory: URL {
+    private static let modelsDirectoryURL: URL = {
         let url = supportDirectory.appendingPathComponent("Models", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
-    }
+    }()
+
+    static var modelsDirectory: URL { modelsDirectoryURL }
 
     static var defaultCacheRoot: URL {
         supportDirectory.appendingPathComponent("Cache", isDirectory: true)

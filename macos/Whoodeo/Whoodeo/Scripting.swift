@@ -114,6 +114,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         set { MainActor.assumeIsolated { Session.current?.fillCache = newValue } }
     }
 
+    /// The film on screen has settings that were not applied.
+    @objc var scriptDraft: Bool {
+        MainActor.assumeIsolated { Session.current?.shownIsDraft ?? true }
+    }
+
+    /// Magnification of the picture, 1 is 100 %. Writing it moves the zoom slider.
+    @objc var scriptZoom: Double {
+        get { MainActor.assumeIsolated { Double(Session.current?.magnification ?? 1) } }
+        set {
+            MainActor.assumeIsolated {
+                guard let session = Session.current, session.frameCount > 0 else { return }
+                session.setSliderZoom(ZoomScale.position(for: CGFloat(newValue)))
+            }
+        }
+    }
+
     @objc var scriptSharpness: Double {
         get { MainActor.assumeIsolated { Double(Session.current?.controls[.sharpness] ?? 0) } }
         set { MainActor.assumeIsolated { Session.current?.changeControl(.sharpness, Float(newValue)) } }
@@ -303,7 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             guard let session = Session.current else { return [] }
             return session.scriptFilmRecords().map {
-                WhoodeoFilm(film: $0, progress: session.progress[$0.id], export: session.exports[$0.id])
+                WhoodeoFilm(film: $0, progress: session.progress[$0.id], export: session.exports[$0.id], state: session.state(of: $0))
             }
         }
     }
@@ -321,7 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static var pendingFilms: [URL] = []
 
     private static let keys: Set<String> = [
-        "scriptFrame", "scriptFrameCount", "scriptPlaying", "scriptShowingOriginal", "scriptFillEnabled",
+        "scriptFrame", "scriptFrameCount", "scriptPlaying", "scriptShowingOriginal", "scriptFillEnabled", "scriptDraft", "scriptZoom",
         "scriptShowingComparison", "scriptComparisonComputing", "scriptComparisonCached", "scriptComparisonModel",
         "scriptSharpness", "scriptHalo", "scriptStatus", "scriptFillError", "scriptCachedFrames", "scriptFilling",
         "scriptScaleRate", "scriptShownRate", "scriptShownGaps", "scriptClockRate",
@@ -342,8 +358,9 @@ final class WhoodeoFilm: NSObject {
     @objc let scriptFrameCount: Int
     @objc let scriptProgress: Double
     @objc let scriptExportState: String
+    @objc let scriptState: String
 
-    nonisolated init(film: OpenFilm, progress: Double?, export: ExportState?) {
+    nonisolated init(film: OpenFilm, progress: Double?, export: ExportState?, state: FilmState) {
         scriptID = film.id
         scriptPath = film.path
         scriptName = film.name
@@ -356,6 +373,16 @@ final class WhoodeoFilm: NSObject {
         case .done(let name): scriptExportState = "fertig \(name)"
         case .failed(let text): scriptExportState = "Fehler: \(text)"
         case nil: scriptExportState = ""
+        }
+        switch state {
+        case .draft: scriptState = "Entwurf"
+        case .waiting: scriptState = "wartet"
+        case .computing: scriptState = "rechnet"
+        case .computed: scriptState = "fertig"
+        case .exporting: scriptState = "exportiert gerade"
+        case .exported: scriptState = "exportiert"
+        case .exportFailed(let reason): scriptState = "Export fehlgeschlagen: \(reason)"
+        case .skipped(let reason): scriptState = "übersprungen: \(reason)"
         }
     }
 
@@ -528,5 +555,64 @@ final class WhoodeoStartTrainingCommand: NSScriptCommand {
             return nil
         }
         return runName
+    }
+}
+
+/// `apply settings`: like the button „Anwenden“ for the film on screen.
+@objc(WhoodeoApplyCommand)
+final class WhoodeoApplyCommand: NSScriptCommand {
+    override func performDefaultImplementation() -> Any? {
+        var problem: String?
+        MainActor.assumeIsolated { problem = Session.current?.applySettings() }
+        if let problem {
+            scriptErrorNumber = errAEEventFailed
+            scriptErrorString = problem
+        }
+        return nil
+    }
+}
+
+/// `discard settings`: like the button „Verwerfen“ for the film on screen.
+@objc(WhoodeoDiscardCommand)
+final class WhoodeoDiscardCommand: NSScriptCommand {
+    override func performDefaultImplementation() -> Any? {
+        var problem: String?
+        MainActor.assumeIsolated { problem = Session.current?.discardSettings() }
+        if let problem {
+            scriptErrorNumber = errAEEventFailed
+            scriptErrorString = problem
+        }
+        return nil
+    }
+}
+
+/// `move film "<id>" to 1`: the same as a drag in the list.
+@objc(WhoodeoMoveFilmCommand)
+final class WhoodeoMoveFilmCommand: NSScriptCommand {
+    override func performDefaultImplementation() -> Any? {
+        guard let id = scriptText(self), let position = (evaluatedArguments?["position"] as? NSNumber)?.intValue else {
+            scriptErrorNumber = errAECoercionFail
+            return nil
+        }
+        var problem: String?
+        MainActor.assumeIsolated { problem = Session.current?.moveFilm(id: id, to: position) }
+        if let problem {
+            scriptErrorNumber = errAENoSuchObject
+            scriptErrorString = problem
+        }
+        return nil
+    }
+}
+
+/// `retry export "<id>"`: like „Erneut exportieren“ in the list.
+@objc(WhoodeoRetryExportCommand)
+final class WhoodeoRetryExportCommand: NSScriptCommand {
+    override func performDefaultImplementation() -> Any? {
+        guard let id = scriptText(self) else {
+            scriptErrorNumber = errAECoercionFail
+            return nil
+        }
+        MainActor.assumeIsolated { Session.current?.retryExport(id: id) }
+        return nil
     }
 }

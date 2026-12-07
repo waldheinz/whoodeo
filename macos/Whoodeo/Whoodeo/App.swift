@@ -68,7 +68,12 @@ struct WhoodeoApp: App {
                 Button("100 %") { session.chooseZoom(.full) }
                     .disabled(session.frameCount == 0 || session.mainPane != .films)
                 Divider()
-                Toggle("Cache dieses Films im Hintergrund füllen", isOn: $session.fillCache)
+                Toggle("Cache füllen", isOn: $session.fillCache)
+                Button("Einstellungen anwenden") { session.applySettings() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!session.canApply || session.mainPane != .films)
+                Button("Einstellungen verwerfen") { session.discardSettings() }
+                    .disabled(!session.canDiscard || session.mainPane != .films)
                 Divider()
                 PlaygroundMenuButton()
             }

@@ -646,6 +646,8 @@ nonisolated struct ExportJob: @unchecked Sendable {
     /// The archive with the upscale. Nil writes the film at source size, without a model.
     var store: FrameStore?
     var url: URL
+    /// Never replace a file at `url`: write beside it as „Name 2.mov“, „Name 3.mov“ … The automatic export does this.
+    var keepExisting = false
     var codec: Codec
     var range: Range<Int>
     var grade: ColorGrade
@@ -660,7 +662,8 @@ nonisolated final class Exporter: @unchecked Sendable {
     private var stopped: Set<UUID> = []
 
     /// `progress` gets the done fraction, only when the whole percent changes.
-    func run(_ job: ExportJob, progress: @escaping (Double) -> Void, done: @escaping (Result<Void, Error>) -> Void) {
+    /// `done` gets the file that was written.
+    func run(_ job: ExportJob, progress: @escaping (Double) -> Void, done: @escaping (Result<URL, Error>) -> Void) {
         let token = UUID()
         lock.withLock { jobs[token] = job.filmID }
         queue.async {
@@ -672,23 +675,25 @@ nonisolated final class Exporter: @unchecked Sendable {
                 percent = now
                 progress(Double(done) / Double(max(total, 1)))
             }
-            let result: Result<Void, Error>
+            let result: Result<URL, Error>
+            // Picked on the export queue, one job after another, so two films of the same name never pick the same file.
+            let url = job.keepExisting ? Self.freeURL(job.url) : job.url
             ComputeActivity.begin()
             do {
                 if cancelled() { throw CLIError("abgebrochen") }
                 let film = try Film.open(job.source, map: job.map, fields: job.fields)
                 if let store = job.store {
                     try Export.write(
-                        film: film, store: store, url: job.url, codec: job.codec, range: job.range,
+                        film: film, store: store, url: url, codec: job.codec, range: job.range,
                         grade: job.grade, progress: report, cancelled: cancelled
                     )
                 } else {
                     try Export.writeSource(
-                        film: film, url: job.url, codec: job.codec, range: job.range,
+                        film: film, url: url, codec: job.codec, range: job.range,
                         grade: job.grade, progress: report, cancelled: cancelled
                     )
                 }
-                result = .success(())
+                result = .success(url)
             } catch {
                 result = .failure(error)
             }
@@ -698,6 +703,20 @@ nonisolated final class Exporter: @unchecked Sendable {
                 self.stopped.remove(token)
             }
             done(result)
+        }
+    }
+
+    /// `url` when nothing is there, else the first free „Name n.ext“ from 2 on.
+    static func freeURL(_ url: URL) -> URL {
+        guard url.exists else { return url }
+        let folder = url.deletingLastPathComponent()
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        var number = 2
+        while true {
+            let candidate = folder.appendingPathComponent("\(stem) \(number)").appendingPathExtension(ext)
+            if !candidate.exists { return candidate }
+            number += 1
         }
     }
 

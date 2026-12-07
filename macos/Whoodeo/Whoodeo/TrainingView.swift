@@ -629,12 +629,15 @@ struct TrainingView: View {
     }
 
     private func lossChart(_ run: RunRecord) -> some View {
-        let series = browser.chartSeries(metric: metric, smooth: smooth)
+        // The stored choice may name a term this run does not log (e.g. a GAN term); show the run's first term then.
+        let names = browser.lossMetricNames
+        let shown = names.contains(metric) ? metric : (names.first ?? metric)
+        let series = browser.chartSeries(metric: shown, smooth: smooth)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 Text("Verlust")
                     .font(.headline)
-                Picker("Metrik", selection: $metric) {
+                Picker("Metrik", selection: Binding(get: { shown }, set: { metric = $0 })) {
                     ForEach(browser.lossMetricNames, id: \.self) { name in
                         Text(Self.metricTitle(name)).tag(name)
                     }
@@ -659,7 +662,7 @@ struct TrainingView: View {
                     height: 280,
                     yName: "Loss",
                     compareTrainAndVal: true,
-                    resetKey: "\(run.id)-\(metric)-\(logScale)"
+                    resetKey: "\(run.id)-\(shown)-\(logScale)"
                 )
                 .padding(.top, 4)
             }
@@ -1444,7 +1447,7 @@ final class TrainingBrowser: ObservableObject {
                     guard let self else { return }
                     self.applyTree(
                         tree, headlines: headlines, keepExpanded: keepExpanded,
-                        previousRunID: current, valSteps: valSteps, stopPending: stopPending,
+                        valSteps: valSteps, stopPending: stopPending,
                         decayPending: decayPending
                     )
                 }
@@ -1483,7 +1486,6 @@ final class TrainingBrowser: ObservableObject {
         _ tree: [RunTreeNode],
         headlines: [Int: (step: Int, loss: Double)],
         keepExpanded: Set<Int>,
-        previousRunID: Int?,
         valSteps: [String: [Int]],
         stopPending: Bool,
         decayPending: Bool
@@ -1511,11 +1513,7 @@ final class TrainingBrowser: ObservableObject {
         set(\.stopPending, stopPending)
         set(\.decayPending, decayPending)
         clearCheckpointPendingIfReady()
-        let selected = runID(of: selection)
-        // A selection change is handled by `onSelectionChange`. Same run: pull new points.
-        if selected == previousRunID {
-            reloadDetails(runID: selected)
-        }
+        reloadDetails(runID: runID(of: selection))
     }
 
     func reloadDetails(runID: Int?) {

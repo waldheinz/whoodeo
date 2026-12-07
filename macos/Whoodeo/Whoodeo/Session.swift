@@ -36,9 +36,72 @@ enum MainPane: String, CaseIterable {
     case films, models
 }
 
+/// The playhead. Changes about ten times a second during playback, so only the views that show it observe this
+/// object; `Session` itself does not publish it. Every `Session` publish re-evaluates every view that observes it.
+@MainActor
+final class PlayheadState: ObservableObject {
+    @Published var index = 0
+}
+
+/// The zoom of the picture. Changes with every step of the slider or a pinch.
+@MainActor
+final class ZoomState: ObservableObject {
+    @Published var zoomToFit = true
+    @Published var magnification: CGFloat = 1
+    @Published var placement = 0
+}
+
+/// The cache bar and the speed gauge, which follow the fill while it runs.
+@MainActor
+final class CacheGaugeState: ObservableObject {
+    @Published var coverage = Coverage(count: 0)
+    @Published var scaleRate: Double = 0
+}
+
+/// The film list and each row's status, kept apart from the playhead and the zoom.
+/// Those change often; rebuilding the list then made zooming during playback stutter.
+@MainActor
+final class FilmListModel: ObservableObject {
+    @Published var films: [OpenFilm] = []
+    @Published var rows: [String: FilmState] = [:]
+}
+
 @MainActor
 final class Session: ObservableObject {
-    @Published var zoomToFit = true
+    let filmListModel = FilmListModel()
+    let playhead = PlayheadState()
+    let zoomState = ZoomState()
+    let cacheGauge = CacheGaugeState()
+    var index: Int {
+        get { playhead.index }
+        set { playhead.index = newValue }
+    }
+    var zoomToFit: Bool {
+        get { zoomState.zoomToFit }
+        set { zoomState.zoomToFit = newValue }
+    }
+    var magnification: CGFloat {
+        get { zoomState.magnification }
+        set { zoomState.magnification = newValue }
+    }
+    private(set) var zoomPlacement: Int {
+        get { zoomState.placement }
+        set { zoomState.placement = newValue }
+    }
+    /// What the cache bar shows. It follows `known` at most twice a second while fill stores frame after frame.
+    private(set) var coverage: Coverage {
+        get { cacheGauge.coverage }
+        set { cacheGauge.coverage = newValue }
+    }
+    /// Newly scaled frames per second. Zero when nothing is computing.
+    /// Slow film stays visible: the pace follows the gap between frames, not a two-second window.
+    private(set) var scaleRate: Double {
+        get { cacheGauge.scaleRate }
+        set { cacheGauge.scaleRate = newValue }
+    }
+    private var filmListWatch: AnyCancellable?
+    /// Model packages by relative path and by file name, built when the library is scanned.
+    private var modelsByPath: [String: LibraryModel] = [:]
     @Published var mainPane: MainPane {
         didSet {
             UserDefaults.standard.set(mainPane.rawValue, forKey: Self.mainPaneKey)
@@ -46,8 +109,6 @@ final class Session: ObservableObject {
             if oldValue == .films, mainPane != .films, playing { finishPlay() }
         }
     }
-    @Published var magnification: CGFloat = 1
-    @Published private(set) var zoomPlacement = 0
     @Published var codec: Codec = .hevc
     /// Codec condition of a latent_up with FiLM. Automatic follows the open film.
     @Published private(set) var codecChoice: CodecChoice = .auto
@@ -57,14 +118,16 @@ final class Session: ObservableObject {
     @Published private(set) var filmCodec: SourceCodec?
     /// The codec the loaded package was exported for. Nil for a package without FiLM.
     @Published private(set) var activeCodec: SourceCodec?
-    @Published var index = 0
     @Published var frameCount = 0
     /// First and last picture of the film's range, or of the whole film without one.
     @Published private(set) var inPoint = 0
     @Published private(set) var outPoint = 0
     /// The film has a range: the timeline shows only that part.
     @Published private(set) var hasRange = false
-    @Published var playing = false
+    @Published var playing = false {
+        // Playback of an applied film writes its archive also while „Cache füllen“ is off.
+        didSet { if playing != oldValue { syncFillGate() } }
+    }
     @Published var busy = false
     /// Export per film: running with its fraction, done with the file name, or failed.
     @Published private(set) var exports: [String: ExportState] = [:]
@@ -78,9 +141,11 @@ final class Session: ObservableObject {
     @Published private(set) var hasPicture = false
     @Published var pixelWidth = 0
     @Published var pixelHeight = 0
-    @Published var milliseconds: Double?
+    /// Shown in the status line only; no view observes it.
+    var milliseconds: Double?
     @Published var modelLabel = ""
-    @Published var status = "Film öffnen"
+    /// The line AppleScript reads as the window subtitle. No view observes it.
+    var status = "Film öffnen"
     @Published var failure: String?
     @Published var library: [LibraryModel] = []
     @Published var selection: URL?
@@ -104,17 +169,11 @@ final class Session: ObservableObject {
     @Published private(set) var films: [OpenFilm] = []
     @Published var filmSelection: String?
     @Published var loadingModel = false
-    /// What the cache bar shows. It follows `known` at most twice a second while fill stores frame
-    /// after frame; every publish renders the window again and made zooming and panning stutter.
-    @Published private(set) var coverage = Coverage(count: 0)
     /// Which frames the archive holds, always current. Scheduling reads this one.
     private var known = Coverage(count: 0) {
         didSet { scheduleCoverage() }
     }
     private var coverageFlush: Task<Void, Never>?
-    /// Newly scaled frames per second. Zero when nothing is computing.
-    /// Slow film stays visible: the pace follows the gap between frames, not a two-second window.
-    @Published private(set) var scaleRate: Double = 0
     /// Preprocessing of the open film, as chosen in the pipeline panel.
     @Published private(set) var preprocess = PreprocessConfig.none
     /// The time-structure measurement: 0…1 while it runs, nil otherwise.
@@ -135,14 +194,28 @@ final class Session: ObservableObject {
     @Published private(set) var estimatingGrade = false
     /// Why the background fill waits for the cache: limit reached or folder not reachable. Nil otherwise.
     @Published private(set) var cacheNote: String?
-    /// "Cache füllen" of the film on screen, stored with the film. The only way pictures reach the archive: the idle
-    /// fill and the queue. Everything else that is computed stays in memory (`ram`).
+    /// „Cache füllen“, one switch for all films, stored. On: the applied film on screen is computed into its archive,
+    /// then the queue goes down the list. Off: nothing in the background; only playback of an applied film writes.
+    /// Drafts never reach the archive.
+    /// Backing store for the global fill switch. A Toggle bound to a `@Published` property
+    /// writes the current value back while the view updates; that would send `objectWillChange`
+    /// even when nothing changed and lock the main thread in a SwiftUI render loop.
+    @Published private var fillCacheStored = UserDefaults.standard.bool(forKey: Session.fillCacheKey)
     var fillCache: Bool {
-        get { shownFilmID.flatMap { id in films.first { $0.id == id }?.fill } ?? false }
-        set { if let id = shownFilmID { setFill(newValue, filmID: id) } }
+        get { fillCacheStored }
+        set {
+            guard newValue != fillCacheStored else { return }
+            fillCacheStored = newValue
+            UserDefaults.standard.set(newValue, forKey: Self.fillCacheKey)
+            fillCacheChanged()
+        }
     }
-    /// What the engine may write to the archive. Follows `fillCache`; see `syncFillGate`.
+    private static let fillCacheKey = "fillCache"
+    /// Films the queue left out until its next reset, with the reason. Set by the queue.
+    @Published var queueSkips: [String: String] = [:]
+    /// What the engine may write to the archive. Follows `archiveWrites`; see `syncFillGate`.
     private let fillGate = FillGate()
+    private var mountObservers: [NSObjectProtocol] = []
     /// The last pictures computed without an archive, for every film and setting.
     private let ram = RamPictures()
 
@@ -240,6 +313,7 @@ final class Session: ObservableObject {
         for film in films {
             if let done = film.progress { progress[film.id] = done }
         }
+        startFilmListWatch()
         exportObserver = NotificationCenter.default.addObserver(forName: ExportSettings.changed, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.exportSettingsChanged() }
         }
@@ -249,6 +323,17 @@ final class Session: ObservableObject {
             }
         }
         startLibraryWatch()
+        // A drive with films or their export folder came back or went: skipped films get another chance.
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            mountObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.reloadFilms()
+                    self.queue.reset()
+                }
+            })
+        }
         if !AppDelegate.pendingFilms.isEmpty {
             let pending = AppDelegate.pendingFilms
             AppDelegate.pendingFilms = []
@@ -312,7 +397,7 @@ final class Session: ObservableObject {
     /// Frames the running job still has to scale. Zero when fill and export are idle.
     var scaleRemaining: Int {
         guard scaleRate > 0 else { return 0 }
-        guard fillCache, !fillHalted else { return 0 }
+        guard archiveWrites, !fillHalted else { return 0 }
         return max(0, known.missing(from: inPoint, until: outPoint + 1) - fillSkipped.count)
     }
 
@@ -945,16 +1030,22 @@ final class Session: ObservableObject {
     }
 
     private func model(matching path: String) -> LibraryModel? {
-        library.first {
-            WhoodeoDB.relativeModelPath(of: $0.url) == path || $0.url.lastPathComponent == path
+        modelsByPath[path] ?? modelsByPath[URL(fileURLWithPath: path).lastPathComponent]
+    }
+
+    private func indexModels(_ models: [LibraryModel]) {
+        var map: [String: LibraryModel] = [:]
+        map.reserveCapacity(models.count * 2)
+        for model in models {
+            let relative = WhoodeoDB.relativeModelPath(of: model.url)
+            if map[relative] == nil { map[relative] = model }
+            let name = model.url.lastPathComponent
+            if map[name] == nil { map[name] = model }
         }
+        modelsByPath = map
     }
 
     private func persistUpscaler(_ path: String, id: String) {
-        if films.first(where: { $0.id == id })?.upscaler != path {
-            if exports[id]?.isRunning != true { exports[id] = nil }
-            forgetProgress(id)
-        }
         do {
             try FilmLibrary.mutate { FilmLibrary.remember(id, upscaler: path, in: &$0) }
         } catch {
@@ -1129,39 +1220,130 @@ final class Session: ObservableObject {
         return Pictures(key: key, archive: archive, ram: ram, gate: fillGate)
     }
 
-    /// Pipeline, list and scripts: switch the fill of `filmID`. For the film on screen it starts or stops at once.
-    func setFill(_ on: Bool, filmID: String) {
-        guard !filmID.isEmpty, films.first(where: { $0.id == filmID })?.fill != on else { return }
-        persistFill(on, id: filmID)
-        if shownFilmID == filmID {
-            if on {
-                Log.fill.info("fill an")
-                resetFillHolds()
-                adoptStore()
-                scheduleFill()
-            } else {
-                Log.fill.info("fill aus")
-            }
-            refreshStatus()
+    /// The film on screen is applied and may write its archive now: always while „Cache füllen“ is on,
+    /// during playback while it is off. A draft never writes.
+    private var archiveWrites: Bool {
+        guard !shownIsDraft else { return false }
+        return fillCache || playing
+    }
+
+    /// The film on screen has settings that were not applied (or none ever were). Also true without a film.
+    var shownIsDraft: Bool {
+        guard let id = shownFilmID, let film = films.first(where: { $0.id == id }) else { return true }
+        return film.isDraft
+    }
+
+    /// The gate follows the film on screen and the switch. Every change of films.json comes through `reloadFilms`.
+    private func syncFillGate() {
+        fillGate.set(archiveWrites)
+        syncFilmList()
+    }
+
+    private func fillCacheChanged() {
+        Log.fill.info("Cache füllen \(self.fillCache ? "an" : "aus", privacy: .public)")
+        syncFillGate()
+        cacheSettingsChanged()
+        if fillCache {
+            resetFillHolds()
+            adoptStore()
+            if !playing { scheduleFill() }
         }
-        if !on, queue.activeFilmID == filmID {
-            queue.stop()
-        }
+        refreshStatus()
         queue.reset()
     }
 
-    /// The gate follows the list: the fill of the film on screen. Every change of films.json comes through `reloadFilms`.
-    private func syncFillGate() {
-        fillGate.set(fillCache)
+    // MARK: Apply and discard
+
+    /// Why „Anwenden“ does not work right now. Nil when it does.
+    var applyBlocker: String? {
+        guard let id = shownFilmID, let film = films.first(where: { $0.id == id }) else { return "Kein Film offen." }
+        guard film.isDraft else { return "Die Einstellungen sind schon angewendet." }
+        if exports[id]?.isRunning == true { return "Der Film wird gerade exportiert." }
+        if facts == nil || loadingFilmID != nil || loadingModel { return "Der Film lädt noch." }
+        if decimateProgress != nil { return "Die Zeitstruktur wird noch gemessen." }
+        if !(film.upscaler ?? "").isEmpty, modelURL == nil { return "Das Modell fehlt." }
+        return nil
     }
 
-    private func persistFill(_ value: Bool, id: String) {
+    var canApply: Bool { applyBlocker == nil }
+
+    /// There are applied settings to go back to, and the film on screen differs from them.
+    var canDiscard: Bool {
+        guard let id = shownFilmID, let film = films.first(where: { $0.id == id }) else { return false }
+        return film.applied != nil && film.isDraft
+    }
+
+    /// „Anwenden“: the settings on screen become the film's applied settings. From now on its pictures go to the
+    /// archive for them. Every other archive of the film goes; with the same archive (only the range changed) it stays.
+    @discardableResult
+    func applySettings() -> String? {
+        if let problem = applyBlocker { return problem }
+        guard let id = shownFilmID else { return "Kein Film offen." }
+        let keep = modelURL.map { FrameStore.folderName(model: $0, condition: conditionTag()) }
         do {
-            try FilmLibrary.mutate { FilmLibrary.remember(id, fill: value, in: &$0) }
+            try FilmLibrary.mutate { FilmLibrary.apply(id, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+            return error.localizedDescription
+        }
+        reloadFilms()
+        Log.fill.info("Einstellungen angewendet")
+        if exports[id]?.isRunning != true { exports[id] = nil }
+        queueSkips[id] = nil
+        forgetProgress(id)
+        // The reference may read an archive that goes now.
+        dropComparison()
+        store?.flush()
+        store = nil
+        archiveOpen = false
+        FrameStore.removeArchives(filmID: id, keeping: keep)
+        CacheUsage.shared.refresh()
+        resetFillHolds()
+        if modelURL != nil { adoptStore() }
+        showCurrent()
+        queue.reset()
+        return nil
+    }
+
+    /// „Verwerfen“: back to the applied settings. Their archive was never touched, so nothing is lost.
+    @discardableResult
+    func discardSettings() -> String? {
+        guard canDiscard, let id = shownFilmID, let film = films.first(where: { $0.id == id }) else {
+            return "Es gibt nichts zu verwerfen."
+        }
+        do {
+            try FilmLibrary.mutate { FilmLibrary.discard(id, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+            return error.localizedDescription
+        }
+        reloadFilms()
+        Log.fill.info("Einstellungen verworfen")
+        let frame = index
+        releaseArchive()
+        loadFilm(URL(fileURLWithPath: film.path), id: id, frame: frame)
+        return nil
+    }
+
+    // MARK: Film list order
+
+    /// Drag and drop in the list. The queue goes on with the topmost film that needs work.
+    func moveFilms(from source: IndexSet, to destination: Int) {
+        do {
+            try FilmLibrary.mutate { FilmLibrary.move(source, to: destination, in: &$0) }
         } catch {
             Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
         }
         reloadFilms()
+        queue.pump()
+    }
+
+    /// Scripts: put the film at `position`, counted from 1.
+    func moveFilm(id: String, to position: Int) -> String? {
+        guard let from = films.firstIndex(where: { $0.id == id }) else { return "Kein Film mit dieser ID." }
+        let target = min(max(position - 1, 0), films.count - 1)
+        moveFilms(from: IndexSet(integer: from), to: target > from ? target + 1 : target)
+        return nil
     }
 
     private func persistControls(id: String) {
@@ -1199,12 +1381,21 @@ final class Session: ObservableObject {
 
     /// Menu: automatic or a fixed codec. Swaps the package or the vector; the frame cache follows.
     func changeCodec(_ next: CodecChoice) {
-        if next != codecChoice, let id = shownFilmID { setFill(false, filmID: id) }
+        if next != codecChoice, let id = shownFilmID { persistCodec(next, id: id) }
         codecChoice = next
         Log.model.info("Codec-Wahl \(next.rawValue, privacy: .public)")
         if !syncCodecPackage() {
             showCurrent()
         }
+    }
+
+    private func persistCodec(_ choice: CodecChoice, id: String) {
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, codec: choice, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+        reloadFilms()
     }
 
     /// `auto`, `h264`, `mpeg4`, `mpeg2`, or `unknown`. Returns a message when the name is unknown.
@@ -1448,7 +1639,7 @@ final class Session: ObservableObject {
         guard hasPicture, let stage, let reel = reel() else { return }
         let source = screenSource(for: reel)
         stage.screen().setSource(source, reel: reel)
-        screenSource = source
+        if screenSource != source { screenSource = source }
     }
 
     /// The comparison shows only in a still and only once its frame is stored. Until then the upscale
@@ -1628,7 +1819,8 @@ final class Session: ObservableObject {
         }
     }
 
-    private func loadFilm(_ url: URL, id: String) {
+    /// `frame` is where the playhead lands, clamped to the film and its range.
+    private func loadFilm(_ url: URL, id: String, frame: Int = 0) {
         if shownFilmID == id, busy { return }
         cancelTimeScan()
         facts = nil
@@ -1642,6 +1834,7 @@ final class Session: ObservableObject {
         preprocess = entry?.preprocess ?? .none
         grade = entry?.grade ?? .neutral
         controls = InferenceSettings.controls(from: entry?.controls)
+        codecChoice = entry?.codec.flatMap(CodecChoice.init(rawValue:)) ?? .auto
         syncFillGate()
         adoptFilmUpscaler(from: entry)
         adoptFilmReference(from: entry)
@@ -1675,7 +1868,7 @@ final class Session: ObservableObject {
                     self.facts = facts
                     self.originals = Originals(url: facts.url, map: self.frameMap, fields: self.fields)
                     self.frameCount = facts.count
-                    self.index = 0
+                    self.index = min(max(frame, 0), max(facts.count - 1, 0))
                     self.applyRange()
                     self.busy = false
                     self.failure = nil
@@ -1706,8 +1899,37 @@ final class Session: ObservableObject {
 
     private func reloadFilms() {
         filmList = FilmLibrary.load()
-        films = filmList.films
+        films = stampFilmFiles(filmList.films)
         syncFillGate()
+    }
+
+    /// Whether each film's file is there, for the list and the queue. Not called from a view.
+    private func stampFilmFiles(_ items: [OpenFilm]) -> [OpenFilm] {
+        var items = items
+        for i in items.indices {
+            items[i].fileMissing = !FileManager.default.fileExists(atPath: items[i].path)
+        }
+        return items
+    }
+
+    private func startFilmListWatch() {
+        filmListWatch = Publishers.CombineLatest(
+            Publishers.CombineLatest4($films, $progress, $exports, $queueFilmID),
+            Publishers.CombineLatest4($queueSkips, $library, $playing, $filmSelection)
+        )
+        // A @Published publisher fires before the value is stored; one main-queue turn later the list reads the new values.
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _ in
+            self?.syncFilmList()
+        }
+        syncFilmList()
+    }
+
+    /// Push the list and row status when their inputs change, not on every playhead or zoom tick.
+    func syncFilmList() {
+        let nextRows = Dictionary(uniqueKeysWithValues: films.map { ($0.id, state(of: $0)) })
+        if filmListModel.films != films { filmListModel.films = films }
+        if filmListModel.rows != nextRows { filmListModel.rows = nextRows }
     }
 
     private func rememberShownFacts(_ facts: FilmFacts, id: String) {
@@ -1730,6 +1952,7 @@ final class Session: ObservableObject {
         decimateNote = ""
         shownFilmID = nil
         controls = [:]
+        codecChoice = .auto
         filmCodec = nil
         loadingFilmID = nil
         facts = nil
@@ -1772,6 +1995,7 @@ final class Session: ObservableObject {
     private func applyLibrary(_ models: [LibraryModel]) {
         guard models != library else { return }
         library = models
+        indexModels(models)
         let urls = library.map(\.url)
         DispatchQueue.global(qos: .utility).async {
             FrameStore.pruneModelCaches(keep: Set(urls.map(FrameStore.modelKey(of:))))
@@ -1879,21 +2103,16 @@ final class Session: ObservableObject {
         noteProgress()
     }
 
-    /// The archive for the settings now: the one that exists, or a new one only while the film's fill is on.
-    /// Nothing else creates an archive. The archive of other settings is closed.
+    /// The archive for the settings now: the one that exists, or a new one only while the applied film may write
+    /// (`archiveWrites`). Nothing else creates an archive. The archive of other settings is closed.
     private func adoptStore() {
         guard !cacheSuspended, let facts, let modelURL, let shownFilmID, facts.count > 0 else { return }
         let tag = conditionTag()
-        if archiveOpen, tag == openedTag, store != nil || !fillCache { return }
-        if archiveOpen, tag != openedTag, fillCache {
-            // Whatever the cause (time structure, codec, ...): the fill was for the other key.
-            Log.fill.info("fill aus: Cache-Schlüssel hat sich geändert")
-            persistFill(false, id: shownFilmID)
-        }
+        if archiveOpen, tag == openedTag, store != nil || !archiveWrites { return }
         store?.flush()
         store = nil
         do {
-            if fillCache {
+            if archiveWrites {
                 store = try FrameStore.open(filmID: shownFilmID, model: modelURL, count: facts.count, condition: tag)
             } else {
                 store = FrameStore.openExisting(filmID: shownFilmID, model: modelURL, count: facts.count, condition: tag)
@@ -2112,7 +2331,11 @@ final class Session: ObservableObject {
         if let milliseconds { parts.append(String(format: "%.0f ms", milliseconds)) }
         parts.append(pictures.archived(index) ? "Cache" : "RAM")
         if let preloadNote { parts.append(preloadNote) }
-        if fillCache { parts.append("Cache füllen") }
+        if shownIsDraft {
+            parts.append("Entwurf")
+        } else if archiveWrites {
+            parts.append("Cache füllen")
+        }
         let text = parts.joined(separator: " · ") + codecNote
         if status != text { status = text }
     }
@@ -2121,7 +2344,7 @@ final class Session: ObservableObject {
         guard hasPicture, let stage, let reel = reel() else { return }
         let source = screenSource(for: reel)
         stage.screen().show(index, reel: reel, source: source)
-        screenSource = source
+        if screenSource != source { screenSource = source }
     }
 
     /// What the screen may show for the open film and model.
@@ -2247,7 +2470,11 @@ final class Session: ObservableObject {
     private func scheduleFill(allowWhilePlaying: Bool = false) {
         guard !quitting, !cacheSuspended else { return }
         if pumpPreload(allowWhilePlaying: allowWhilePlaying) { return }
-        guard fillCache, store != nil else { return }
+        // Nothing to fill on screen (a draft, or nothing may be written now): the queue may have the GPU.
+        guard archiveWrites, store != nil else {
+            queue.pump()
+            return
+        }
         guard !fillHalted else {
             queue.pump()
             return
@@ -2341,7 +2568,15 @@ final class Session: ObservableObject {
             Log.fill.info("fill geht weiter: Platz im Cache")
             resetFillHolds()
             if !playing { scheduleFill() }
+            queue.pump()
         }
+    }
+
+    /// The queue stands at the cache limit.
+    func noteCacheLimit() {
+        guard cacheNote != Self.limitNote else { return }
+        cacheNote = Self.limitNote
+        Log.fill.info("Warteschlange pausiert: Cache-Limit erreicht")
     }
 
     /// Why the cache folder cannot change right now. Nil when it can.
@@ -2408,15 +2643,19 @@ final class Session: ObservableObject {
 
     /// Export the range of the film on screen. Nothing is computed for it: with a model the range
     /// must be in the archive already, which the fill takes care of. Returns a message when it cannot start.
+    /// `keepExisting` writes beside a file that is already there instead of replacing it.
     @discardableResult
-    private func startExport(_ url: URL, done: (@MainActor () -> Void)? = nil) -> String? {
+    private func startExport(
+        _ url: URL, keepExisting: Bool = false,
+        done: (@MainActor () -> Void)? = nil, failed: (@MainActor (String) -> Void)? = nil
+    ) -> String? {
         guard let facts, let id = shownFilmID, frameCount > 0 else { return "Film fehlt." }
         if exports[id]?.isRunning == true { return "Der Film wird gerade exportiert." }
         let range = inPoint..<(outPoint + 1)
         var archive: FrameStore?
         if modelURL != nil {
             adoptStore()
-            guard let store else { return "Kein Cache. „Cache füllen“ einschalten, dann geht der Export." }
+            guard let store else { return "Kein Cache. Einstellungen anwenden und „Cache füllen“ einschalten, dann geht der Export." }
             let missing = known.missing(from: range.lowerBound, until: range.upperBound)
             if missing > 0 {
                 return "Im Bereich fehlen noch \(missing) Bilder. Cache füllen rechnet sie, dann geht der Export."
@@ -2425,14 +2664,14 @@ final class Session: ObservableObject {
         }
         let job = ExportJob(
             filmID: id, source: facts.url, map: frameMap, fields: fields, store: archive,
-            url: url, codec: codec, range: range, grade: grade
+            url: url, keepExisting: keepExisting, codec: codec, range: range, grade: grade
         )
-        runExport(job, done: done)
+        runExport(job, done: done, failed: failed)
         return nil
     }
 
-    /// Hand a job to the export queue and follow it in `exports`. `done` runs on success.
-    private func runExport(_ job: ExportJob, done: (@MainActor () -> Void)? = nil) {
+    /// Hand a job to the export queue and follow it in `exports`. `done` runs on success, `failed` with the reason.
+    private func runExport(_ job: ExportJob, done: (@MainActor () -> Void)? = nil, failed: (@MainActor (String) -> Void)? = nil) {
         let id = job.filmID
         exports[id] = .running(0)
         failure = nil
@@ -2447,9 +2686,9 @@ final class Session: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 switch result {
-                case .success:
-                    self.exports[id] = .done(job.url.lastPathComponent)
-                    self.status = "geschrieben \(job.url.lastPathComponent)"
+                case .success(let written):
+                    self.exports[id] = .done(written.lastPathComponent)
+                    self.status = "geschrieben \(written.lastPathComponent)"
                     Log.fill.info("Export fertig")
                     done?()
                 case .failure(let error):
@@ -2458,6 +2697,7 @@ final class Session: ObservableObject {
                     self.failure = text
                     self.status = text
                     Log.fill.error("Export: \(text, privacy: .public)")
+                    failed?(text)
                 }
                 self.queue.pump()
             }
@@ -2468,7 +2708,7 @@ final class Session: ObservableObject {
 
     /// The film on screen: how much of its range the archive holds. A finished range exports itself.
     private func noteProgress() {
-        guard let id = shownFilmID, modelURL != nil, store != nil, frameCount > 0 else { return }
+        guard let id = shownFilmID, !shownIsDraft, modelURL != nil, store != nil, frameCount > 0 else { return }
         let missing = known.missing(from: inPoint, until: outPoint + 1)
         noteProgress(id: id, missing: missing, total: outPoint - inPoint + 1)
         if missing == 0 { autoExportShown() }
@@ -2499,20 +2739,19 @@ final class Session: ObservableObject {
         }
     }
 
-    /// What an automatic export of this film would write: model, range and codec.
-    private func exportMark(_ film: OpenFilm) -> String {
-        let range = film.range.map { "\($0.start)-\($0.end)" } ?? "ganz"
-        return "\(film.upscaler ?? "")|\(range)|\(codec.rawValue)"
+    /// What an automatic export of this film would write: its applied settings and the codec.
+    private func exportMark(_ film: OpenFilm) -> ExportMark? {
+        film.applied.map { ExportMark(settings: $0, codec: codec.rawValue) }
     }
 
-    /// The automatic export wrote this film as it is set now: model, range and codec.
+    /// The automatic export wrote this film as it is applied now.
     func isExported(_ film: OpenFilm) -> Bool {
         film.exported != nil && film.exported == exportMark(film)
     }
 
     /// An export folder is set and this film's finished range was not written there in this form yet.
     func wantsAutoExport(_ film: OpenFilm) -> Bool {
-        ExportSettings.folder != nil && film.exported != exportMark(film)
+        ExportSettings.folder != nil && film.applied != nil && film.exported != exportMark(film)
     }
 
     private func autoExportURL(_ film: OpenFilm, folder: URL) -> URL {
@@ -2520,40 +2759,49 @@ final class Session: ObservableObject {
         return folder.appendingPathComponent(name).appendingPathExtension("mov")
     }
 
+    /// The file the automatic export starts from, or nil when it should not run. A failed export waits for
+    /// „Erneut exportieren“; a missing folder counts as failed.
     private func autoExportReady(_ film: OpenFilm) -> URL? {
-        guard wantsAutoExport(film), let folder = ExportSettings.folder else { return nil }
+        guard film.exportError == nil, wantsAutoExport(film), let folder = ExportSettings.folder else { return nil }
         if let state = exports[film.id], !state.isDone { return nil }
         var directory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory), directory.boolValue else {
-            exports[film.id] = .failed("Export-Ordner fehlt")
+            rememberExportError("Export-Ordner fehlt", id: film.id)
             return nil
         }
         return autoExportURL(film, folder: folder)
     }
 
     private func autoExportShown() {
-        guard let id = shownFilmID, let film = films.first(where: { $0.id == id }), let url = autoExportReady(film) else { return }
-        let mark = exportMark(film)
+        guard let id = shownFilmID, let film = films.first(where: { $0.id == id }), !film.isDraft,
+              let url = autoExportReady(film), let mark = exportMark(film) else { return }
         Log.fill.info("Auto-Export des gezeigten Films")
-        if let problem = startExport(url, done: { [weak self] in self?.rememberExport(mark, id: id) }) {
-            exports[id] = .failed(problem)
-        }
+        let problem = startExport(
+            url, keepExisting: true,
+            done: { [weak self] in self?.rememberExport(mark, id: id) },
+            failed: { [weak self] text in self?.rememberExportError(text, id: id) }
+        )
+        if let problem { rememberExportError(problem, id: id) }
     }
 
     /// The queue finished a film's range.
     func queuedFilmFinished(_ target: QueuedFilm) {
         Log.fill.info("Warteschlange: Film fertig gerechnet")
-        guard let film = films.first(where: { $0.id == target.id }), let url = autoExportReady(film) else { return }
-        let mark = exportMark(film)
+        guard let film = films.first(where: { $0.id == target.id }), !film.isDraft,
+              let url = autoExportReady(film), let mark = exportMark(film) else { return }
         let job = ExportJob(
             filmID: target.id, source: target.source, map: target.map, fields: target.fields, store: target.store,
-            url: url, codec: codec, range: target.range, grade: film.grade ?? .neutral
+            url: url, keepExisting: true, codec: codec, range: target.range, grade: film.grade ?? .neutral
         )
         Log.fill.info("Auto-Export aus der Warteschlange")
-        runExport(job) { [weak self] in self?.rememberExport(mark, id: target.id) }
+        runExport(
+            job,
+            done: { [weak self] in self?.rememberExport(mark, id: target.id) },
+            failed: { [weak self] text in self?.rememberExportError(text, id: target.id) }
+        )
     }
 
-    private func rememberExport(_ mark: String, id: String) {
+    private func rememberExport(_ mark: ExportMark, id: String) {
         do {
             try FilmLibrary.mutate { FilmLibrary.remember(id, exported: mark, in: &$0) }
         } catch {
@@ -2562,17 +2810,59 @@ final class Session: ObservableObject {
         reloadFilms()
     }
 
+    private func rememberExportError(_ text: String?, id: String) {
+        do {
+            try FilmLibrary.mutate { FilmLibrary.remember(id, exportError: text, in: &$0) }
+        } catch {
+            Log.fill.error("Filmliste nicht geschrieben: \(error.localizedDescription, privacy: .public)")
+        }
+        reloadFilms()
+    }
+
+    /// „Erneut exportieren“ after a failed automatic export: once more, the film on screen at once, others through the queue.
+    func retryExport(id: String) {
+        guard let film = films.first(where: { $0.id == id }), film.exportError != nil else { return }
+        Log.fill.info("Export wird erneut versucht")
+        rememberExportError(nil, id: id)
+        if exports[id]?.isRunning != true { exports[id] = nil }
+        if id == shownFilmID { noteProgress() }
+        queue.reset()
+    }
+
+    /// Something keeps an applied film from being computed: its file, its model, or what the queue ran into.
+    /// Nil while the model list is not read yet.
+    func problem(of film: OpenFilm) -> String? {
+        if film.fileMissing { return "Datei fehlt" }
+        guard let path = film.applied?.upscaler, !path.isEmpty else { return "Kein Upscaler: nichts zu rechnen" }
+        if !library.isEmpty, model(matching: path) == nil { return "Modell fehlt" }
+        return queueSkips[film.id]
+    }
+
+    /// What the list shows at a film's row.
+    func state(of film: OpenFilm) -> FilmState {
+        if film.isDraft { return .draft(applied: film.applied != nil) }
+        if case .running(let fraction) = exports[film.id] { return .exporting(fraction) }
+        if let error = film.exportError { return .exportFailed(error) }
+        if let problem = problem(of: film) { return .skipped(problem) }
+        let done = progress[film.id] ?? 0
+        let computing = queueFilmID == film.id
+            || (film.id == shownFilmID && archiveWrites && store != nil && !fillHalted && done < 1)
+        if computing { return .computing(done) }
+        if done >= 1 { return isExported(film) ? .exported : .computed }
+        return .waiting
+    }
+
     private func exportSettingsChanged() {
         for (id, state) in exports where !state.isRunning { exports[id] = nil }
         noteProgress()
         queue.reset()
     }
 
-    /// The queue may use the GPU: fill is on and the film on screen needs no model work.
+    /// The queue may use the GPU: the film on screen needs no model work (it is a draft, or its range is complete).
     var queueMayRun: Bool {
         guard !quitting, !cacheSuspended, !CacheBudget.isFull else { return false }
         guard !busy, !loadingModel, loadingFilmID == nil, !playFetching, !scrubbing, fillInFlight.isEmpty, !preloading else { return false }
-        guard shownFilmID != nil, facts != nil, modelURL != nil, !fillHalted, fillCache else { return true }
+        guard shownFilmID != nil, facts != nil, modelURL != nil, !fillHalted, archiveWrites else { return true }
         guard store != nil else { return false }
         return known.missing(from: inPoint, until: outPoint + 1) == 0
     }
@@ -2959,6 +3249,19 @@ struct ExportAccessory: View {
         .padding(8)
         .frame(width: 240)
     }
+}
+
+/// Where a film stands, for its row in the list.
+enum FilmState: Equatable {
+    /// Settings not applied. `applied` says whether there are applied ones to go back to.
+    case draft(applied: Bool)
+    case waiting
+    case computing(Double)
+    case computed
+    case exporting(Double)
+    case exported
+    case exportFailed(String)
+    case skipped(String)
 }
 
 /// Where the export of one film stands.

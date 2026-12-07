@@ -244,7 +244,7 @@ private struct GradeSlider: View {
 
 /// Slider of a FiLM control (`FilmControl`), in grid steps. Only for a package trained with it. Touching it computes
 /// the frame on screen for every value ahead into memory; each step shows its picture at once, or computed first in line.
-/// A step changes the cache key, which turns "Cache füllen" of the film off.
+/// A step changes the cache key, which makes the film a draft until it is applied.
 private struct ControlSlider: View {
     @EnvironmentObject private var session: Session
     var control: FilmControl

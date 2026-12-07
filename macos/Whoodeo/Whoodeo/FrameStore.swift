@@ -253,6 +253,24 @@ nonisolated final class FrameStore: @unchecked Sendable {
         }
     }
 
+    /// Deletes the model archives of one film except the folder named `keeping`. Other files of the film
+    /// (the time measurement) stay. Every open archive in a deleted folder is closed first.
+    static func removeArchives(filmID: String, keeping: String?) {
+        guard CacheSettings.isAvailable else { return }
+        let film = cacheRoot.appendingPathComponent(filmID, isDirectory: true)
+        guard let archives = try? FileManager.default.contentsOfDirectory(
+            at: film, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return }
+        var removed = 0
+        for archive in archives {
+            let name = archive.lastPathComponent
+            guard name != keeping, !name.hasSuffix(".deleting"),
+                  (try? archive.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
+            if evictAndMoveAway(archive, to: film.appendingPathComponent(name + ".deleting")) { removed += 1 }
+        }
+        if removed > 0 { Log.fill.info("Alte Archive eines Films entfernt: \(removed, privacy: .public)") }
+    }
+
     /// Whether `url` is inside a folder being deleted. Call this under `gate`.
     private static func isBlocked(_ url: URL) -> Bool {
         let path = url.standardizedFileURL.path

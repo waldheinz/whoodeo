@@ -23,12 +23,29 @@
         </command>
         <command name="export film" code="WhooExpt" description="Den Bereich des gezeigten Films aus dem Cache schreiben. Mit Modell muss der Bereich fertig gerechnet sein. Der Codec steht in der Eigenschaft codec. Der Befehl kehrt sofort zurück, der Export läuft im Hintergrund.">
             <cocoa class="WhoodeoExportCommand"/>
-            <direct-parameter type="text" description="Pfad zur Zieldatei. Eine vorhandene Datei wird ersetzt."/>
+            <direct-parameter type="text" description="Pfad zur Zieldatei. Eine vorhandene Datei wird ersetzt (nur der automatische Export hängt eine Nummer an)."/>
         </command>
         <command name="start training" code="WhooTrSt" description="Startet whoodeo-train wie der Knopf „Training starten“: eigener Prozess, läuft nach dem Beenden der App weiter, Ausgabe nach Models/&lt;Lauf&gt;/train.log. Der Text sind die Argumente von whoodeo-train, zum Beispiel „start --steps 100 --w-vgg 0“ oder „resume 4 --steps 500“. Ohne --name vergibt die App train-JJJJMMTT-HHMMSS. Das Ergebnis ist der Lauf-Name.">
             <cocoa class="WhoodeoStartTrainingCommand"/>
             <direct-parameter type="text" description="Argumente: start … oder resume &lt;run-id|name&gt; …"/>
             <result type="text" description="Name des Laufs, also auch der Ordner des train.log."/>
+        </command>
+        <command name="apply settings" code="WhooAply" description="Wie der Knopf „Anwenden“: Die Einstellungen des gezeigten Films (Modell, Codec, Regler, Zeitstruktur, Bereich) werden festgelegt. Erst dann wird in den Cache gerechnet. Ein Cache mit anderen Einstellungen wird gelöscht.">
+            <cocoa class="WhoodeoApplyCommand"/>
+        </command>
+        <command name="discard settings" code="WhooDisc" description="Wie der Knopf „Verwerfen“: zurück zu den angewendeten Einstellungen des gezeigten Films. Der Cache bleibt.">
+            <cocoa class="WhoodeoDiscardCommand"/>
+        </command>
+        <command name="move film" code="WhooMovF" description="Verschiebt den Film mit dieser ID in der Liste, wie Ziehen mit der Maus. Die Warteschlange arbeitet die Liste von oben ab.">
+            <cocoa class="WhoodeoMoveFilmCommand"/>
+            <direct-parameter type="text" description="ID des Films."/>
+            <parameter name="to" code="WPos" type="integer" description="Neue Position, beginnend bei 1.">
+                <cocoa key="position"/>
+            </parameter>
+        </command>
+        <command name="retry export" code="WhooRExp" description="Wie „Erneut exportieren“: versucht den fehlgeschlagenen automatischen Export des Films noch einmal.">
+            <cocoa class="WhoodeoRetryExportCommand"/>
+            <direct-parameter type="text" description="ID des Films."/>
         </command>
         <class name="application" code="capp" description="Whoodeo">
             <cocoa class="NSApplication"/>
@@ -56,10 +73,16 @@
             <property name="comparison cached" code="Wcmk" type="boolean" access="r" description="Das aktuelle Bild liegt im Cache des Vergleichsmodells.">
                 <cocoa key="scriptComparisonCached"/>
             </property>
-            <property name="fill enabled" code="Wfil" type="boolean" access="rw" description="Fehlende Bilder des gezeigten Films im Hintergrund rechnen und in den Cache schreiben. Gilt pro Film. Nur damit gelangen Bilder in den Cache; Modell, Codec, Regler oder Zeitstruktur zu ändern schaltet es aus.">
+            <property name="fill enabled" code="Wfil" type="boolean" access="rw" description="Der Schalter „Cache füllen“, für alle Filme. An: Der gezeigte angewendete Film wird komplett gerechnet, danach die Liste von oben nach unten. Aus: nichts im Hintergrund, nur das Abspielen eines angewendeten Films schreibt in den Cache.">
                 <cocoa key="scriptFillEnabled"/>
             </property>
-            <property name="sharpness" code="Wshp" type="real" access="rw" description="Regler Schärfe des gezeigten Films, 0 bis 1 in Schritten von 0,05. Die Skala ist quadratisch: der Wert r ist die Reglerstellung, das Weichzeichner-Sigma ist 2 · r² (bei 1 also 2 Pixel). Wie der Regler im Fenster: Der Cache-Schlüssel ändert sich, „Cache füllen“ geht aus, die Werte des Bildes werden vorberechnet.">
+            <property name="draft" code="Wdrf" type="boolean" access="r" description="Die Einstellungen des gezeigten Films sind nicht angewendet. Dann wird nichts in den Cache gerechnet.">
+                <cocoa key="scriptDraft"/>
+            </property>
+            <property name="zoom" code="Wzmg" type="real" access="rw" description="Vergrößerung des Bildes, 1 ist 100 %. Setzen wirkt wie der Zoom-Regler.">
+                <cocoa key="scriptZoom"/>
+            </property>
+            <property name="sharpness" code="Wshp" type="real" access="rw" description="Regler Schärfe des gezeigten Films, 0 bis 1 in Schritten von 0,05. Die Skala ist quadratisch: der Wert r ist die Reglerstellung, das Weichzeichner-Sigma ist 2 · r² (bei 1 also 2 Pixel). Wie der Regler im Fenster: Der Film wird zum Entwurf, bis die Einstellungen angewendet sind, die Werte des Bildes werden vorberechnet.">
                 <cocoa key="scriptSharpness"/>
             </property>
             <property name="halo" code="Whal" type="real" access="rw" description="Regler Halo entfernen des gezeigten Films, 0 bis 0,75 in Schritten von 0,05. Wirkt wie die Schärfe.">
@@ -123,7 +146,7 @@
             <property name="out point" code="Wout" type="integer" access="rw" description="Letztes Bild des Bereichs, beginnend bei 1. Setzen legt den Bereich fest.">
                 <cocoa key="scriptOutPoint"/>
             </property>
-            <property name="range" code="Wrng" type="text" access="rw" description="Bereich des gezeigten Films als „erstes-letztes“, Nummern ab 1, zum Beispiel „100-250“. Leer heißt ganzer Film; leer setzen hebt den Bereich auf. Der Bereich bleibt beim Film. Zeitleiste, Cache füllen und Export arbeiten nur darin.">
+            <property name="range" code="Wrng" type="text" access="rw" description="Bereich des gezeigten Films als „erstes-letztes“, Nummern ab 1, zum Beispiel „100-250“. Leer heißt ganzer Film; leer setzen hebt den Bereich auf. Der Bereich bleibt beim Film. Zeitleiste, Cache und Export arbeiten nur darin. Ein geänderter Bereich macht den Film zum Entwurf.">
                 <cocoa key="scriptRange"/>
             </property>
             <property name="export folder" code="Wexf" type="text" access="rw" description="POSIX-Pfad des Ordners für den automatischen Export. Leer schaltet ihn aus. Ein fertig gerechneter Bereich wird dort als „Filmname.mov“ geschrieben.">
@@ -175,6 +198,9 @@
             </property>
             <property name="export state" code="Wfes" type="text" access="r" description="Stand des Exports: „läuft 42 %“, „fertig Name.mov“, „Fehler: …“ oder leer.">
                 <cocoa key="scriptExportState"/>
+            </property>
+            <property name="state" code="Wfst" type="text" access="r" description="Stand in der Liste: „Entwurf“, „wartet“, „rechnet“, „fertig“, „exportiert gerade“, „exportiert“, „Export fehlgeschlagen: …“ oder „übersprungen: …“.">
+                <cocoa key="scriptState"/>
             </property>
         </class>
     </suite>

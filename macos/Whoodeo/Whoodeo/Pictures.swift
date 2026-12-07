@@ -2,7 +2,7 @@ import CoreMedia
 import CoreVideo
 import os
 
-/// Whether the frames of the film on screen may go to its archive: the film's "Cache füllen".
+/// Whether the frames of the film on screen may go to its archive: applied settings, and „Cache füllen“ or playback.
 /// The session sets it, the engine thread reads it. Nothing else decides whether the disk is written.
 nonisolated final class FillGate: Sendable {
     private let state: OSAllocatedUnfairLock<Bool>

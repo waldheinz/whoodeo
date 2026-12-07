@@ -13,6 +13,23 @@ enum TrainLoop {
         MLXCache.useTrainLimit()
         seed(config.seed)
 
+        // A fine-tune keeps its parent's val list, so val stays comparable along the tree
+        // and the parent's val files never land in training.
+        if resumeID == nil, let parentID = config.parentCheckpointID {
+            guard let checkpoint = try db.checkpoint(id: parentID), let parentRun = try db.run(id: checkpoint.runID) else {
+                throw CLIError("Checkpoint \(parentID) nicht gefunden")
+            }
+            let source = SourceScan.valListURL(runName: parentRun.name)
+            guard FileManager.default.fileExists(atPath: source.path) else {
+                throw CLIError("Eltern-Lauf „\(parentRun.name)“ hat keine Val-Liste (Models/\(parentRun.name)/val.txt)")
+            }
+            let target = SourceScan.valListURL(runName: config.name)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: target)
+            try FileManager.default.copyItem(at: source, to: target)
+            fputs("val: Liste von \(parentRun.name) übernommen\n", stderr)
+        }
+
         let scanner = try db.sourceScan()
         var trainData = try TrainDataset(
             scanner: scanner, split: "train", config: config, seed: config.seed,

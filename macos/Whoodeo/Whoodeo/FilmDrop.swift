@@ -4,27 +4,25 @@ import UniformTypeIdentifiers
 
 /// Movie files the window accepts when they are dropped onto it.
 nonisolated enum FilmDrop {
-    static var contentTypes: [UTType] {
+    static let contentTypes: [UTType] = {
         var types: [UTType] = [.movie, .mpeg4Movie, .quickTimeMovie, .video]
         if let mkv = UTType(filenameExtension: "mkv"), !types.contains(where: { $0 == mkv }) {
             types.append(mkv)
         }
         return types
-    }
+    }()
 
-    static var pasteboardTypes: [NSPasteboard.PasteboardType] {
+    static let pasteboardTypes: [NSPasteboard.PasteboardType] = {
         // Finder puts public.file-url on a file drag, not public.mpeg-4. A view
         // registered only for movie types never hears about the drop.
         var types = contentTypes.map { NSPasteboard.PasteboardType($0.identifier) }
         if !types.contains(.fileURL) { types.append(.fileURL) }
         return types
-    }
+    }()
 
     /// Types for SwiftUI `onDrop`. SwiftUI hands over only the types listed here, so
     /// without public.file-url a Finder drop arrives as a bare movie and the URL is lost.
-    static var dropTypes: [UTType] {
-        [.fileURL] + contentTypes
-    }
+    static let dropTypes: [UTType] = [.fileURL] + contentTypes
 
     static func isFilm(_ url: URL) -> Bool {
         guard !url.hasDirectoryPath,

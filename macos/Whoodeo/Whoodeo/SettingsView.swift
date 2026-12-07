@@ -89,7 +89,7 @@ struct SettingsView: View {
         } header: {
             Text("Automatischer Export")
         } footer: {
-            Text("Ist der Bereich eines Films (oder der ganze Film) fertig gerechnet, wird er in diesen Ordner exportiert, als „Filmname.mov“ im gewählten Export-Codec. Eine Datei gleichen Namens wird überschrieben. Ändern sich Modell, Bereich oder Codec, wird erneut exportiert.")
+            Text("Ist der Bereich eines Films (oder der ganze Film) fertig gerechnet, wird er in diesen Ordner exportiert, als „Filmname.mov“ im gewählten Export-Codec. Gibt es die Datei schon, bekommt die neue eine Nummer („Filmname 2.mov“), es wird nichts überschrieben. Nach neu angewendeten Einstellungen oder einem anderen Codec wird erneut exportiert.")
                 .foregroundStyle(.secondary)
         }
     }

@@ -20,23 +20,42 @@ nonisolated struct OpenFilm: Codable, Identifiable, Hashable, Sendable {
     var referenceCodec: String?
     /// The control values (`FilmControl` name to value) the reference was set with. Nil for a package without controls.
     var referenceControls: [String: Float]?
-    /// The only way pictures reach the archive: the fill of missing frames, on screen and in the queue. Missing is off.
-    /// Whatever changes the archive key (model, FiLM controls, preprocessing, codec) turns it off here, because the
-    /// archive of this film is another one then and nobody asked to fill that.
-    var fill: Bool = false
     /// The current FiLM control values of this film, same form as `referenceControls`. Nil means all 0.
     var controls: [String: Float]?
     /// The part of the film to compute and export. Nil means the whole film.
     var range: FilmRange?
     /// Share of the range (or the whole film) already in the archive, 0…1. Nil until it was known once.
     var progress: Double?
-    /// What the last finished export wrote, see `ExportMark`. A finished range with another mark exports again.
-    var exported: String?
+    /// Codec condition of a FiLM package (`CodecChoice` raw value). Nil means automatic.
+    var codec: String?
+    /// The settings the user applied with „Anwenden“. Only these reach the archive, on screen and in the queue.
+    /// Nil until they were applied once; the film is a draft until then.
+    var applied: FilmSettings?
+    /// What the last finished automatic export wrote, see `Session.exportMark`. A finished range with another mark exports again.
+    var exported: ExportMark?
+    /// Why the last automatic export failed. It is not tried again by itself; „Erneut exportieren“ clears it.
+    var exportError: String?
+    /// True when the file is not there. Set when the list is loaded or a drive is mounted, never from a view.
+    var fileMissing = false
+
+    /// The settings as they are now, applied or not.
+    var settings: FilmSettings {
+        FilmSettings(upscaler: upscaler, codec: codec, controls: controls, preprocess: preprocess, range: range)
+    }
+
+    /// The settings differ from the applied ones, or were never applied. Nothing of a draft goes to the archive.
+    var isDraft: Bool { applied != settings }
 
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, path, width, height, frames, preprocess, grade, upscaler, reference
+        case referenceCodec, referenceControls, controls, range, progress, codec
+        case applied, exported, exportError
+    }
+
     var subtitle: String {
-        if !FileManager.default.fileExists(atPath: path) { return "Datei fehlt" }
+        if fileMissing { return "Datei fehlt" }
         guard frames > 0 else { return "Film" }
         let pictures = frames == 1 ? "1 Bild" : "\(frames) Bilder"
         return "\(width)×\(height) · \(pictures)"
@@ -49,26 +68,22 @@ nonisolated struct OpenFilm: Codable, Identifiable, Hashable, Sendable {
         self.height = height
         self.frames = frames
     }
+}
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        path = try c.decode(String.self, forKey: .path)
-        width = try c.decode(Int.self, forKey: .width)
-        height = try c.decode(Int.self, forKey: .height)
-        frames = try c.decode(Int.self, forKey: .frames)
-        preprocess = try c.decodeIfPresent(PreprocessConfig.self, forKey: .preprocess)
-        grade = try c.decodeIfPresent(ColorGrade.self, forKey: .grade)
-        upscaler = try c.decodeIfPresent(String.self, forKey: .upscaler)
-        reference = try c.decodeIfPresent(String.self, forKey: .reference)
-        referenceCodec = try c.decodeIfPresent(String.self, forKey: .referenceCodec)
-        referenceControls = try c.decodeIfPresent([String: Float].self, forKey: .referenceControls)
-        fill = try c.decodeIfPresent(Bool.self, forKey: .fill) ?? false
-        controls = try c.decodeIfPresent([String: Float].self, forKey: .controls)
-        range = try c.decodeIfPresent(FilmRange.self, forKey: .range)
-        progress = try c.decodeIfPresent(Double.self, forKey: .progress)
-        exported = try c.decodeIfPresent(String.self, forKey: .exported)
-    }
+/// Everything that decides which pictures a film's archive holds: model, codec, FiLM controls, preprocessing
+/// and range. Grade and reference are not part of it; they never change the archive.
+nonisolated struct FilmSettings: Codable, Hashable, Sendable {
+    var upscaler: String?
+    var codec: String?
+    var controls: [String: Float]?
+    var preprocess: PreprocessConfig?
+    var range: FilmRange?
+}
+
+/// What an automatic export wrote: the applied settings and the export codec.
+nonisolated struct ExportMark: Codable, Hashable, Sendable {
+    var settings: FilmSettings
+    var codec: String
 }
 
 /// A stretch of the film on its clock, in seconds from the first picture to the end of the last one.
@@ -142,9 +157,7 @@ nonisolated enum FilmLibrary {
 
     static func remember(_ id: String, preprocess: PreprocessConfig, in list: inout FilmList) {
         guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
-        let next = preprocess == .none ? nil : preprocess
-        if list.films[index].preprocess != next { list.films[index].fill = false }
-        list.films[index].preprocess = next
+        list.films[index].preprocess = preprocess == .none ? nil : preprocess
     }
 
     static func remember(_ id: String, grade: ColorGrade, in list: inout FilmList) {
@@ -154,7 +167,6 @@ nonisolated enum FilmLibrary {
 
     static func remember(_ id: String, upscaler: String, in list: inout FilmList) {
         guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
-        if list.films[index].upscaler != upscaler { list.films[index].fill = false }
         list.films[index].upscaler = upscaler
     }
 
@@ -165,14 +177,8 @@ nonisolated enum FilmLibrary {
         list.films[index].referenceControls = controls
     }
 
-    static func remember(_ id: String, fill: Bool, in list: inout FilmList) {
-        guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
-        list.films[index].fill = fill
-    }
-
     static func remember(_ id: String, controls: [String: Float]?, in list: inout FilmList) {
         guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
-        if list.films[index].controls != controls { list.films[index].fill = false }
         list.films[index].controls = controls
     }
 
@@ -186,9 +192,46 @@ nonisolated enum FilmLibrary {
         list.films[index].progress = progress
     }
 
-    static func remember(_ id: String, exported: String, in list: inout FilmList) {
+    static func remember(_ id: String, exported: ExportMark, in list: inout FilmList) {
         guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
         list.films[index].exported = exported
+        list.films[index].exportError = nil
+    }
+
+    static func remember(_ id: String, exportError: String?, in list: inout FilmList) {
+        guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
+        list.films[index].exportError = exportError
+    }
+
+    static func remember(_ id: String, codec: CodecChoice, in list: inout FilmList) {
+        guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
+        list.films[index].codec = codec == .auto ? nil : codec.rawValue
+    }
+
+    /// „Anwenden“: the settings as they are become the applied ones. A failed export of the old ones is forgotten.
+    static func apply(_ id: String, in list: inout FilmList) {
+        guard let index = list.films.firstIndex(where: { $0.id == id }) else { return }
+        list.films[index].applied = list.films[index].settings
+        list.films[index].exportError = nil
+    }
+
+    /// „Verwerfen“: back to the applied settings. Without any, nothing changes.
+    static func discard(_ id: String, in list: inout FilmList) {
+        guard let index = list.films.firstIndex(where: { $0.id == id }), let applied = list.films[index].applied else { return }
+        list.films[index].upscaler = applied.upscaler
+        list.films[index].codec = applied.codec
+        list.films[index].controls = applied.controls
+        list.films[index].preprocess = applied.preprocess
+        list.films[index].range = applied.range
+    }
+
+    /// Drag and drop in the list: the films at `source` go before the film that was at `destination`.
+    static func move(_ source: IndexSet, to destination: Int, in list: inout FilmList) {
+        let moving = source.sorted().filter { list.films.indices.contains($0) }.map { list.films[$0] }
+        var rest = list.films.enumerated().filter { !source.contains($0.offset) }.map(\.element)
+        let at = min(max(destination - source.filter { $0 < destination }.count, 0), rest.count)
+        rest.insert(contentsOf: moving, at: at)
+        list.films = rest
     }
 
     /// A missing file is an empty list. A file that does not decode throws, so `mutate` will not overwrite it.

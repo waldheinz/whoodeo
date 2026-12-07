@@ -15,9 +15,9 @@ struct QueuedFilm {
     var condition: RequestCondition?
 }
 
-/// Fills the films that are not on screen, one after another in list order, each with its stored
-/// model. It runs only while the film on screen needs no model work, so the viewer keeps the GPU.
-/// Films without a model, or with a time plan that was never measured, are skipped.
+/// While „Cache füllen“ is on: fills the films that are not on screen, one after another from the top of the
+/// list, each with its applied settings. Drafts wait. It runs only while the film on screen needs no model work,
+/// so the viewer keeps the GPU. A film whose file or model is missing, or that failed, is skipped until the next reset.
 @MainActor
 final class FilmQueue {
     /// Its own engine: the film and package of the viewer stay loaded.
@@ -26,9 +26,9 @@ final class FilmQueue {
     private(set) var target: QueuedFilm?
     private var loading: String?
     private var inFlight: [Int] = []
-    /// Films left out until the next reset, with the reason.
-    private var skipped: [String: String] = [:]
     private var token = 0
+    /// Stops a time measurement the queue runs for the film it opens.
+    private var scanCancel: OSAllocatedUnfairLock<Bool>?
     private static let depth = 2
 
     init(session: Session) {
@@ -38,12 +38,9 @@ final class FilmQueue {
     /// The film the queue works on or opens. Nil when it is idle.
     var activeFilmID: String? { target?.id ?? loading }
 
-    /// Why films were left out, for scripts.
-    var skipNotes: [String: String] { skipped }
-
-    /// Try every film again: after a change of range, model, folder or the fill switch.
+    /// Try every film again: after a change of settings, folder, the switch, or a drive that came back.
     func reset() {
-        skipped.removeAll()
+        if !session.queueSkips.isEmpty { session.queueSkips.removeAll() }
         pump()
     }
 
@@ -53,6 +50,8 @@ final class FilmQueue {
         target = nil
         loading = nil
         inFlight.removeAll()
+        scanCancel?.withLock { $0 = true }
+        scanCancel = nil
         announce()
     }
 
@@ -62,31 +61,43 @@ final class FilmQueue {
         if session.queueFilmID != working { session.queueFilmID = working }
     }
 
-    /// Hand the engine more work if the viewer leaves it free.
+    /// Hand the engine more work if the viewer leaves it free. The topmost film that needs work is the one:
+    /// after a drag in the list, or when the film on screen is the one the queue had, it switches at once.
     func pump() {
         defer { announce() }
-        if let target, target.id == session.scriptCurrentFilmID {
-            stop()
+        guard session.fillCache else {
+            if activeFilmID != nil { stop() }
+            return
+        }
+        if let target, inFlight.isEmpty, nextMissing(target) == nil {
+            self.target = nil
+            session.queuedFilmFinished(target)
+        }
+        let next = session.films.first { needsWork($0) }
+        if let active = activeFilmID, active != next?.id { stop() }
+        // At the limit the queue waits. Nothing is deleted.
+        if CacheBudget.isFull {
+            session.noteCacheLimit()
+            return
         }
         guard session.queueMayRun, loading == nil else { return }
         if let target {
-            while inFlight.count < Self.depth, let next = nextMissing(target) {
-                request(next, in: target)
+            while inFlight.count < Self.depth, let index = nextMissing(target) {
+                request(index, in: target)
             }
-            guard inFlight.isEmpty, nextMissing(target) == nil else { return }
-            session.queuedFilmFinished(target)
-            self.target = nil
+            return
         }
-        guard let film = session.films.first(where: { needsWork($0) }) else { return }
-        open(film)
+        guard let next else { return }
+        open(next)
     }
 
+    /// Applied, not on screen, nothing in the way, and either pictures or the automatic export missing.
+    /// A failed export waits for „Erneut exportieren“.
     private func needsWork(_ film: OpenFilm) -> Bool {
-        guard film.id != session.scriptCurrentFilmID, skipped[film.id] == nil, film.fill else { return false }
-        guard let path = film.upscaler, !path.isEmpty, session.libraryModel(path: path) != nil else { return false }
+        guard film.id != session.scriptCurrentFilmID, !film.isDraft, session.problem(of: film) == nil else { return false }
         if session.exports[film.id] != nil, session.exports[film.id]?.isDone != true { return false }
         if (session.progress[film.id] ?? 0) < 1 { return true }
-        return session.wantsAutoExport(film)
+        return film.exportError == nil && session.wantsAutoExport(film)
     }
 
     private func nextMissing(_ target: QueuedFilm) -> Int? {
@@ -99,24 +110,19 @@ final class FilmQueue {
     }
 
     private func skip(_ id: String, _ reason: String) {
-        skipped[id] = reason
+        session.queueSkips[id] = reason
         Log.fill.info("Warteschlange überspringt einen Film: \(reason, privacy: .public)")
     }
 
     /// Model first: it says how many pictures a frame has, and the film opens with that.
     private func open(_ film: OpenFilm) {
-        guard let path = film.upscaler, let model = session.libraryModel(path: path) else { return }
+        guard let settings = film.applied, let path = settings.upscaler, let model = session.libraryModel(path: path) else { return }
         let source = URL(fileURLWithPath: film.path)
-        guard FileManager.default.fileExists(atPath: source.path) else {
-            skip(film.id, "Datei fehlt")
-            pump()
-            return
-        }
         token += 1
         let mine = token
         loading = film.id
-        let preprocess = film.preprocess ?? .none
-        let choice = session.codecChoice
+        let preprocess = settings.preprocess ?? .none
+        let choice = settings.codec.flatMap(CodecChoice.init(rawValue:)) ?? .auto
         Log.fill.info("Warteschlange öffnet einen Film")
         engine.openModel(model.url) { [weak self] result in
             Task { @MainActor in
@@ -138,7 +144,7 @@ final class FilmQueue {
                                     var condition: RequestCondition?
                                     if info.takesCondition {
                                         let codec = CLI.wantedCodec(choice, film: facts.codec)
-                                        let stored = InferenceSettings.controls(from: film.controls)
+                                        let stored = InferenceSettings.controls(from: settings.controls)
                                         let controls = Dictionary(uniqueKeysWithValues: info.controls.map { ($0, stored[$0] ?? 0) })
                                         condition = RequestCondition(codec: codec, controls: controls)
                                         self.engine.setCondition(codec, controls: controls)
@@ -155,24 +161,35 @@ final class FilmQueue {
         }
     }
 
-    /// The time plan the viewer would use. A plan that is on but was never measured skips the film:
-    /// the measurement runs when the film is shown.
+    /// The time plan the viewer would use. A plan that is on but was never measured is measured here first,
+    /// the same measurement the viewer runs, stored for both.
     private func resolveMap(_ film: OpenFilm, source: URL, preprocess: PreprocessConfig, done: @escaping @MainActor (FrameMap?) -> Void) {
         guard preprocess.plansTime else {
             done(nil)
             return
         }
         let id = film.id
+        let cancel = OSAllocatedUnfairLock(initialState: false)
+        scanCancel = cancel
         DispatchQueue.global(qos: .utility).async {
-            let result = Result { try FrameExport.resolve(url: source, filmID: id, preprocess: preprocess) }
+            let result = Result { () throws -> FrameMap? in
+                var planned = try FrameExport.resolve(url: source, filmID: id, preprocess: preprocess)
+                if planned.plan == nil {
+                    Log.fill.info("Warteschlange misst die Zeitstruktur")
+                    let features = try TimeAnalysis.scan(url: source, progress: { _ in }, cancelled: { cancel.withLock { $0 } })
+                    try TimeAnalysis.store(features, filmID: id)
+                    planned = try FrameExport.resolve(url: source, filmID: id, preprocess: preprocess)
+                }
+                guard planned.plan != nil else { throw CLIError("Zeitstruktur nicht messbar") }
+                return planned.film.map
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     switch result {
-                    case .success(let planned) where planned.plan != nil:
-                        done(planned.film.map)
-                    case .success:
-                        self.fail(id, "Zeitstruktur noch nicht gemessen")
+                    case .success(let map):
+                        done(map)
                     case .failure(let error):
+                        if error is CancellationError { return }
                         self.fail(id, error.localizedDescription)
                     }
                 }
@@ -184,7 +201,7 @@ final class FilmQueue {
         let archive = FrameStore.archiveTag(tag, map, fields: fields)
         do {
             let store = try FrameStore.open(filmID: film.id, model: model, count: facts.count, condition: archive)
-            let span = Session.span(film.range, starts: facts.starts, count: facts.count)
+            let span = Session.span(film.applied?.range, starts: facts.starts, count: facts.count)
             target = QueuedFilm(
                 id: film.id, source: source, map: map, fields: fields, store: store,
                 known: store.coverage(), range: span.lowerBound..<(span.upperBound + 1),
@@ -206,7 +223,7 @@ final class FilmQueue {
         pump()
     }
 
-    /// Every film in the queue has its fill on, so what it computes goes to its archive.
+    /// Every film in the queue is applied, so what it computes goes to its archive.
     private static let writing = FillGate(on: true)
 
     private func request(_ index: Int, in target: QueuedFilm) {
