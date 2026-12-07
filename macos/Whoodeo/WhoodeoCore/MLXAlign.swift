@@ -103,6 +103,10 @@ nonisolated final class MLXAlignModel {
         p = weights
     }
 
+    func converted(to dtype: DType) -> UpscaleNet {
+        MLXAlignModel(config: config, weights: p, dtype: dtype)
+    }
+
     // MARK: ops, as mlxport/ops.py
 
     func act(_ x: MLXArray) -> MLXArray {

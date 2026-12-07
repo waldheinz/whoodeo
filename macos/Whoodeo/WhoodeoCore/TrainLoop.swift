@@ -41,6 +41,7 @@ enum TrainLoop {
         let valData = try TrainDataset(
             scanner: scanner, split: "val", config: valConfig, seed: config.seed, runName: config.name
         )
+        let valFrames = ValPreview.Frames(data: valData, count: config.valCount)
         var prefetch: TrainPrefetcher?
         if config.workers > 0 {
             prefetch = trainData.prefetcher(workers: config.workers, batch: config.batch)
@@ -190,7 +191,15 @@ enum TrainLoop {
 
         var lastTrain: [String: Float] = [:]
         var lastVal: [String: Float] = [:]
-        var valFrames: ValPreview.Frames?
+        /// Step of `lastVal`; a checkpoint carries val scores only from its own step.
+        var valStep = -1
+        /// SIGINT, `whoodeo-train stop` or the app: all end in `TrainSignals.stopRequested`.
+        let stopNow = {
+            if !TrainSignals.stopRequested, try db.hasStopRequest(runID: runID) {
+                TrainSignals.requestStopFromDB()
+            }
+            return TrainSignals.stopRequested
+        }
         var ran = startStep
         var status = "finished"
 
@@ -293,14 +302,20 @@ enum TrainLoop {
             let doVal = config.valEvery > 0 && step % config.valEvery == 0
             let doSave = (config.saveEvery > 0 && step % config.saveEvery == 0) || decayDone
             let requested = try TrainSignals.takeCheckpoint() || db.consumeCheckpointRequest(runID: runID)
-            if !TrainSignals.stopRequested, try db.hasStopRequest(runID: runID) {
-                TrainSignals.requestStopFromDB()
-            }
-            if doVal {
-                lastVal = try validate(
-                    model: model, vae: vae, lossFn: lossFn, data: valData, frames: &valFrames,
-                    runName: config.name, step: step, count: config.valCount
+            _ = try stopNow()
+            // Pick up sources enabled since the last scan. The new prefetcher fills its queue while the
+            // validation or checkpoint runs, so the next steps do not wait for a cold start. The val set stays.
+            if !atEnd, !TrainSignals.stopRequested, doVal || doSave || requested {
+                refreshTrainingData(
+                    db: db, runID: runID, config: config, step: step,
+                    trainData: &trainData, prefetch: &prefetch, valCount: valData.count
                 )
+            }
+            if doVal, let values = try validate(
+                model: model, vae: vae, lossFn: lossFn, frames: valFrames, runName: config.name, step: step, stop: stopNow
+            ) {
+                lastVal = values
+                valStep = step
                 try db.insertMetrics(runID: runID, step: step, split: "val", values: lastVal.mapValues { Double($0) })
                 fputs(
                     String(
@@ -310,26 +325,19 @@ enum TrainLoop {
                     stderr
                 )
             }
+            // A stop or a requested checkpoint saves right away; its val scores are those of this step, if any.
             if doSave || TrainSignals.stopRequested || requested || atEnd {
-                if !doVal && (doSave || TrainSignals.stopRequested || atEnd) {
-                    lastVal = (try? validate(
-                        model: model, vae: vae, lossFn: lossFn, data: valData, frames: &valFrames,
-                        runName: config.name, step: step, count: config.valCount
-                    )) ?? lastVal
+                if !doVal, doSave || atEnd, let values = try validate(
+                    model: model, vae: vae, lossFn: lossFn, frames: valFrames, runName: config.name, step: step, stop: stopNow
+                ) {
+                    lastVal = values
+                    valStep = step
                 }
                 try saveCheckpoint(
                     db: db, runID: runID, step: step, model: model, optimizer: optimizer, disc: disc,
-                    config: config, val: lastVal,
+                    config: config, val: valStep == step ? lastVal : [:],
                     pause: TrainSignals.stopRequested && !atEnd && !requested,
                     visible: requested ? true : nil
-                )
-            }
-            // After a validation, or a checkpoint that is not also a val step: pick up sources
-            // enabled since. The val set stays the one from the start.
-            if !atEnd, !TrainSignals.stopRequested, doVal || doSave || requested {
-                refreshTrainingData(
-                    db: db, runID: runID, config: config, step: step,
-                    trainData: &trainData, prefetch: &prefetch, valCount: valData.count
                 )
             }
             ran = step
@@ -453,13 +461,15 @@ enum TrainLoop {
 
     /// The same `--val-count` whole frames every time: loss, PSNR, SSIM, and a picture of each.
     /// Also MLX memory (`mem_*`, GB) with the validation peak; the peak counter starts over afterwards.
+    /// Nil when a stop came in during the validation.
     private static func validate(
-        model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss, data: TrainDataset,
-        frames: inout ValPreview.Frames?, runName: String, step: Int, count: Int
-    ) throws -> [String: Float] {
-        if frames == nil { frames = try ValPreview.frames(data: data, count: count) }
-        let values = try ValPreview.run(runName: runName, step: step, model: model, vae: vae, frames: frames!, lossFn: lossFn)
-        return values.merging(memoryMetrics()) { $1 }
+        model: UpscaleNet, vae: MLXVAEEncoder, lossFn: TrainLoss, frames: ValPreview.Frames,
+        runName: String, step: Int, stop: () throws -> Bool
+    ) throws -> [String: Float]? {
+        let values = try ValPreview.run(
+            runName: runName, step: step, model: model, vae: vae, frames: frames, lossFn: lossFn, stop: stop
+        )
+        return values?.merging(memoryMetrics()) { $1 }
     }
 
     /// Active, cache, and peak MLX memory in GB; resets the peak so each value covers one step or one validation.
@@ -484,7 +494,7 @@ enum TrainLoop {
         try db.insertMetrics(runID: runID, step: step, split: "val", values: ["sources": Double(val)])
     }
 
-    /// Scans the dataset root again after a validation or checkpoint (same filters as at the start, including the
+    /// Scans the dataset root again before a validation or checkpoint (same filters as at the start, including the
     /// window length). A failure keeps the previous data and does not stop the run. The val set is not rebuilt.
     /// The new sampler starts from `seed + step` so the first clips are not immediately repeated; resume still
     /// opens with the original seed, as before.

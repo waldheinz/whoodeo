@@ -63,7 +63,9 @@ enum TrainQPCheck {
             dumpEncode.withCString { degrade_set_dump($0) }
         }
         defer { if dumpEncode != nil { degrade_set_dump(nil) } }
-        let samples = try data.previewSamples(count)
+        // One cursor, one sample after another, so a dumped stream holds whole encodes.
+        let cursor = data.makeCursor()
+        let samples = try (0 ..< count).map { try cursor.previewSample($0) }
         if let out { try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true) }
         let f = config.inFrames
         var biases: [Float] = []

@@ -64,6 +64,18 @@ typedef struct SourceColor {
 // backed), retained for the caller, with its colour description. NULL with source_error on failure.
 CVPixelBufferRef source_frame_pixels(SourceFile *file, int index, SourceColor *color) CF_RETURNS_RETAINED;
 
+// CPU scaling of a decoded picture (FrameScaler.swift). `toLinear` has 16384 entries over 0...1 (nearest), `fromLinear` 65536
+// (interpolated). The region is at least 4 pixels wide, `taps` a multiple of 4 (the extra weights 0).
+// scale_convert: the region x0, y0, w, h of a biplanar 4:2:0 picture (8 bit, or 10 bit at the top of 16) to linear RGB,
+// three planes of w * h. scale_down: those planes scaled vertically to outH rows with `taps` weights per row, the first
+// input row of output row o in first[o] (rows past the edge repeat it). scale_across: the same along the rows, then back
+// through `fromLinear`, written as three planes of outW * rows.
+void scale_convert(const void *luma, size_t lumaStride, const void *chroma, size_t chromaStride, int chromaW, int chromaH,
+                   int deep, const SourceColor *color, const float *toLinear, int x0, int y0, int w, int h, float *planes);
+void scale_down(const float *in, int inW, int inH, float *out, int outH, int taps, const int *first, const float *weights);
+void scale_across(const float *in, int inW, int rows, float *out, int outW, int taps, const int *first, const float *weights,
+                  const float *fromLinear);
+
 // Block QPs of the picture source_frame decoded last: the H.264 luma QP of every 16x16 macroblock,
 // row by row, (width+15)/16 by (height+15)/16 bytes. MPEG-4 and MPEG-1/2 quantiser scales come converted
 // to the H.264 scale, 0..51. -1 with source_error when that picture has none (another codec, or a frame

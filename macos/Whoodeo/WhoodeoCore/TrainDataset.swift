@@ -98,9 +98,22 @@ final class TrainDataset {
     }
 
     /// `count` samples, sample i always from its own seed, so the set is the same in every validation of a run.
-    /// `map` runs as each is read.
-    func previewSamples(_ count: Int, map: (TrainSample) -> TrainSample = { $0 }) throws -> [TrainSample] {
-        try makeCursor().previewSamples(count, map: map)
+    /// Read by `readers` cursors in parallel; `map` runs one at a time as each is read.
+    func previewSamples(_ count: Int, readers: Int, map: (TrainSample) -> TrainSample) throws -> [TrainSample] {
+        let count = max(count, 0)
+        let workers = min(max(readers, 1), max(count, 1))
+        let lock = NSLock()
+        var results = [Result<TrainSample, Error>?](repeating: nil, count: count)
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            let cursor = makeCursor()
+            for index in stride(from: worker, to: count, by: workers) {
+                let result = Result { try cursor.previewSample(index) }
+                lock.lock()
+                results[index] = result.map(map)
+                lock.unlock()
+            }
+        }
+        return try results.map { try $0!.get() }
     }
 
     /// The queue holds two batches per worker, so a few slow samples (a cold seek into an original) do not drain it at once.
@@ -165,7 +178,7 @@ final class TrainDataset {
     }
 }
 
-/// One independent reader: own FFmpeg handles, GPU scaler and degrade context (contexts are not thread-safe).
+/// One independent reader: own FFmpeg handles, scaler and degrade context (contexts are not thread-safe).
 final class TrainCursor {
     private let scanner: SourceScan
     private let pool: SourcePool
@@ -174,11 +187,24 @@ final class TrainCursor {
     private let unknownChance: Float
     private let seed: UInt64
     private var rng: SplitMix64
-    /// Each open VideoToolbox decoder keeps its own pool of 4K pictures in VTDecoderXPCService (about 150 MB), so a
-    /// worker keeps only two files open.
-    private var handles = LRUHandleCache(limit: 2)
+    /// Each open VideoToolbox decoder keeps its own pool of 4K pictures in VTDecoderXPCService (about 150 MB).
+    /// Four open files match the four regions a worker draws from in turn.
+    private var handles: LRUHandleCache
+    /// A worker holds this many regions and takes one sample from each in turn, so a batch is not four cuts of the same shot.
+    private static let slotsPerWorker = 4
+    /// Samples from one region before the slot picks a new source (weighted by frame count, as before).
+    private static let samplesPerRegion = 8
+    /// After a window, the next start is at most this many frames later, so the reader stays sequential.
+    private static let regionGap = 60
+    private struct Slot {
+        var source: TrainingSource?
+        var left = 0
+        var next = -1
+    }
+    private var slots: [Slot]
+    private var turn = 0
     private let context: OpaquePointer
-    private var gpu: GPUScaler?
+    private let scaler = FrameScaler()
 
     init(scanner: SourceScan, pool: SourcePool, degrade: DegradeConfig, config: TrainConfig, unknownChance: Float, seed: UInt64) {
         self.scanner = scanner
@@ -188,6 +214,8 @@ final class TrainCursor {
         self.unknownChance = unknownChance
         self.seed = seed
         self.rng = SplitMix64(seed: seed)
+        self.handles = LRUHandleCache(limit: Self.slotsPerWorker)
+        self.slots = [Slot](repeating: Slot(), count: Self.slotsPerWorker)
         self.context = degrade_new()
     }
 
@@ -204,7 +232,7 @@ final class TrainCursor {
             } catch let failure as SourceFailure {
                 // The file is blocked until it changes; the next draw takes another one.
                 scanner.block(failure.source, failure.error)
-                handles.drop(scanner.root.appendingPathComponent(failure.source.path))
+                drop(failure.source)
                 continue
             }
             lows.append(sample.low)
@@ -214,38 +242,24 @@ final class TrainCursor {
         return (concatenated(lows, axis: 0), concatenated(highs, axis: 0), concatenated(conds, axis: 0))
     }
 
-    func previewSamples(_ count: Int, map: (TrainSample) -> TrainSample = { $0 }) throws -> [TrainSample] {
-        try (0 ..< max(count, 0)).map { index in
-            var own = SplitMix64(seed: seed ^ (UInt64(index + 1) &* 0xD1B54A32D192ED03))
-            while true {
-                do {
-                    return map(try nextSample(rng: &own))
-                } catch let failure as SourceFailure {
-                    scanner.block(failure.source, failure.error)
-                    handles.drop(scanner.root.appendingPathComponent(failure.source.path))
-                }
+    /// Val sample `index`, drawn from its own seed.
+    func previewSample(_ index: Int) throws -> TrainSample {
+        var own = SplitMix64(seed: seed ^ (UInt64(index + 1) &* 0xD1B54A32D192ED03))
+        while true {
+            do {
+                return try nextSample(rng: &own, sequential: false)
+            } catch let failure as SourceFailure {
+                scanner.block(failure.source, failure.error)
+                drop(failure.source)
             }
         }
     }
 
-    private func nextSample(rng: inout SplitMix64) throws -> TrainSample {
-        let source = try pool.pick(rng.next(), skipping: scanner)
-        let handle: SourceHandle
-        do {
-            handle = try handles.open(scanner.root.appendingPathComponent(source.path), label: source.path)
-        } catch {
-            throw SourceFailure(source: source, error: error)
-        }
-        let plan = DegradePlan(recipe: pickRecipe(&rng), sourceFPS: handle.fps, rng: &rng)
+    private func nextSample(rng: inout SplitMix64, sequential: Bool = true) throws -> TrainSample {
+        if sequential { turn = (turn + 1) % Self.slotsPerWorker }
+        let (source, handle, plan, start, pre, length) = try openWindow(rng: &rng, sequential: sequential)
         let radius = config.inFrames / 2
-        let pre = Self.integer(degrade.prerollRange, &rng)
-        let post = Self.integer(degrade.trailRange, &rng)
-        // Low pictures pre + inFrames + post; a stage that changes the rate (`interlace`) makes each of them from
-        // `ratio` target pictures, so the window holds that many more.
-        let lowLength = pre + config.inFrames + post
         let ratio = plan.frameRatio
-        let length = lowLength * ratio
-        let start = Int(rng.next() % UInt64(source.frames - length + 1))
 
         // The target picture: twice a low height drawn log-uniform from `low_height` (even, so both sides of the whole
         // target are multiples of 4), the width in the original's aspect. The original is only ever scaled down.
@@ -280,14 +294,11 @@ final class TrainCursor {
         }
         let fullW = cropW + left + right, fullH = cropH + top + bottom
 
-        // The same window of the original, decoded by VideoToolbox and scaled down to the target on the GPU
-        // (linear light, Lanczos3), picture by picture while the next one decodes.
+        // The same window of the original, decoded by VideoToolbox and scaled down to the target on the CPU
+        // (linear light, Lanczos3), picture by picture.
         let tSource = Date()
-        let targetWindow = GPUScaler.Window(pictureWidth: pictureW, pictureHeight: pictureH, x: ox - left, y: oy - top, width: fullW, height: fullH)
+        let targetWindow = FrameScaler.Window(pictureWidth: pictureW, pictureHeight: pictureH, x: ox - left, y: oy - top, width: fullW, height: fullH)
         var pixels = [Float](repeating: 0, count: length * fullW * fullH * 3)
-        let scaler = try gpu ?? GPUScaler()
-        gpu = scaler
-        try scaler.begin(count: length, width: fullW, height: fullH)
         for i in 0..<length {
             let picture: (pixels: CVPixelBuffer, color: SourceColor)
             do {
@@ -295,9 +306,10 @@ final class TrainCursor {
             } catch {
                 throw SourceFailure(source: source, error: error)
             }
-            try scaler.scale(picture.pixels, color: picture.color, window: targetWindow, index: i)
+            try pixels.withUnsafeMutableBufferPointer {
+                try scaler.scale(picture.pixels, color: picture.color, window: targetWindow, into: $0.baseAddress! + i * fullW * fullH * 3)
+            }
         }
-        try pixels.withUnsafeMutableBufferPointer { try scaler.finish(into: $0.baseAddress!, floats: $0.count) }
         // Low picture k is made from target pictures k · ratio ..< (k + 1) · ratio, its target is the first of them.
         let target = (pre + radius) * ratio
         let highPlanar = pixels.withUnsafeBufferPointer {
@@ -410,6 +422,59 @@ final class TrainCursor {
         values.count == 1 ? values[0] : values[0] + Int(rng.next() % UInt64(values[1] - values[0] + 1))
     }
 
+    /// Opens a source and places the window. Training walks a short stretch of one file per slot; validation
+    /// (`sequential` false) draws each sample independently, so preview i stays bound to its own seed.
+    private func openWindow(rng: inout SplitMix64, sequential: Bool) throws -> (TrainingSource, SourceHandle, DegradePlan, Int, Int, Int) {
+        while true {
+            let source: TrainingSource
+            if sequential, slots[turn].left > 0, let kept = slots[turn].source, !scanner.isBlocked(kept) {
+                source = kept
+            } else {
+                source = try pool.pick(rng.next(), skipping: scanner)
+                if sequential { slots[turn] = Slot(source: source, left: Self.samplesPerRegion, next: -1) }
+            }
+            let handle: SourceHandle
+            do {
+                handle = try handles.open(scanner.root.appendingPathComponent(source.path), label: source.path)
+            } catch {
+                if sequential { slots[turn] = Slot() }
+                throw SourceFailure(source: source, error: error)
+            }
+            let plan = DegradePlan(recipe: pickRecipe(&rng), sourceFPS: handle.fps, rng: &rng)
+            let pre = Self.integer(degrade.prerollRange, &rng)
+            let post = Self.integer(degrade.trailRange, &rng)
+            // Low pictures pre + inFrames + post; a stage that changes the rate (`interlace`) makes each of them from
+            // `ratio` target pictures, so the window holds that many more.
+            let length = (pre + config.inFrames + post) * plan.frameRatio
+            if source.frames < length {
+                if sequential { slots[turn] = Slot() }
+                throw SourceFailure(source: source, error: CLIError("\(source.path): zu kurz für \(length) Bilder"))
+            }
+            let start: Int
+            if !sequential || slots[turn].next < 0 {
+                start = Int(rng.next() % UInt64(source.frames - length + 1))
+            } else {
+                let gap = Int(rng.next() % UInt64(Self.regionGap + 1))
+                let candidate = slots[turn].next + gap
+                if candidate + length > source.frames {
+                    slots[turn] = Slot()
+                    continue
+                }
+                start = candidate
+            }
+            if sequential {
+                slots[turn].left -= 1
+                slots[turn].next = start + length
+            }
+            return (source, handle, plan, start, pre, length)
+        }
+    }
+
+    private func drop(_ source: TrainingSource) {
+        handles.drop(scanner.root.appendingPathComponent(source.path))
+        for i in slots.indices where slots[i].source?.path == source.path { slots[i] = Slot() }
+    }
+
     private func pickRecipe(_ rng: inout SplitMix64) -> DegradeConfig.Recipe {
         let total = degrade.recipes.reduce(0) { $0 + ($1.weight ?? 1) }
         var rest = Double(rng.unit()) * total
@@ -444,6 +509,8 @@ struct SourcePool {
 }
 
 /// Bounded background batch queue. Each worker has its own FFmpeg cache and derived seed.
+/// A worker starts a batch only while queued plus in-progress batches stay below the capacity, so each
+/// batch taken starts exactly one new one and the background load stays even.
 final class TrainPrefetcher: @unchecked Sendable {
     typealias Batch = (low: MLXArray, high: MLXArray, condition: MLXArray)
 
@@ -453,6 +520,7 @@ final class TrainPrefetcher: @unchecked Sendable {
     private var cancelled = false
     private var active = 0
     private var threads: [Thread] = []
+    private var building = 0
 
     init(dataset: TrainDataset, workers: Int, batchSize: Int, capacity: Int, seed: UInt64) {
         self.capacity = max(capacity, 1)
@@ -503,7 +571,7 @@ final class TrainPrefetcher: @unchecked Sendable {
                 lock.unlock()
                 return
             }
-            while items.count >= capacity && !cancelled {
+            while items.count + building >= capacity && !cancelled {
                 lock.wait()
             }
             if cancelled {
@@ -512,6 +580,7 @@ final class TrainPrefetcher: @unchecked Sendable {
                 lock.unlock()
                 return
             }
+            building += 1
             lock.unlock()
             let result: Result<Batch, Error>
             do {
@@ -520,6 +589,7 @@ final class TrainPrefetcher: @unchecked Sendable {
                 result = .failure(error)
             }
             lock.lock()
+            building -= 1
             if cancelled {
                 active -= 1
                 lock.broadcast()
@@ -717,3 +787,4 @@ struct SplitMix64: RandomNumberGenerator {
         Float(next() >> 40) / Float(1 << 24)
     }
 }
+

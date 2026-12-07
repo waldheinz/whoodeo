@@ -1185,7 +1185,8 @@ static int arrive(SourceFile *file, int index) {
         snprintf(file->error, sizeof file->error, "Bild %d fehlt", index);
         return -1;
     }
-    if (file->positioned && index > file->nextIndex && index - file->nextIndex <= 8) {
+    // 100 covers a training window plus the gap of at most 60 frames between samples from one region.
+    if (file->positioned && index > file->nextIndex && index - file->nextIndex <= 100) {
         while (file->nextIndex < index) {
             if (decode_one(file, file->frame) < 0) {
                 file->positioned = 0;

@@ -11,6 +11,8 @@ nonisolated protocol UpscaleNet: AnyObject {
     /// Length of the codec condition vector, 0 when the net has none.
     var conditionSize: Int { get }
     func replaceWeights(_ weights: [String: MLXArray])
+    /// The same net with its weights in `dtype`, e.g. fp16 as the app runs it.
+    func converted(to dtype: DType) -> UpscaleNet
     /// `low` (B, H, W, 3·inFrames) in [0, 1], 4·inFrames for a net with `qp_map` (QP planes after the color). `z` is the normalized latent in fp32 when the net has one
     /// and `latent` is set; `rgb` is (B·outFrames, 2H, 2W, 3) in fp32, unclipped, when `pixels` is set.
     /// The outputs of one window follow each other in the batch axis.
@@ -179,6 +181,10 @@ nonisolated final class SimpleSR: UpscaleNet {
     func replaceWeights(_ weights: [String: MLXArray]) {
         p = weights
         compiledPredict = [:]
+    }
+
+    func converted(to dtype: DType) -> UpscaleNet {
+        SimpleSR(config: config, weights: p, dtype: dtype)
     }
 
     /// 3×3 or 1×1 conv (size from the weight), same padding.

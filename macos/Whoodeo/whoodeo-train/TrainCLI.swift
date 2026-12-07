@@ -29,6 +29,7 @@ enum TrainCLI {
           val-preview <ckpt-id> [--val-count <n>]  Val-Bilder für einen Checkpoint schreiben
           lr-find [Optionen]              Lernraten-Sweep, ohne Lauf und ohne Checkpoints
           qp-check --degrade <datei> [--count n] [--plans n] [--recipe a,b] [--dump-encode <datei>] [--out <ordner>]  degradierte Trainings-Crops als PNG ansehen; --plans zeichnet nur die Werte, --recipe filtert, --dump-encode schreibt den Elementarstrom
+          loader-bench --degrade <datei> [--workers n] [--seconds n] [--seed n]  Loader-Durchsatz: liest und degradiert wie im Training, ohne zu lernen, und schreibt Samples/s und Latenzen
           run delete <run-id|name> --yes   Lauf, seine Checkpoints und Dateien löschen
           status                           wie tree
           help                             diese Hilfe
@@ -159,6 +160,8 @@ enum TrainCLI {
             try lrFind(rest)
         case "qp-check":
             try TrainQPCheck.run(rest)
+        case "loader-bench":
+            try LoaderBench.run(rest)
         case "run":
             try runCommand(rest)
         case "-h", "--help", "help":
@@ -413,13 +416,13 @@ enum TrainCLI {
         valConfig.cropSize = nil
         if let countOverride { valConfig.valCount = countOverride }
         let data = try TrainDataset(scanner: db.sourceScan(), split: "val", config: valConfig, seed: config.seed, runName: run.name)
-        let frames = try ValPreview.frames(data: data, count: valConfig.valCount)
+        let frames = ValPreview.Frames(data: data, count: valConfig.valCount)
         let scores = try ValPreview.run(
             runName: run.name, step: checkpoint.step, model: model, vae: vae, frames: frames, lossFn: lossFn
-        )
+        ) ?? [:]
         fputs(
             String(format: "val  loss %.4f  psnr %.2f  ssim %.4f  %d Bilder unter Models/%@/val/step-%06d\n",
-                   scores["total"] ?? 0, scores["psnr"] ?? 0, scores["ssim"] ?? 0, frames.count, run.name, checkpoint.step),
+                   scores["total"] ?? 0, scores["psnr"] ?? 0, scores["ssim"] ?? 0, try frames.samples().count, run.name, checkpoint.step),
             stdout
         )
     }

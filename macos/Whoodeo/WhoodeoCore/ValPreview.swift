@@ -5,24 +5,22 @@ import MLX
 import UniformTypeIdentifiers
 
 
-/// Wall-clock breakdown of one validation, in seconds. Decode is filled while the frames are loaded.
+/// Wall-clock breakdown of one validation, in seconds. The decode counters are summed by every cursor
+/// (training workers too) and read by `loader-bench`.
 enum ValClock {
     nonisolated(unsafe) static var decodeSource = 0.0
     nonisolated(unsafe) static var degrade = 0.0
     nonisolated(unsafe) static var preprocess = 0.0
-    nonisolated(unsafe) static var loadWall = 0.0
     nonisolated(unsafe) static var forward = 0.0
     nonisolated(unsafe) static var loss = 0.0
     nonisolated(unsafe) static var oklab = 0.0
     nonisolated(unsafe) static var vgg = 0.0
     nonisolated(unsafe) static var images = 0.0
-    nonisolated(unsafe) static var cache = 0.0
 
     static func reset() {
         decodeSource = 0
         degrade = 0
         preprocess = 0
-        loadWall = 0
         resetCompute()
     }
 
@@ -32,17 +30,12 @@ enum ValClock {
         oklab = 0
         vgg = 0
         images = 0
-        cache = 0
     }
 
     static func log(samples: Int, wall: Double) {
         func t(_ value: Double) -> String { String(format: "%.2f", value) }
-        var line = "val zeit \(t(wall))s  \(samples) Samples"
-        if loadWall > 0 || decodeSource + degrade + preprocess > 0 {
-            line += "  laden \(t(loadWall))s (quelle \(t(decodeSource)) degradieren \(t(degrade)) vorverarb \(t(preprocess)))"
-        }
-        line += "  forward \(t(forward))s  loss \(t(loss))s (oklab/ms-ssim \(t(oklab)) vgg \(t(vgg)))  bilder \(t(images))s"
-        if cache > 0 { line += "  cache \(t(cache))s" }
+        let line = "val zeit \(t(wall))s  \(samples) Samples"
+            + "  forward \(t(forward))s  loss \(t(loss))s (oklab/ms-ssim \(t(oklab)) vgg \(t(vgg)))  bilder \(t(images))s"
         fputs(line + "\n", stderr)
     }
 }
@@ -166,50 +159,96 @@ enum ValPreview {
         return Page(meta: meta, folder: folder)
     }
 
-    /// Fixed whole frames, kept between validations as fp16.
+    /// Fixed whole frames, kept between validations as fp16. Reading starts in the background when the
+    /// frames are made, so it runs alongside training; `samples()` waits for it. The background thread only
+    /// builds the arrays; the first `samples()` evaluates them on the caller's thread.
     final class Frames: @unchecked Sendable {
-        fileprivate let samples: [TrainSample]
-        fileprivate init(samples: [TrainSample]) { self.samples = samples }
-        var count: Int { samples.count }
-    }
+        /// Parallel cursors: each holds decoders and full-size buffers of an original, about 2 GB.
+        private static let readers = 4
+        private let lock = NSCondition()
+        private var read: Result<[TrainSample], Error>?
+        private var ready = false
 
-    static func frames(data: TrainDataset, count: Int) throws -> Frames {
-        ValClock.reset()
-        let t0 = Date()
-        let loaded = try data.previewSamples(count) { sample in
-            var small = sample
-            small.low = sample.low.asType(.float16)
-            small.high = sample.high.asType(.float16)
-            eval(small.low, small.high)
-            return small
+        init(data: TrainDataset, count: Int) {
+            let thread = Thread { [self] in
+                let t0 = Date()
+                let result = Result {
+                    try data.previewSamples(count, readers: Self.readers) { sample in
+                        var small = sample
+                        small.low = sample.low.asType(.float16)
+                        small.high = sample.high.asType(.float16)
+                        return small
+                    }
+                }
+                fputs(String(format: "val: %d Bilder gelesen in %.1fs\n", count, Date().timeIntervalSince(t0)), stderr)
+                lock.lock()
+                read = result
+                lock.broadcast()
+                lock.unlock()
+            }
+            thread.name = "whoodeo.val-frames"
+            thread.qualityOfService = .userInitiated
+            thread.start()
         }
-        ValClock.loadWall = Date().timeIntervalSince(t0)
-        return Frames(samples: loaded)
+
+        func samples() throws -> [TrainSample] {
+            lock.lock()
+            defer { lock.unlock() }
+            while read == nil { lock.wait() }
+            let samples = try read!.get()
+            if !ready {
+                eval(samples.flatMap { [$0.low, $0.high] })
+                ready = true
+            }
+            return samples
+        }
     }
 
     /// Scores every val frame, writes all of their pictures, and returns the mean loss, PSNR and SSIM.
     /// Input and targets are written once; predictions of this step go to the step folder. PNG encoding
     /// runs in the background alongside the next forward, so it does not sit on the training step.
+    /// The net runs in fp16, as in the app. Every frame has its own size, so no buffer of one frame fits the
+    /// next: the MLX cache is emptied before the first and after each frame, and memory stays at one frame.
+    /// The first `fp32Check` frames also run once in fp32, one after the other: `fp16_psnr` (PSNR of the fp16 picture
+    /// against the fp32 one), `fp16_maxdiff` (largest pixel difference, in steps of 1/255) and `fp16_dpsnr` (PSNR
+    /// against the original, fp16 minus fp32), each the mean over those frames. They show whether the two drift apart.
+    /// `stop` is asked before each frame; when it says yes, the step folder is removed and the result is nil.
     static func run(
         runName: String, step: Int, model: UpscaleNet, vae: MLXVAEEncoder,
-        frames: Frames, lossFn: TrainLoss
-    ) throws -> [String: Float] {
+        frames: Frames, lossFn: TrainLoss, stop: () throws -> Bool = { false }
+    ) throws -> [String: Float]? {
+        let samples = try frames.samples()
         let folder = directory(runName: runName, step: step)
         let shared = folder.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         ValClock.resetCompute()
         let wall0 = Date()
+        let net = model.converted(to: .float16)
+        let reference = model.converted(to: .float32)
+        Memory.clearCache()
         let writer = PNGWriter()
         var rows: [Sample] = []
         var sums: [String: Float] = [:]
         var psnrSum: Float = 0
         var ssimSum: Float = 0
         var biasSum: Float = 0
-        for (index, sample) in frames.samples.enumerated() {
+        var drift: [String: Float] = [:]
+        for (index, sample) in samples.enumerated() {
+            if try stop() {
+                try writer.finish()
+                try removeIfSafe(folder)
+                fputs("val abgebrochen bei Bild \(index + 1)\n", stderr)
+                return nil
+            }
             let (row, scalars, psnr, ssim) = try evaluate(
-                sample, index: index, model: model, vae: vae, lossFn: lossFn,
+                sample, index: index, model: net, vae: vae, lossFn: lossFn,
                 folder: folder, shared: shared, writer: writer
             )
+            Memory.clearCache()
+            if index < fp32Check {
+                for (name, value) in try fp16Drift(sample, fp16: net, fp32: reference) { drift[name, default: 0] += value }
+                Memory.clearCache()
+            }
             rows.append(row)
             for (name, value) in scalars { sums[name, default: 0] += value }
             psnrSum += psnr
@@ -219,15 +258,14 @@ enum ValPreview {
         let tImages = Date()
         try writer.finish()
         ValClock.images += Date().timeIntervalSince(tImages)
-        let tCache = Date()
-        Memory.clearCache()
-        ValClock.cache += Date().timeIntervalSince(tCache)
         let wall = Date().timeIntervalSince(wall0)
         let seen = Float(max(rows.count, 1))
         var mean = Dictionary(uniqueKeysWithValues: sums.map { ($0.key, $0.value / seen) })
         mean["psnr"] = psnrSum / seen
         mean["ssim"] = ssimSum / seen
         mean["bias"] = biasSum / seen
+        let checked = Float(max(min(fp32Check, rows.count), 1))
+        for (name, value) in drift { mean[name] = value / checked }
         try JSONEncoder().encode(Meta(step: step, run: runName, samples: rows))
             .write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
         fputs("val-bilder \(runName)/val/step-\(String(format: "%06d", step))  \(rows.count) Samples\n", stderr)
@@ -250,6 +288,31 @@ enum ValPreview {
         try removeIfSafe(root(runName: runName))
     }
 
+
+    /// Frames of every validation that are also run in fp32.
+    private static let fp32Check = 4
+
+    /// Distance between the fp16 and the fp32 picture of one frame, see `run`.
+    private static func fp16Drift(_ sample: TrainSample, fp16: UpscaleNet, fp32: UpscaleNet) throws -> [String: Float] {
+        let low = sample.low.asType(.float32)
+        let high = sample.high.asType(.float32)
+        func picture(_ net: UpscaleNet) throws -> MLXArray {
+            guard let rgb = net.forward(low, condition: sample.condition, latent: false, pixels: true).rgb else {
+                throw CLIError("Val-Vergleich: kein Ausgabebild")
+            }
+            let clipped = clip(rgb, min: Float(0), max: Float(1))
+            eval(clipped)
+            return clipped
+        }
+        let half = try picture(fp16)
+        let full = try picture(fp32)
+        let maxDiff = (abs(half - full).max() * 255).item(Float.self)
+        return [
+            "fp16_psnr": TrainLoss.psnr(half, full),
+            "fp16_maxdiff": maxDiff,
+            "fp16_dpsnr": TrainLoss.psnr(half, high) - TrainLoss.psnr(full, high),
+        ]
+    }
 
     /// One sample: loss and scores, then queue the pictures for background PNG encoding.
     private static func evaluate(
@@ -288,12 +351,15 @@ enum ValPreview {
             ) else { throw CLIError("Val-Bild \(index) lässt sich nicht schreiben") }
             writer.save(image, to: shared.appendingPathComponent(lowName))
         }
+        // One output: the score of the loss term above. Two: each picture on its own.
         var psnr: [Double?] = [], ssim: [Double?] = []
         for output in 0..<outputs {
             let p = pred[output ..< output + 1, 0..., 0..., 0...]
             let t = high[output ..< output + 1, 0..., 0..., 0...]
             psnr.append(Double(TrainLoss.psnr(p, t)))
-            ssim.append(Double(1 - lossFn.msSSIMLoss(lossFn.oklabFull(p), lossFn.oklabFull(t)).item(Float.self)))
+            ssim.append(outputs == 1
+                ? Double(ssimAll)
+                : Double(1 - lossFn.msSSIMLoss(lossFn.oklabFull(p), lossFn.oklabFull(t)).item(Float.self)))
             let tag = output == 0 ? "" : "-b"
             guard let predImage = imageNHWC(p.asArray(Float.self), width: highW, height: highH) else {
                 throw CLIError("Val-Bild \(index) lässt sich nicht schreiben")
