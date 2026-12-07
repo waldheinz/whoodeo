@@ -19,15 +19,15 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// The condition vector (`FilmCondition`): codec slots, the slot of every control (`value / maximum`, clamped),
-    /// and the size of the whole low picture.
+    /// The condition vector (`FilmCondition`): codec slots, the slot of every control (`FilmControl.slotValue` of its
+    /// physical value; a missing control is neutral) and the size of the whole low picture.
     func vector(controls: [FilmControl: Float], lowHeight: Int) -> [Float] {
         var values = [Float](repeating: 0, count: FilmCondition.size)
         if let index = Self.slots.firstIndex(of: self) {
             values[index] = 1
         }
         for (control, value) in controls {
-            values[control.slot] = min(max(value, 0), control.maximum) / control.maximum
+            values[control.slot] = control.slotValue(value)
         }
         values[FilmCondition.heightSlot] = FilmCondition.height(lowHeight)
         return values
@@ -51,71 +51,135 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// The FiLM condition vector of a net: 3 codec slots (h264, mpeg4, mpeg2; all zero is unknown), sharpness, halo,
-/// and the height of the whole low picture as log2(height / 416). 416 is the middle of the trained 240...720 on the log
-/// scale, so the value stays within about ±0.8 there. A net with a condition takes exactly this vector.
+/// The FiLM condition vector of a net: 3 codec slots (h264, mpeg4, mpeg2; all zero is unknown), the three blur controls
+/// (`FilmControl`: sharpness, shape, boost; each 0 when neutral) and the height of the whole low picture as
+/// log2(height / 416). 416 is the middle of the trained 240...720 on the log scale, so the value stays within about
+/// ±0.8 there. A net with a condition takes exactly this vector.
 nonisolated enum FilmCondition {
-    static let size = 6
-    static let heightSlot = 5
+    static let size = 7
+    static let heightSlot = 6
     static let heightCenter: Float = 416
 
     static func height(_ lowHeight: Int) -> Float { log2(Float(max(lowHeight, 1)) / heightCenter) }
 
-    /// Refuses a package whose condition vector is not this one (an older net without the size input).
+    /// Refuses a package whose condition vector is not this one.
     static func require(_ size: Int?) throws {
         guard let size, size > 0, size != Self.size else { return }
-        throw CLIError("Dieses Modell kennt die Bildgröße als Eingang nicht (\(size) statt \(Self.size) Bedingungswerte) und lässt sich nicht mehr laden.")
+        throw CLIError("Dieses Modell hat einen anderen Bedingungsvektor (\(size) statt \(Self.size) Werte) und lässt sich nicht mehr laden.")
     }
 }
 
-/// A FiLM input behind the codec slots that the app sets with a slider. In training the degradation draws its
-/// physical value (`DegradePlan.controls`); the app stores and tags the slider position, and `setCondition`
-/// turns that into the physical value the net was trained with.
+/// A FiLM input behind the codec slots that the app sets with a slider. They describe the blur stage of the degradation,
+/// whose MTF is exp(−(f/fc)^p) · (1 + a·(1 − exp(−(f/fb)²))) with fb = f50 / 2 (`degrade_blur`). `b` is the peak of that
+/// MTF above 1; a is found from (sigma, p, b) by bisection. In training the
+/// degradation draws the physical values (`DegradePlan.controls`); the app stores and tags the slider position, and
+/// `setCondition` turns that into the physical value the net was trained with.
 nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
-    /// How much blur the low got (Gaussian sigma in half-size pixels), the net undoes that much: sharpens.
-    /// The slider is 0...1 in 0.05 steps (21 values); the net sees sigma = maximum · r².
+    /// Sigma of the blur (the Gaussian sigma with the same MTF50, in half-size pixels): the net sharpens that much.
+    /// Slider 0...1 in 0.05 steps, sigma = 1.6 · r².
     case sharpness
-    /// How much edge enhancement the low got (unsharp mask amount), the net takes its halos out.
-    case halo
+    /// Shape p of the MTF: 2 is Gaussian, more is a steeper cut with ringing. Slider −1...1 in 0.1 steps, 0 is the
+    /// neutral p 2.75, the ends are 1.5 and 8 (log scale).
+    case shape
+    /// Boost b: the MTF peak above 1 (max M(f) − 1, edge enhancement); the net takes it out. Slider 0...0.2 in 0.01 steps,
+    /// the value is b itself.
+    case boost
 
     var id: String { rawValue }
 
     /// The controls of a config's `controls` list; unknown names are dropped.
     static func named(_ names: [String]?) -> [FilmControl] { (names ?? []).compactMap(FilmControl.init(rawValue:)) }
 
-    var slot: Int { self == .sharpness ? 3 : 4 }
-    /// Value at slot value 1; more is clamped.
-    var maximum: Float { self == .sharpness ? 2 : 0.75 }
-    /// Upper end of the slider. Sharpness is 0...1 (quadratic mapping to sigma); halo is 0...maximum (linear).
-    var sliderEnd: Float { self == .sharpness ? 1 : maximum }
-    var title: String { self == .sharpness ? "Schärfe" : "Halo entfernen" }
-    var shortTitle: String { self == .sharpness ? "Schärfe" : "Halo" }
-    /// Letter of the frame cache suffix: `s7` is slider 0.7 (for sharpness, sigma 0.98).
-    var letter: String { self == .sharpness ? "s" : "h" }
+    var slot: Int {
+        switch self {
+        case .sharpness: 3
+        case .shape: 4
+        case .boost: 5
+        }
+    }
 
-    /// The slider moves in these steps, so a control has few values and all of them can be computed ahead.
-    static let step: Float = 0.05
+    /// Physical range the net is trained on; recipes must stay inside, more is clamped.
+    var range: ClosedRange<Float> {
+        switch self {
+        case .sharpness: 0...1.6
+        case .shape: 1.5...8
+        case .boost: 0...0.2
+        }
+    }
 
-    /// Every position of the slider, from 0 to `sliderEnd`.
-    var grid: [Float] { (0...Int((sliderEnd / Self.step).rounded())).map { Float($0) * Self.step } }
+    /// The physical value of a neutral slider (0).
+    var neutral: Float { self == .shape ? Self.neutralShape : 0 }
+    static let neutralShape: Float = 2.75
+
+    /// Slot value of a physical value: sigma / 1.6, ln(p / 2.75), b / 0.2. Neutral is 0.
+    func slotValue(_ physical: Float) -> Float {
+        let v = min(max(physical, range.lowerBound), range.upperBound)
+        switch self {
+        case .sharpness, .boost: return v / range.upperBound
+        case .shape: return log(v / Self.neutralShape)
+        }
+    }
+
+    /// The physical value behind a slot value (inverse of `slotValue`).
+    func physical(slot value: Float) -> Float {
+        self == .shape ? Self.neutralShape * exp(value) : value * range.upperBound
+    }
+
+    var sliderStart: Float { self == .shape ? -1 : 0 }
+    var sliderEnd: Float { self == .boost ? range.upperBound : 1 }
+    /// The slider moves in these steps, so a control has few values (21) and all of them can be computed ahead.
+    var step: Float { self == .shape ? 0.1 : self == .boost ? 0.01 : 0.05 }
+    var title: String {
+        switch self {
+        case .sharpness: "Schärfe"
+        case .shape: "Form"
+        case .boost: "Anhebung"
+        }
+    }
+    var shortTitle: String { title }
+    /// Letter of the frame cache suffix: `s7` is sharpness slider 0.7, `fm3` shape slider −0.3.
+    var letter: String {
+        switch self {
+        case .sharpness: "s"
+        case .shape: "f"
+        case .boost: "a"
+        }
+    }
+
+    /// Every position of the slider, from `sliderStart` to `sliderEnd`.
+    var grid: [Float] {
+        let n = Int(((sliderEnd - sliderStart) / step).rounded())
+        return (0...n).map { sliderStart + Float($0) * step }
+    }
 
     /// The nearest slider position on the grid.
     func snap(_ value: Float) -> Float {
-        Float(min(max((value / Self.step).rounded(), 0), (sliderEnd / Self.step).rounded())) * Self.step
+        let n = ((sliderEnd - sliderStart) / step).rounded()
+        let k = min(max(((value - sliderStart) / step).rounded(), 0), n)
+        let snapped = sliderStart + k * step
+        return abs(snapped) < step / 2 ? 0 : snapped
     }
 
-    /// Physical value the net was trained with: blur sigma or sharpen amount.
+    /// Physical value the net was trained with for a slider position.
     func physical(slider t: Float) -> Float {
-        let s = min(max(t, 0), sliderEnd)
-        return self == .sharpness ? maximum * s * s : s
+        let s = min(max(t, sliderStart), sliderEnd)
+        switch self {
+        case .sharpness: return range.upperBound * s * s
+        case .shape:
+            let end = s < 0 ? range.lowerBound : range.upperBound
+            return Self.neutralShape * pow(end / Self.neutralShape, abs(s))
+        case .boost: return s
+        }
     }
 
     var help: String {
         switch self {
         case .sharpness:
-            "Wie viel das Modell schärfen soll. 0 entfernt nur Kompressionsartefakte, höhere Werte machen das Bild zusätzlich schärfer. Die Skala ist quadratisch: bei 1 ist das Weichzeichner-Sigma 2 Pixel, bei 0,5 ist es 0,5. Beim Anfassen werden alle 21 Stufen für das aktuelle Bild vorberechnet, danach ist der Regler live."
-        case .halo:
-            "Wie stark das Modell Kantenanhebung (dunkle und helle Säume an Kanten durch Nachschärfen) herausnehmen soll. 0 lässt sie, höhere Werte entfernen mehr. Beim Anfassen werden alle Stufen für das aktuelle Bild vorberechnet, danach ist der Regler live."
+            "Wie viel Unschärfe das Modell herausrechnen soll. 0 entfernt nur Kompressionsartefakte, höhere Werte machen das Bild zusätzlich schärfer. Die Skala ist quadratisch: bei 1 ist das Unschärfe-Sigma 1,6 Pixel, bei 0,5 ist es 0,4. Beim Anfassen werden alle 21 Stufen für das aktuelle Bild vorberechnet, danach ist der Regler live."
+        case .shape:
+            "Form der Unschärfe. 0 ist die übliche Form (p 2,75), links weicher auslaufend (bis p 1,5), rechts ein steiler Abfall mit leichtem Nachschwingen an Kanten (bis p 8). Wirkt nur zusammen mit Schärfe über 0. Beim Anfassen werden alle Stufen für das aktuelle Bild vorberechnet."
+        case .boost:
+            "Wie stark das Modell eine Kantenanhebung (Nachschärfen, helle und dunkle Säume an Kanten) herausnehmen soll. 0 lässt sie, der Wert ist die Spitze der MTF über 1 (bei 0,2 also MTF 1,2). Wirkt nur zusammen mit Schärfe über 0. Beim Anfassen werden alle 21 Stufen für das aktuelle Bild vorberechnet."
         }
     }
 }

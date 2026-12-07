@@ -82,11 +82,14 @@
             <property name="zoom" code="Wzmg" type="real" access="rw" description="Vergrößerung des Bildes, 1 ist 100 %. Setzen wirkt wie der Zoom-Regler.">
                 <cocoa key="scriptZoom"/>
             </property>
-            <property name="sharpness" code="Wshp" type="real" access="rw" description="Regler Schärfe des gezeigten Films, 0 bis 1 in Schritten von 0,05. Die Skala ist quadratisch: der Wert r ist die Reglerstellung, das Weichzeichner-Sigma ist 2 · r² (bei 1 also 2 Pixel). Wie der Regler im Fenster: Der Film wird zum Entwurf, bis die Einstellungen angewendet sind, die Werte des Bildes werden vorberechnet.">
+            <property name="sharpness" code="Wshp" type="real" access="rw" description="Regler Schärfe des gezeigten Films, 0 bis 1 in Schritten von 0,05. Die Skala ist quadratisch: der Wert r ist die Reglerstellung, das Unschärfe-Sigma ist 1,6 · r² (bei 1 also 1,6 Pixel). Wie der Regler im Fenster: Der Film wird zum Entwurf, bis die Einstellungen angewendet sind, die Werte des Bildes werden vorberechnet.">
                 <cocoa key="scriptSharpness"/>
             </property>
-            <property name="halo" code="Whal" type="real" access="rw" description="Regler Halo entfernen des gezeigten Films, 0 bis 0,75 in Schritten von 0,05. Wirkt wie die Schärfe.">
-                <cocoa key="scriptHalo"/>
+            <property name="shape" code="Wshf" type="real" access="rw" description="Regler Form des gezeigten Films, −1 bis 1 in Schritten von 0,1. 0 ist p 2,75, −1 ist p 1,5 (weicher Auslauf), 1 ist p 8 (steiler Abfall mit Nachschwingen). Wirkt wie die Schärfe.">
+                <cocoa key="scriptShape"/>
+            </property>
+            <property name="boost" code="Wbst" type="real" access="rw" description="Regler Anhebung des gezeigten Films, 0 bis 0,2 in Schritten von 0,01; der Wert ist die Spitze der MTF über 1 (bei 0,2 also MTF 1,2). Wirkt wie die Schärfe.">
+                <cocoa key="scriptBoost"/>
             </property>
             <property name="status" code="Wsta" type="text" access="r" description="Untertitel des Fensters.">
                 <cocoa key="scriptStatus"/>

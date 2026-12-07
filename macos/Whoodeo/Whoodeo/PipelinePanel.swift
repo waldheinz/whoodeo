@@ -260,7 +260,7 @@ private struct ControlSlider: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            Slider(value: $draft, in: 0...Double(control.sliderEnd), step: Double(FilmControl.step)) { editing in
+            Slider(value: $draft, in: Double(control.sliderStart)...Double(control.sliderEnd), step: Double(control.step)) { editing in
                 dragging = editing
                 if editing { session.beginPreload(control) }
             }

@@ -121,11 +121,10 @@ const char *degrade_error(const DegradeContext *context);
 
 // Scales one picture with swscale (the same as ffmpeg's scale filter), via 16-bit planar RGB.
 int degrade_scale(DegradeContext *context, const float *src, int width, int height, float *dst, int dstWidth, int dstHeight, int filter);
-// Separable Gaussian blur in place, edges clamped.
-void degrade_blur(float *rgb, int width, int height, float sigma);
-// Unsharp mask on luma in place, out = in + amount * (in - gauss(in, radius)), added to all channels and clipped to 0..1:
-// the edge enhancement of DVD and TV masters, with dark and bright halos along edges.
-void degrade_sharpen(float *rgb, int width, int height, float radius, float amount);
+// Separable blur of `count` consecutive pictures in place, edges clamped, clipped to 0..1. Its MTF per axis is exp(-(f/fc)^p) * (1 + a * (1 - exp(-(f/fb)^2))):
+// `sigma` is the Gaussian sigma with the same MTF50 (p 2 and a 0 is a Gaussian), `p` the shape (more is a steeper cut with
+// ringing), `b` the peak of the MTF above 1 (max M(f) - 1); a is found from (sigma, p, b) by bisection, fb is half the MTF50 frequency.
+void degrade_blur(float *rgb, int count, int width, int height, float sigma, float p, float b);
 // Yadif deinterlacing: `count` (even) pictures are woven pairwise into interlaced pictures (the first of a pair is the top
 // field) and deinterlaced with libavfilter's yadif (mode 0, tff) on 4:2:0. Writes count / 2 pictures to `out`: picture k
 // is made from the input pictures 2k and 2k + 1 and its target is input picture 2k. See `DegradeConfig` for the rate.

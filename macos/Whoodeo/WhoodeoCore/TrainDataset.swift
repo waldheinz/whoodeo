@@ -9,7 +9,7 @@ struct TrainSampleMeta: Sendable {
     var frame: Int
     /// Height of the whole low picture the sample was cut from (the FiLM size input).
     var lowHeight: Int
-    /// Recipe and drawn values, e.g. `x264-blur · bicubic · blur 0.81 · crf 21.4 · gop 37 bf 3`.
+    /// Recipe and drawn values, e.g. `x264 · bicubic · blur 0.81 p 2.90 b 0.050 · crf 21.4 · gop 37 bf 3`.
     var degrade: String
     var codec: SourceCodec
     /// What the net was told besides the codec and the size, see `DegradePlan.controls`.
@@ -322,13 +322,9 @@ final class TrainCursor {
         var count = length
         for step in plan.steps {
             switch step {
-            case .blur(let sigma):
+            case .blur(let sigma, let p, let b):
                 pixels.withUnsafeMutableBufferPointer { buffer in
-                    for i in 0..<count { degrade_blur(buffer.baseAddress! + i * w * h * 3, Int32(w), Int32(h), sigma) }
-                }
-            case .sharpen(let radius, let amount):
-                pixels.withUnsafeMutableBufferPointer { buffer in
-                    for i in 0..<count { degrade_sharpen(buffer.baseAddress! + i * w * h * 3, Int32(w), Int32(h), radius, amount) }
+                    degrade_blur(buffer.baseAddress!, Int32(count), Int32(w), Int32(h), sigma, p, b)
                 }
             case .noise(let sigma):
                 let noiseSeed = rng.next()

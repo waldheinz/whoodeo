@@ -13,15 +13,16 @@ nonisolated struct InferenceSettings: Equatable, Sendable {
     /// Cache name suffix of this setting's archive, before the preprocessing: the inputs that change the pictures.
     var cacheTag: String? { Self.cacheTag(codec: codec, controls: controls) }
 
-    /// `h264`, `h264-s7` for sharpness slider 0.7 (sigma 0.98), `h264-s7-h5` with halo 0.5 too. A control at 0
-    /// adds nothing. The tag encodes the slider position, not the sigma: the sharpness slider is quadratic
-    /// (`sigma = 2 · r²`). A value that is not a multiple of 0.1 (the slider steps by 0.05) is written in
-    /// hundredths behind a `c`: `s5` is 0.5, `sc15` is 0.15.
+    /// `h264`, `h264-s7` for sharpness slider 0.7 (sigma 0.78), `h264-s7-fm3-ac15` with shape slider −0.3 and boost
+    /// 0.15 too. A control at 0 adds nothing. The tag encodes the slider position, not the physical value. A value
+    /// that is not a multiple of 0.1 is written in hundredths behind a `c` (`sc15` is 0.15, `ac15` is boost 0.15), a negative one gets an `m`.
     static func cacheTag(codec: SourceCodec?, controls: [FilmControl: Float]) -> String? {
         let levels = FilmControl.allCases.compactMap { control -> String? in
             let hundredths = Int(((controls[control] ?? 0) * 100).rounded())
-            guard hundredths > 0 else { return nil }
-            return hundredths % 10 == 0 ? "\(control.letter)\(hundredths / 10)" : "\(control.letter)c\(hundredths)"
+            guard hundredths != 0 else { return nil }
+            let sign = hundredths < 0 ? "m" : ""
+            let size = abs(hundredths)
+            return size % 10 == 0 ? "\(control.letter)\(sign)\(size / 10)" : "\(control.letter)\(sign)c\(size)"
         }
         let parts = [codec?.cacheTag].compactMap { $0 } + levels
         return parts.isEmpty ? nil : parts.joined(separator: "-")
@@ -32,7 +33,7 @@ nonisolated struct InferenceSettings: Equatable, Sendable {
         var text = title
         if let codec { text += " · \(codec.title)" }
         for control in FilmControl.allCases {
-            if let value = controls[control], value > 0 { text += String(format: " · %@ %.2f", control.title, value) }
+            if let value = controls[control], value != 0 { text += String(format: " · %@ %.2f", control.title, value) }
         }
         return text
     }

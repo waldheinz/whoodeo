@@ -157,7 +157,7 @@ nonisolated final class Predictor {
     }
 
     /// `controls` are the app's slider positions (`FilmControl.grid`). They are turned into the physical
-    /// values the net was trained with (sharpness: sigma = maximum · r²; halo: the amount, linear).
+    /// values the net was trained with (`FilmControl.physical(slider:)`).
     /// Controls the net was not trained with are ignored.
     func setCondition(_ codec: SourceCodec, controls: [FilmControl: Float]) {
         guard info.takesCondition else {

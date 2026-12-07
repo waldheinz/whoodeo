@@ -42,7 +42,7 @@ nonisolated func loadUpscaleNet(url: URL) throws -> UpscaleNet {
 /// bilinearly upscaled center frame for each. With 2 outputs the net yields both fields of a blend.
 /// A size that does not divide by 2^levels is edge-padded and the output cropped back.
 /// With `qp_map` the extractor of each frame gets a fourth input plane: the frame's block QPs (QP/51).
-/// With `condition_size` the condition vector (codec one-hot, sharpness) goes through a small MLP (`film.inner`, SiLU, `film.outer`) to a gamma and
+/// With `condition_size` the condition vector (codec one-hot, blur controls, height) goes through a small MLP (`film.inner`, SiLU, `film.middle`, SiLU, `film.outer`) to a gamma and
 /// beta per channel of every residual block (extractor, U-Net levels, full size) and each block's output becomes
 /// x·(1 + gamma) + beta, as in latent_up. `film.outer` starts at zero, so FiLM is the identity at first.
 /// Without levels and extractor this is exactly the original early-fusion net.
@@ -165,6 +165,7 @@ nonisolated final class SimpleSR: UpscaleNet {
         TrainModel.addConv("tail", out: (c.out_frames ?? 1) * 3 * scale * scale, inCh: c.channels, into: &w, zero: true)
         if let size = c.condition_size, size > 0 {
             TrainModel.addLinear("film.inner", out: TrainModel.filmHidden, inCh: size, into: &w, zero: false)
+            TrainModel.addLinear("film.middle", out: TrainModel.filmHidden, inCh: TrainModel.filmHidden, into: &w, zero: false)
             TrainModel.addLinear("film.outer", out: 2 * filmWidths(c).reduce(0, +), inCh: TrainModel.filmHidden, into: &w, zero: true)
         }
         return w
@@ -204,9 +205,11 @@ nonisolated final class SimpleSR: UpscaleNet {
     /// (gamma, beta) per residual block, each (B, 1, 1, width), from the codec vector (B, condition_size).
     private func film(_ condition: MLXArray) -> [(MLXArray, MLXArray)] {
         guard let innerW = p["film.inner.weight"], let innerB = p["film.inner.bias"],
+              let middleW = p["film.middle.weight"], let middleB = p["film.middle.bias"],
               let outerW = p["film.outer.weight"], let outerB = p["film.outer.bias"]
         else { fatalError("SimpleSR: film fehlt") }
-        let hidden = silu(matmul(condition.asType(dtype), innerW.T) + innerB)
+        let first = silu(matmul(condition.asType(dtype), innerW.T) + innerB)
+        let hidden = silu(matmul(first, middleW.T) + middleB)
         let out = matmul(hidden, outerW.T) + outerB
         let b = condition.dim(0)
         var pairs: [(MLXArray, MLXArray)] = []

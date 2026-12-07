@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Training degradation on small windows: scaling, blur, sharpening (halos), interlacing and noise on planar float RGB, then a real encode and
+// Training degradation on small windows: scaling, blur (with shape and edge boost), interlacing and noise on planar float RGB, then a real encode and
 // decode. Every context belongs to one loader thread.
 
 struct DegradeContext {
@@ -133,18 +133,68 @@ int degrade_scale(DegradeContext *context, const float *src, int width, int heig
     return 0;
 }
 
-// Gaussian kernel of `sigma`, 2 * radius + 1 taps, sums to 1. The caller frees it.
-static float *gauss_kernel(float sigma, int *radius) {
-    *radius = (int)ceilf(3 * sigma);
-    if (*radius < 1) *radius = 1;
-    float *kernel = malloc(sizeof(float) * (size_t)(2 * *radius + 1));
-    if (kernel == NULL) return NULL;
-    float sum = 0;
-    for (int k = -*radius; k <= *radius; k++) {
-        kernel[k + *radius] = expf(-(float)(k * k) / (2 * sigma * sigma));
-        sum += kernel[k + *radius];
+// M(f) = exp(-(f/fc)^p) * (1 + a * (1 - exp(-(f/fb)^2))) on the digital frequency axis, f in cycles per pixel.
+static double mtf_at(double f, double fc, double p, double fb, double a) {
+    return exp(-pow(f / fc, p)) * (1 + a * (1 - exp(-(f / fb) * (f / fb))));
+}
+
+static double mtf_peak(double fc, double p, double fb, double a, int bins, double top) {
+    double mx = 0;
+    for (int j = 0; j <= bins; j++) {
+        double v = mtf_at(top * j / bins, fc, p, fb, a);
+        if (v > mx) mx = v;
     }
-    for (int k = 0; k <= 2 * *radius; k++) kernel[k] /= sum;
+    return mx;
+}
+
+// 1D kernel of the blur MTF. fc is set so the MTF50 of the low-pass part equals that of a Gaussian of `sigma`
+// (f50 = sqrt(ln 2 / 2) / (pi * sigma)), fb = f50 / 2. The caller's `b` is the peak height max M(f) - 1 (the quantity
+// measured on real video). a is found by bisection on the same frequency grid the taps use, so the discrete MTF's peak
+// is 1+b (b <= 0 means a = 0). The taps are the inverse DTFT of M up to Nyquist, scaled to sum 1: the kernel is a digital
+// filter whose MTF is M, and a requested peak stays in band even when a continuous optical peak would sit past Nyquist
+// (small sigma). Cut where the taps stay below 1e-5 of the center (at most 16 sigma + 4, at least 64 so a mid-frequency
+// boost has a tail). The caller frees it.
+static float *mtf_kernel(float sigma, float p, float b, int *radius) {
+    const int bins = 4096;
+    const double f50 = sqrt(log(2.0) / 2) / (M_PI * sigma);
+    const double fc = f50 / pow(log(2.0), 1.0 / p);
+    const double fb = 0.5 * f50;
+    const double top = 0.5;
+    double a = 0;
+    if (b > 0) {
+        double lo = 0, hi = 1;
+        while (mtf_peak(fc, p, fb, hi, bins, top) < 1 + b && hi < 1e6) hi *= 2;
+        for (int i = 0; i < 60; i++) {
+            double mid = 0.5 * (lo + hi);
+            if (mtf_peak(fc, p, fb, mid, bins, top) < 1 + b) lo = mid;
+            else hi = mid;
+        }
+        a = 0.5 * (lo + hi);
+    }
+    double *m = malloc(sizeof(double) * (bins + 1));
+    int most = (int)ceilf(16 * sigma) + 4;
+    if (most < 64) most = 64;
+    double *taps = malloc(sizeof(double) * (size_t)(most + 1));
+    if (m == NULL || taps == NULL) { free(m); free(taps); return NULL; }
+    for (int j = 0; j <= bins; j++) {
+        m[j] = mtf_at(top * j / bins, fc, p, fb, a);
+        if (j == 0 || j == bins) m[j] *= 0.5;
+    }
+    for (int n = 0; n <= most; n++) {
+        double acc = 0;
+        for (int j = 0; j <= bins; j++) acc += m[j] * cos(2 * M_PI * (top * j / bins) * n);
+        taps[n] = acc;
+    }
+    free(m);
+    int r = most;
+    while (r > 1 && fabs(taps[r]) < 1e-5 * fabs(taps[0])) r--;
+    *radius = r;
+    float *kernel = malloc(sizeof(float) * (size_t)(2 * r + 1));
+    if (kernel == NULL) { free(taps); return NULL; }
+    double sum = taps[0];
+    for (int n = 1; n <= r; n++) sum += 2 * taps[n];
+    for (int n = -r; n <= r; n++) kernel[n + r] = (float)(taps[n < 0 ? -n : n] / sum);
+    free(taps);
     return kernel;
 }
 
@@ -175,44 +225,19 @@ static void blur_plane(float *p, int width, int height, const float *kernel, int
     }
 }
 
-void degrade_blur(float *rgb, int width, int height, float sigma) {
-    if (sigma <= 0 || width < 1 || height < 1) return;
+void degrade_blur(float *rgb, int count, int width, int height, float sigma, float p, float b) {
+    if (sigma <= 0 || count < 1 || width < 1 || height < 1) return;
     int radius;
-    float *kernel = gauss_kernel(sigma, &radius);
+    float *kernel = mtf_kernel(sigma, p, b, &radius);
     float *line = malloc(sizeof(float) * (size_t)(width > height ? width : height));
     if (kernel != NULL && line != NULL) {
         size_t plane = (size_t)width * height;
-        for (int c = 0; c < 3; c++) blur_plane(rgb + c * plane, width, height, kernel, radius, line);
+        for (int c = 0; c < 3 * count; c++) blur_plane(rgb + c * plane, width, height, kernel, radius, line);
+        // Ringing and boost overshoot; clipped to 0..1 like a real picture.
+        for (size_t i = 0; i < 3 * plane * (size_t)count; i++) rgb[i] = rgb[i] < 0 ? 0 : rgb[i] > 1 ? 1 : rgb[i];
     }
     free(kernel);
     free(line);
-}
-
-void degrade_sharpen(float *rgb, int width, int height, float radius, float amount) {
-    if (radius <= 0 || amount <= 0 || width < 1 || height < 1) return;
-    int taps;
-    float *kernel = gauss_kernel(radius, &taps);
-    size_t plane = (size_t)width * height;
-    float *line = malloc(sizeof(float) * (size_t)(width > height ? width : height));
-    float *luma = malloc(sizeof(float) * plane);
-    float *soft = malloc(sizeof(float) * plane);
-    if (kernel != NULL && line != NULL && luma != NULL && soft != NULL) {
-        for (size_t i = 0; i < plane; i++) luma[i] = 0.299f * rgb[i] + 0.587f * rgb[plane + i] + 0.114f * rgb[2 * plane + i];
-        memcpy(soft, luma, sizeof(float) * plane);
-        blur_plane(soft, width, height, kernel, taps, line);
-        // Unsharp mask on luma: the same difference goes to all three channels, so the color stays. Clipped to 0..1.
-        for (size_t i = 0; i < plane; i++) {
-            float d = amount * (luma[i] - soft[i]);
-            for (int c = 0; c < 3; c++) {
-                float v = rgb[c * plane + i] + d;
-                rgb[c * plane + i] = v < 0 ? 0 : v > 1 ? 1 : v;
-            }
-        }
-    }
-    free(kernel);
-    free(line);
-    free(luma);
-    free(soft);
 }
 
 static uint64_t next_random(uint64_t *state) {

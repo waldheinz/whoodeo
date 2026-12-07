@@ -389,7 +389,8 @@ nonisolated final class MLXAlignModel {
     // MARK: latent_up
 
     func film(_ condition: MLXArray) -> [(MLXArray, MLXArray)] {
-        let hidden = act(matmul(condition, weight("film.inner.weight").T) + weight("film.inner.bias"))
+        let first = act(matmul(condition, weight("film.inner.weight").T) + weight("film.inner.bias"))
+        let hidden = act(matmul(first, weight("film.middle.weight").T) + weight("film.middle.bias"))
         let out = matmul(hidden, weight("film.outer.weight").T) + weight("film.outer.bias")
         let b = condition.dim(0)
         var pairs: [(MLXArray, MLXArray)] = []

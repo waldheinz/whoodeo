@@ -69,6 +69,7 @@ enum TrainModel {
         addConv("align.inner", out: c, inCh: c * 3 + 2, into: &weights)
         addConv("align.outer", out: c, inCh: c, into: &weights)
         addLinear("film.inner", out: filmHidden, inCh: train.conditionSize, into: &weights, zero: false)
+        addLinear("film.middle", out: filmHidden, inCh: filmHidden, into: &weights, zero: false)
         let filmOut = 2 * widths.reduce(0, +)
         addLinear("film.outer", out: filmOut, inCh: filmHidden, into: &weights, zero: true)
         eval(Array(weights.values))

@@ -10,20 +10,22 @@ import Foundation
 ///       "recipes": [
 ///         {"name": "x264-blur", "weight": 1, "stages": [
 ///           {"type": "scale", "filter": ["bicubic"]},
-///           {"type": "blur", "sigma": [0, 2]},
-///           {"type": "sharpen", "radius": [0, 3], "amount": [0, 0.75]},
+///           {"type": "blur", "sigma": {"normal": [0.6, 0.4], "clip": [0, 1.6]},
+///            "p": {"lognormal": [2.75, 0.45], "clip": [1.5, 8]}, "b": {"halfnormal": 0.08, "clip": [0, 0.2]}},
 ///           {"type": "x264", "crf": [18, 26], "preset": "medium", "gop": [12, 250], "bframes": [0, 3]}
 ///         ]}
 ///       ]
 ///     }
 ///
-/// Ranges are `[low, high]` or `[value]`. `blur.sigma` and `sharpen.radius` are drawn as
-/// `low + (high - low) · u²` (u uniform in 0..1), so small values come more often; the other ranges are uniform.
+/// Ranges are `[low, high]` or `[value]`, drawn uniform. A drawn value (`Draw`) may also be a distribution:
+/// `{"normal": [mean, sd]}`, `{"lognormal": [median, sd of the log]}` or `{"halfnormal": sd}` (the size of a normal
+/// around 0), each with `"clip": [low, high]`.
 /// Stages run in the given order on the target window (with its margin); `scale` halves it (the net upscales 2×)
-/// and comes exactly once, the encoder (`x264`, `mpeg4` or `mpeg2`) is last. `blur` (sigma in pixels at that point
-/// of the chain) and `sharpen` (unsharp mask on luma, `radius` is its Gaussian sigma in pixels, `amount` the
-/// strength: edge enhancement with halos) always run. `noise` (sigma on the 0..1 scale) takes `chance`, the
-/// probability that it runs at all (default 1).
+/// and comes exactly once, the encoder (`x264`, `mpeg4` or `mpeg2`) is last. `blur` (at most once) always runs: its
+/// MTF is exp(−(f/fc)^p) · (1 + a·(1 − exp(−(f/fb)²))) (`degrade_blur`), `sigma` the Gaussian sigma with the same
+/// MTF50 in pixels at that point of the chain, `p` the shape, `b` the peak of the MTF above 1 (max M(f) − 1; a is
+/// found by bisection); the three are the FiLM controls and stay within their ranges (`FilmControl.range`). `noise` (sigma on the 0..1 scale)
+/// takes `chance`, the probability that it runs at all (default 1).
 struct DegradeConfig: Codable, Equatable, Sendable {
     /// Height of the whole low picture, `[from, to]`, drawn log-uniform per sample.
     var low_height: [Int]
@@ -57,9 +59,11 @@ struct DegradeConfig: Codable, Equatable, Sendable {
     struct Stage: Codable, Equatable, Sendable {
         var type: String
         var chance: Double?
-        var sigma: [Double]?
-        var radius: [Double]?
-        var amount: [Double]?
+        var sigma: Draw?
+        /// `blur`: shape of the MTF.
+        var p: Draw?
+        /// `blur`: peak of the MTF above 1 (max M(f) − 1).
+        var b: Draw?
         /// `decimate`: keep every `factor`-th picture (default 2).
         var factor: Int?
         /// `decimate` and `interlace`: only for originals with at least this frame rate, else the stage is skipped
@@ -81,9 +85,8 @@ struct DegradeConfig: Codable, Equatable, Sendable {
     ]
     private static let stageKeys: [String: Set<String>] = [
         "scale": ["filter"],
-        "blur": ["sigma"],
+        "blur": ["sigma", "p", "b"],
         "noise": ["chance", "sigma"],
-        "sharpen": ["radius", "amount"],
         "interlace": ["min_fps"],
         "decimate": ["factor", "min_fps"],
         "x264": ["crf", "preset", "gop", "bframes"],
@@ -139,6 +142,11 @@ struct DegradeConfig: Codable, Equatable, Sendable {
                     throw CLIError("Degradierungs-Konfig \(path): Rezept \(name) hat die unbekannte Stufe „\(type)“ (\(stageKeys.keys.sorted().joined(separator: ", ")))")
                 }
                 try check(stage, keys.union(["type"]), "Stufe \(type) von Rezept \(name)")
+                for key in keys {
+                    if let draw = stage[key] as? [String: Any] {
+                        try check(draw, ["normal", "lognormal", "halfnormal", "clip"], "\(type).\(key) von Rezept \(name)")
+                    }
+                }
             }
         }
     }
@@ -175,11 +183,20 @@ struct DegradeConfig: Codable, Equatable, Sendable {
                     if names.isEmpty || names.contains(where: { Self.filters[$0] == nil }) {
                         throw CLIError("Rezept \(name): filter aus \(Self.filters.keys.sorted().joined(separator: ", "))")
                     }
-                case "blur", "noise":
-                    try range(stage.sigma, "\(stage.type).sigma", name, low: 0)
-                    if stage.type == "blur", let high = stage.sigma?.last, high > Double(FilmControl.sharpness.maximum) {
-                        throw CLIError("Rezept \(name): blur.sigma reicht bis \(high), das FiLM-Maximum ist \(FilmControl.sharpness.maximum)")
+                case "blur":
+                    if recipe.stages.filter({ $0.type == "blur" }).count > 1 {
+                        throw CLIError("Rezept \(name): blur kommt höchstens einmal vor")
                     }
+                    for (key, draw, control) in [("sigma", stage.sigma, FilmControl.sharpness), ("p", stage.p, .shape), ("b", stage.b, .boost)] {
+                        guard let draw else { throw CLIError("Rezept \(name): blur.\(key) fehlt") }
+                        let bounds = try draw.bounds("blur.\(key)", name)
+                        guard Float(bounds.lowerBound) >= control.range.lowerBound, Float(bounds.upperBound) <= control.range.upperBound else {
+                            throw CLIError("Rezept \(name): blur.\(key) reicht von \(bounds.lowerBound) bis \(bounds.upperBound), der FiLM-Bereich ist \(control.range.lowerBound) bis \(control.range.upperBound)")
+                        }
+                    }
+                case "noise":
+                    guard let draw = stage.sigma else { throw CLIError("Rezept \(name): noise.sigma fehlt") }
+                    if try draw.bounds("noise.sigma", name).lowerBound < 0 { throw CLIError("Rezept \(name): noise.sigma ist negativ") }
                 case "decimate":
                     if (stage.factor ?? 2) < 2 { throw CLIError("Rezept \(name): decimate braucht factor ab 2") }
                     if let minFps = stage.min_fps, minFps < 0 { throw CLIError("Rezept \(name): min_fps ist negativ") }
@@ -190,12 +207,6 @@ struct DegradeConfig: Codable, Equatable, Sendable {
                     }
                     if recipe.stages.firstIndex(where: { $0.type == "scale" })! > recipe.stages.firstIndex(where: { $0.type == "interlace" })! {
                         throw CLIError("Rezept \(name): interlace läuft nach scale")
-                    }
-                case "sharpen":
-                    try range(stage.radius, "sharpen.radius", name, low: 0)
-                    try range(stage.amount, "sharpen.amount", name, low: 0)
-                    if let high = stage.amount?.last, high > Double(FilmControl.halo.maximum) {
-                        throw CLIError("Rezept \(name): sharpen.amount reicht bis \(high), das FiLM-Maximum ist \(FilmControl.halo.maximum)")
                     }
                 case "x264":
                     try range(stage.crf, "x264.crf", name, low: 0)
@@ -233,9 +244,8 @@ struct DegradeConfig: Codable, Equatable, Sendable {
 struct DegradePlan {
     enum Step {
         case scale(filter: Int32)
-        case blur(sigma: Float)
+        case blur(sigma: Float, p: Float, b: Float)
         case noise(sigma: Float)
-        case sharpen(radius: Float, amount: Float)
         /// Weaves pairs of pictures into interlaced ones and deinterlaces them with yadif: the rate halves.
         case interlace
         /// Keeps every `factor`-th picture.
@@ -257,9 +267,8 @@ struct DegradePlan {
     /// picture k · ratio, and its window needs that many pictures per low one.
     var frameRatio: Int
     var codec: SourceCodec
-    /// What the net is told about the low besides the codec (`FilmControl`): sharpness is the blur sigma that was applied,
-    /// halo the sharpen amount. 0 without that stage; a noise stage does not count. Several blurs add up
-    /// as Gaussians do (root of the sum of squares), several sharpens add their amounts.
+    /// What the net is told about the low besides the codec (`FilmControl`): sigma, p and b of the blur stage.
+    /// Empty (all neutral) without one; a noise stage does not count.
     var controls: [FilmControl: Float]
     var encode: DegradeEncode
     var preset: String
@@ -270,12 +279,6 @@ struct DegradePlan {
         func uniform(_ values: [Double]) -> Double {
             values.count == 1 ? values[0] : values[0] + Double(rng.unit()) * (values[1] - values[0])
         }
-        /// Small values more often: x = lo + (hi - lo) · u².
-        func quadratic(_ values: [Double]) -> Double {
-            if values.count == 1 { return values[0] }
-            let u = Double(rng.unit())
-            return values[0] + u * u * (values[1] - values[0])
-        }
         func integer(_ values: [Int]) -> Int {
             values.count == 1 ? values[0] : values[0] + Int(rng.next() % UInt64(values[1] - values[0] + 1))
         }
@@ -285,6 +288,7 @@ struct DegradePlan {
         var encode = DegradeEncode()
         var codec = SourceCodec.unknown
         var preset = "medium"
+        var controls: [FilmControl: Float] = [:]
         for stage in recipe.stages {
             if let minFps = stage.min_fps, sourceFPS < minFps { continue }
             switch stage.type {
@@ -299,18 +303,16 @@ struct DegradePlan {
             case "interlace":
                 steps.append(.interlace)
                 parts.append("yadif")
-            case "sharpen":
-                let radius = quadratic(stage.radius!)
-                let amount = uniform(stage.amount!)
-                steps.append(.sharpen(radius: Float(radius), amount: Float(amount)))
-                parts.append(String(format: "sharpen %.1f/%.2f", radius, amount))
-            case "blur", "noise":
-                let sigma = stage.type == "blur" ? quadratic(stage.sigma!) : uniform(stage.sigma!)
-                if stage.type == "noise" {
-                    guard Double(rng.unit()) < (stage.chance ?? 1) else { continue }
-                }
-                steps.append(stage.type == "blur" ? .blur(sigma: Float(sigma)) : .noise(sigma: Float(sigma)))
-                parts.append(String(format: "%@ %.2f", stage.type, sigma))
+            case "blur":
+                let sigma = Float(stage.sigma!.draw(&rng)), p = Float(stage.p!.draw(&rng)), b = Float(stage.b!.draw(&rng))
+                steps.append(.blur(sigma: sigma, p: p, b: b))
+                controls = [.sharpness: sigma, .shape: p, .boost: b]
+                parts.append(String(format: "blur %.2f p %.2f b %.3f", sigma, p, b))
+            case "noise":
+                let sigma = stage.sigma!.draw(&rng)
+                guard Double(rng.unit()) < (stage.chance ?? 1) else { continue }
+                steps.append(.noise(sigma: Float(sigma)))
+                parts.append(String(format: "noise %.2f", sigma))
             default:
                 encode.gop = Int32(integer(stage.gop!))
                 encode.bframes = Int32(integer(stage.bframes!))
@@ -336,18 +338,87 @@ struct DegradePlan {
         }
         self.steps = steps
         self.frameRatio = steps.reduce(1) { $0 * $1.frameRatio }
-        var sigmaSquares: Float = 0, amount: Float = 0
-        for step in steps {
-            switch step {
-            case .blur(let sigma): sigmaSquares += sigma * sigma
-            case .sharpen(_, let value): amount += value
-            default: break
-            }
-        }
-        self.controls = [.sharpness: sigmaSquares.squareRoot(), .halo: amount]
+        self.controls = controls
         self.codec = codec
         self.encode = encode
         self.preset = preset
         self.label = parts.joined(separator: " · ")
+    }
+}
+
+/// A value a stage draws per sample: uniform in `[low, high]` (or fixed `[value]`), or a normal, log-normal or half-normal
+/// distribution clipped to `clip`. In JSON an array is the uniform range, an object the distribution.
+struct Draw: Codable, Equatable, Sendable {
+    var uniform: [Double]?
+    /// Mean and standard deviation.
+    var normal: [Double]?
+    /// Median and standard deviation of the natural log.
+    var lognormal: [Double]?
+    /// Standard deviation of the normal whose size is drawn.
+    var halfnormal: Double?
+    var clip: [Double]?
+
+    private enum CodingKeys: String, CodingKey { case normal, lognormal, halfnormal, clip }
+
+    init(from decoder: Decoder) throws {
+        if let values = try? decoder.singleValueContainer().decode([Double].self) {
+            uniform = values
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        normal = try c.decodeIfPresent([Double].self, forKey: .normal)
+        lognormal = try c.decodeIfPresent([Double].self, forKey: .lognormal)
+        halfnormal = try c.decodeIfPresent(Double.self, forKey: .halfnormal)
+        clip = try c.decodeIfPresent([Double].self, forKey: .clip)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        if let uniform {
+            var c = encoder.singleValueContainer()
+            try c.encode(uniform)
+            return
+        }
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(normal, forKey: .normal)
+        try c.encodeIfPresent(lognormal, forKey: .lognormal)
+        try c.encodeIfPresent(halfnormal, forKey: .halfnormal)
+        try c.encodeIfPresent(clip, forKey: .clip)
+    }
+
+    /// The smallest and largest value it can draw; checks the shape of the description.
+    func bounds(_ what: String, _ recipe: String) throws -> ClosedRange<Double> {
+        if let uniform {
+            guard (1...2).contains(uniform.count), uniform.first! <= uniform.last! else {
+                throw CLIError("Rezept \(recipe): \(what) muss [von, bis] oder [wert] sein")
+            }
+            return uniform.first!...uniform.last!
+        }
+        let kinds = [normal != nil, lognormal != nil, halfnormal != nil].filter { $0 }.count
+        guard kinds == 1 else { throw CLIError("Rezept \(recipe): \(what) braucht genau eins von normal, lognormal, halfnormal") }
+        if let normal, normal.count != 2 || !(normal[1] >= 0) { throw CLIError("Rezept \(recipe): \(what).normal ist [mittel, streuung]") }
+        if let lognormal, lognormal.count != 2 || !(lognormal[0] > 0) || !(lognormal[1] >= 0) {
+            throw CLIError("Rezept \(recipe): \(what).lognormal ist [median > 0, streuung]")
+        }
+        if let halfnormal, !(halfnormal >= 0) { throw CLIError("Rezept \(recipe): \(what).halfnormal ist die Streuung") }
+        guard let clip, clip.count == 2, clip[0] <= clip[1] else { throw CLIError("Rezept \(recipe): \(what) braucht clip [von, bis]") }
+        return clip[0]...clip[1]
+    }
+
+    func draw(_ rng: inout SplitMix64) -> Double {
+        if let uniform {
+            return uniform.count == 1 ? uniform[0] : uniform[0] + Double(rng.unit()) * (uniform[1] - uniform[0])
+        }
+        // Box-Muller from two uniform draws.
+        let u1 = 1 - Double(rng.unit()), u2 = Double(rng.unit())
+        let z = (-2 * log(u1)).squareRoot() * cos(2 * Double.pi * u2)
+        let value: Double
+        if let normal {
+            value = normal[0] + normal[1] * z
+        } else if let lognormal {
+            value = lognormal[0] * exp(lognormal[1] * z)
+        } else {
+            value = abs(halfnormal! * z)
+        }
+        return min(max(value, clip![0]), clip![1])
     }
 }

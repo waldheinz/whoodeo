@@ -28,7 +28,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     /// fourth plane. Needs frameChannels > 0; every training encoder gives block QPs (MPEG qscale on the H.264 scale). A different model, not a switch at inference.
     var qpMap: Bool = true
     /// The net is told the codec of the low (one-hot, all zero for unknown), the controls the degradation drew
-    /// (`FilmControl`: blur sigma, sharpen amount, each as value / maximum in its own slot, 0 without that stage)
+    /// (`FilmControl`: blur sigma, shape p and boost b, each normalised in its own slot, neutral without a blur stage)
     /// and the height of the whole low picture (`FilmCondition`), and every residual block gets a FiLM from it.
     /// simple only; stored runs without the key trained without it.
     var codecCond: Bool = true

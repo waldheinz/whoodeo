@@ -5,7 +5,7 @@ import MLX
 /// degradation, encode, decode) and checks the QP plane lines up with the picture. Prints the drawn recipe, the
 /// shape and the QP range of every sample, and writes `NN-low.png` (center input frame), `NN-target.png` (the target
 /// crop it trains against), `NN-qp.png` (QP plane, blue is low, red is high) and `NN-overlay.png` to `--out`.
-/// `--plans n` only draws n plans (no video) and prints a histogram of blur sigma, sharpen radius and amount.
+/// `--plans n` only draws n plans (no video) and prints how blur sigma, p and b are spread.
 /// `--recipe a,b` keeps only those recipe names (the first part of the plan label). `--dump-encode <file>` writes
 /// the elementary stream of the encodes to `file`, so ffprobe can read the codec and colour tags.
 /// `--file <video> --frame N` instead reads one frame of a file whole and a window of it, and checks that the window's
@@ -188,25 +188,24 @@ enum TrainQPCheck {
         return (lowSum / Float(lowN) - highSum / Float(highN)) * 255
     }
 
-    /// The control values in the sample's condition vector (slot value times the control's maximum).
+    /// The control values in the sample's condition vector (`FilmControl.physical(slot:)`).
     private static func controlValues(_ sample: TrainSample) -> [FilmControl: Float] {
         let slots = sample.condition.asArray(Float.self)
-        return Dictionary(uniqueKeysWithValues: FilmControl.allCases.map { ($0, slots[$0.slot] * $0.maximum) })
+        return Dictionary(uniqueKeysWithValues: FilmControl.allCases.map { ($0, $0.physical(slot: slots[$0.slot])) })
     }
 
-    /// How each control is spread over the samples: share at 0, mean, and a histogram of the rest in eight equal steps up to its maximum.
+    /// How each control is spread over the samples: share at its neutral value, mean, and a histogram over its range in eight steps.
     private static func printControls(_ samples: [TrainSample]) {
         let all = samples.map(controlValues)
         for control in FilmControl.allCases {
-            let values = all.map { $0[control] ?? 0 }
+            let values = all.map { $0[control] ?? control.neutral }
+            let low = control.range.lowerBound, span = control.range.upperBound - low
             var bins = [Int](repeating: 0, count: 8)
-            for value in values where value > 0 { bins[min(Int(value / control.maximum * 8), 7)] += 1 }
-            let zero = values.filter { $0 == 0 }.count
+            for value in values { bins[min(max(Int((value - low) / span * 8), 0), 7)] += 1 }
+            let neutral = values.filter { abs($0 - control.neutral) < 1e-4 }.count
             let n = Float(max(values.count, 1))
-            print(String(format: "%@ über %d Samples: 0 bei %.1f %%, mittel %.2f, max %.2f; Verteilung bis %.1f in 8 Stufen: %@", control.title, values.count, 100 * Float(zero) / n, values.reduce(0, +) / n, values.max() ?? 0, control.maximum, bins.map(String.init).joined(separator: " ")))
+            print(String(format: "%@ über %d Samples: neutral bei %.1f %%, mittel %.2f, max %.2f; Verteilung %.2f bis %.2f in 8 Stufen: %@", control.title, values.count, 100 * Float(neutral) / n, values.reduce(0, +) / n, values.max() ?? 0, low, control.range.upperBound, bins.map(String.init).joined(separator: " ")))
         }
-        let both = all.filter { values in FilmControl.allCases.allSatisfy { (values[$0] ?? 0) > 0 } }.count
-        print(String(format: "Blur und Halo zusammen bei %.1f %% der Samples", 100 * Float(both) / Float(max(all.count, 1))))
     }
 
     /// NHWC RGB of one picture to planar.
@@ -219,14 +218,14 @@ enum TrainQPCheck {
         return out
     }
 
-    /// Draws plans from `--degrade` without reading video, and prints how sigma, radius and amount are spread.
+    /// Draws plans from `--degrade` without reading video, and prints how blur sigma, p and b are spread.
     private static func printDrawnPlans(path: String, count: Int, seed: UInt64) throws {
         guard count > 0 else { throw CLIError("--plans braucht eine Zahl größer als 0") }
         let config = try DegradeConfig.load(path: path)
         var rng = SplitMix64(seed: seed)
         var sigmas: [Float] = []
-        var radii: [Float] = []
-        var amounts: [Float] = []
+        var shapes: [Float] = []
+        var boosts: [Float] = []
         let total = config.recipes.reduce(0) { $0 + ($1.weight ?? 1) }
         for _ in 0..<count {
             var rest = Double(rng.unit()) * total
@@ -238,15 +237,16 @@ enum TrainQPCheck {
             let plan = DegradePlan(recipe: recipe, sourceFPS: 24, rng: &rng)
             for step in plan.steps {
                 switch step {
-                case .blur(let sigma): sigmas.append(sigma)
-                case .sharpen(let radius, let amount):
-                    radii.append(radius)
-                    amounts.append(amount)
+                case .blur(let sigma, let p, let b):
+                    sigmas.append(sigma)
+                    shapes.append(p)
+                    boosts.append(b)
                 default: break
                 }
             }
         }
-        func describe(_ name: String, _ values: [Float], high: Float) {
+        func describe(_ name: String, _ values: [Float], control: FilmControl) {
+            let low = control.range.lowerBound, high = control.range.upperBound
             let sorted = values.sorted()
             let n = max(sorted.count, 1)
             func pct(_ p: Double) -> Float {
@@ -255,26 +255,28 @@ enum TrainQPCheck {
                 return sorted[i]
             }
             var bins = [Int](repeating: 0, count: 10)
-            for value in values { bins[min(Int(value / high * 10), 9)] += 1 }
+            for value in values { bins[min(max(Int((value - low) / (high - low) * 10), 0), 9)] += 1 }
             let mean = values.reduce(0, +) / Float(n)
-            let below: [(String, Float)] = [("0.1", 0.1), ("0.5", 0.5), ("1", 1)]
+            let below: [(String, Float)] = control == .shape ? [("2", 2), ("2.75", 2.75), ("4", 4)] : control == .boost ? [("0.01", 0.01), ("0.05", 0.05), ("0.1", 0.1)] : [("0.1", 0.1), ("0.5", 0.5), ("1", 1)]
             let shares = below.map { label, limit in
                 String(format: "<%@ %.1f %%", label, 100 * Float(values.filter { $0 < limit }.count) / Float(n))
             }.joined(separator: ", ")
             print(String(
-                format: "%@ über %d Ziehungen: mittel %.3f, p10 %.3f, p25 %.3f, p50 %.3f, p75 %.3f, p90 %.3f, max %.3f; %@; 10 Stufen bis %.2f: %@",
-                name, values.count, mean, pct(10), pct(25), pct(50), pct(75), pct(90), sorted.last ?? 0, shares, high,
+                format: "%@ über %d Ziehungen: mittel %.3f, p10 %.3f, p25 %.3f, p50 %.3f, p75 %.3f, p90 %.3f, max %.3f; %@; 10 Stufen %.2f bis %.2f: %@",
+                name, values.count, mean, pct(10), pct(25), pct(50), pct(75), pct(90), sorted.last ?? 0, shares, low, high,
                 bins.map(String.init).joined(separator: " ")
             ))
         }
-        describe("blur.sigma", sigmas, high: FilmControl.sharpness.maximum)
-        describe("sharpen.radius", radii, high: 3)
-        describe("sharpen.amount", amounts, high: FilmControl.halo.maximum)
-        let r = FilmControl.sharpness.grid
-        let tags = r.map { value in InferenceSettings.cacheTag(codec: nil, controls: [.sharpness: value]) ?? "0" }
-        print("Schärfe-Regler: " + zip(r, tags).map { t, tag in
-            String(format: "r=%.2f σ=%.3f %@", t, FilmControl.sharpness.physical(slider: t), tag)
-        }.joined(separator: ", "))
+        describe("blur.sigma", sigmas, control: .sharpness)
+        describe("blur.p", shapes, control: .shape)
+        describe("blur.b", boosts, control: .boost)
+        for control in FilmControl.allCases {
+            let r = control.grid
+            let tags = r.map { value in InferenceSettings.cacheTag(codec: nil, controls: [control: value]) ?? "0" }
+            print("\(control.title)-Regler: " + zip(r, tags).map { t, tag in
+                String(format: "r=%.2f → %.3f %@", t, control.physical(slider: t), tag)
+            }.joined(separator: ", "))
+        }
     }
 
     private static func checkFile(_ url: URL, frame: Int, random: Int?) throws {

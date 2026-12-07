@@ -101,7 +101,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
              "Jedes Eingangsbild bekommt seine Block-QPs (16×16, QP/51; MPEG-qscale auf die H.264-Skala umgerechnet) als vierten Kanal in den Extraktor; braucht frame-channels",
              \.qpMap, only: "simple"),
         bool("codec_cond", "codec-cond", .architecture, .newOnly, "Codec-FiLM mit Reglern",
-             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2, unbekannt) und, was die Degradierung mit ihm gemacht hat (Blur-Sigma, Halo-Stärke; Regler der App) und die Höhe des Lowbilds, und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
+             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2, unbekannt) und, was die Degradierung mit ihm gemacht hat (Unschärfe-Sigma, Form p und Anhebung b; Regler der App) und die Höhe des Lowbilds, und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
              \.codecCond, only: "simple"),
         choice("dtype", "dtype", .architecture, .newOnly, "Rechen-Datentyp",
                "fp32 oder bf16 im Training", \.dtype, ["fp32", "bf16"]),

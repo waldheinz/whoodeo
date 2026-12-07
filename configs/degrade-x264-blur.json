@@ -9,8 +9,7 @@
       "weight": 1,
       "stages": [
         {"type": "scale", "filter": ["bicubic"]},
-        {"type": "blur", "sigma": [0, 2]},
-        {"type": "sharpen", "radius": [0, 3], "amount": [0, 0.75]},
+        {"type": "blur", "sigma": {"normal": [0.6, 0.4], "clip": [0, 1.6]}, "p": {"lognormal": [2.75, 0.45], "clip": [1.5, 8]}, "b": {"halfnormal": 0.08, "clip": [0, 0.2]}},
         {"type": "x264", "crf": [18, 26], "preset": "medium", "gop": [12, 250], "bframes": [0, 3]}
       ]
     }
