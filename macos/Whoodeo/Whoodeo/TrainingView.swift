@@ -231,7 +231,8 @@ struct TrainingView: View {
             base: TrainConfig.fineTuneBase(parent: run, checkpointID: checkpoint.id, name: ""),
             title: "Fine-Tune ab Checkpoint #\(checkpoint.id)",
             subtitle: "\(run.displayName), Schritt \(checkpoint.step). Die Architektur kommt vom Checkpoint, der Rest ist frei.",
-            inheritedName: run.displayName
+            inheritedName: run.displayName,
+            degradeRunName: run.name
         )
     }
 

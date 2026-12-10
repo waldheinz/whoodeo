@@ -276,9 +276,11 @@ static int open_encoder(DegradeContext *context, const DegradeEncode *encode, in
     enc->color_range = AVCOL_RANGE_MPEG;
     enc->time_base = (AVRational){ 1, 25 };
     enc->framerate = (AVRational){ 25, 1 };
-    enc->gop_size = encode->gop;
+    // Keyframes only where the caller forces them (`keyframe`), so the window sees I-pictures as often as the films do.
+    enc->gop_size = 100000;
     enc->max_b_frames = encode->bframes;
     enc->thread_count = 1;
+    char text[160];
     if (encode->codec == DEGRADE_X264) {
         av_opt_set(enc->priv_data, "preset", encode->preset != NULL ? encode->preset : "medium", 0);
         av_opt_set_double(enc->priv_data, "crf", encode->crf, 0);
@@ -286,17 +288,26 @@ static int open_encoder(DegradeContext *context, const DegradeEncode *encode, in
         av_opt_set(enc->priv_data, "transfer", "bt709", 0);
         av_opt_set(enc->priv_data, "colormatrix", "bt709", 0);
         av_opt_set(enc->priv_data, "range", "tv", 0);
+        av_opt_set_int(enc->priv_data, "aq-mode", encode->aq > 0 ? 1 : 0, 0);
+        if (encode->aq > 0) av_opt_set_double(enc->priv_data, "aq-strength", encode->aq, 0);
+        int used = snprintf(text, sizeof text, encode->aq > 0 ? "scenecut=0" : "scenecut=0:mbtree=0");
+        if (encode->iratio > 0) used += snprintf(text + used, sizeof text - used, ":ipratio=%.3f", encode->iratio);
+        if (encode->bratio > 0) snprintf(text + used, sizeof text - used, ":pbratio=%.3f", encode->bratio);
+        av_opt_set(enc->priv_data, "x264-params", text, 0);
     } else {
         // MPEG-2 and MPEG-4 share this rate-control path (qscale or bits per pixel).
         enc->qmin = 2;
         enc->qmax = 31;
-        enc->i_quant_factor = 0.8f;
-        enc->b_quant_factor = 1.5f;
-        enc->b_quant_offset = 1.0f;
+        enc->i_quant_factor = encode->iratio > 0 ? (float)(1.0 / encode->iratio) : 0.8f;
+        enc->b_quant_factor = encode->bratio > 0 ? (float)encode->bratio : 1.5f;
+        enc->b_quant_offset = encode->bratio > 0 ? 0.0f : 1.0f;
         enc->mb_decision = FF_MB_DECISION_RD;
-        av_opt_set(enc->priv_data, "mpv_flags", "+naq+qp_rd", 0);
-        av_opt_set_double(enc, "lumi_mask", 0.08, 0);
-        av_opt_set_double(enc, "dark_mask", 0.05, 0);
+        av_opt_set_int(enc->priv_data, "sc_threshold", 1000000000, 0);
+        if (encode->aq > 0) {
+            av_opt_set(enc->priv_data, "mpv_flags", "+naq+qp_rd", 0);
+            av_opt_set_double(enc, "lumi_mask", 0.08 * encode->aq, 0);
+            av_opt_set_double(enc, "dark_mask", 0.05 * encode->aq, 0);
+        }
         // MPEG-2 writes colour_description (BT.709 limited) in the sequence display extension.
         if (av_opt_find(enc->priv_data, "seq_disp_ext", NULL, 0, AV_OPT_SEARCH_CHILDREN)) {
             av_opt_set(enc->priv_data, "seq_disp_ext", "1", 0);
@@ -346,6 +357,7 @@ typedef struct {
     uint8_t *qp;
     int mbWidth;
     int mbHeight;
+    uint8_t *types;
 } Sink;
 
 // Takes every picture the decoder has ready: RGB to `out`, block QPs to `qp`.
@@ -366,6 +378,12 @@ static int drain(Sink *sink) {
         }
         int mbw = 0, mbh = 0;
         int qp = source_qp_from_frame(sink->dec->codec_id, frame, &context->qp, &context->qpCapacity, &mbw, &mbh);
+        int type = source_type_from_frame(frame);
+        if (type < 0) {
+            av_frame_unref(frame);
+            return fail(context, "decodiertes Bild ohne Frame-Typ", 0);
+        }
+        sink->types[sink->got] = (uint8_t)type;
         size_t blocks = (size_t)sink->mbWidth * sink->mbHeight;
         uint8_t *dst = sink->qp + (size_t)sink->got * blocks;
         if (qp == 1 && mbw == sink->mbWidth && mbh == sink->mbHeight) {
@@ -570,8 +588,44 @@ done:
     return status;
 }
 
+// Picture types (0 I, 1 P, 2 B) the MPEG encoders give the pictures of one encode, in display order: picture 0 is I, the
+// pictures forced to I (`keyframe` + m·gop) are I, between two reference pictures (I/P) up to `bframes` B-pictures, and a
+// trailing picture without a following reference is P. Checked against the decoded types for bframes 0…3 and several GOPs.
+static int forced_key(const DegradeEncode *encode, int k) {
+    return encode->keyframe >= 0 && k >= encode->keyframe && (k - encode->keyframe) % (encode->gop > 0 ? encode->gop : 1) == 0;
+}
+
+static void mpeg_picture_types(const DegradeEncode *encode, int count, uint8_t *types) {
+    int maxb = encode->bframes;
+    for (int i = 0; i < count; i++) types[i] = 1;
+    types[0] = 0;
+    int r = 0;
+    while (r < count - 1) {
+        int target = r + maxb + 1;
+        int next = -1;
+        for (int k = r + 1; k <= (target < count - 1 ? target : count - 1); k++) {
+            if (forced_key(encode, k)) {
+                next = k;
+                break;
+            }
+        }
+        if (next < 0) {
+            if (target < count - 1) {
+                next = target;
+            } else if (count - 1 - r >= 2) {
+                next = count - 1;
+            } else {
+                break;
+            }
+        }
+        for (int k = r + 1; k < next; k++) types[k] = 2;
+        types[next] = forced_key(encode, next) ? 0 : 1;
+        r = next;
+    }
+}
+
 int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const float *frames, int count, int width, int height,
-                   float *out, uint8_t *qp, int qpCapacity) {
+                   float *out, uint8_t *qp, int qpCapacity, uint8_t *types) {
     context->error[0] = 0;
     if (count < 1 || width < 2 || height < 2 || (width & 1) || (height & 1)) {
         return fail(context, "Encode braucht Bilder mit gerader Breite und Höhe", 0);
@@ -588,7 +642,8 @@ int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const f
     set_yuv_details(context->toYUV, 0);
 
     AVCodecContext *enc = NULL;
-    Sink sink = { context, NULL, NULL, count, width, height, 0, out, qp, mbWidth, mbHeight };
+    uint8_t *planned = NULL;
+    Sink sink = { context, NULL, NULL, count, width, height, 0, out, qp, mbWidth, mbHeight, types };
     AVFrame *picture = av_frame_alloc();
     AVPacket *packet = av_packet_alloc();
     sink.frame = av_frame_alloc();
@@ -607,6 +662,14 @@ int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const f
         fail(context, "Bildpuffer fehlt", 0);
         goto done;
     }
+    if (encode->qscale > 0 && encode->codec != DEGRADE_X264) {
+        planned = malloc((size_t)count);
+        if (planned == NULL) {
+            fail(context, "Speicher fehlt", 0);
+            goto done;
+        }
+        mpeg_picture_types(encode, count, planned);
+    }
     for (int i = 0; i < count; i++) {
         const float *rgb = frames + (size_t)i * plane * 3;
         for (size_t p = 0; p < plane; p++) {
@@ -622,6 +685,16 @@ int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const f
         int srcStride[4] = { width * 3, 0, 0, 0 };
         sws_scale(context->toYUV, src, srcStride, 0, height, picture->data, picture->linesize);
         picture->pts = i;
+        int key = encode->keyframe >= 0 && i >= encode->keyframe && (i - encode->keyframe) % (encode->gop > 0 ? encode->gop : 1) == 0;
+        picture->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        // With AV_CODEC_FLAG_QSCALE the encoder takes the quantiser from the picture, not from global_quality, and skips the
+        // I/B quantiser factors of the rate control; so the factors are applied here per picture type.
+        if (planned != NULL) {
+            double q = encode->qscale;
+            if (planned[i] == 0 && encode->iratio > 0) q /= encode->iratio;
+            if (planned[i] == 2 && encode->bratio > 0) q *= encode->bratio;
+            picture->quality = (int)lround(FF_QP2LAMBDA * q);
+        }
         int sent = avcodec_send_frame(enc, picture);
         if (sent < 0) {
             fail(context, "Encoder nimmt das Bild nicht", sent);
@@ -642,6 +715,7 @@ int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const f
     }
     status = 0;
 done:
+    free(planned);
     av_frame_free(&picture);
     av_packet_free(&packet);
     av_frame_free(&sink.frame);

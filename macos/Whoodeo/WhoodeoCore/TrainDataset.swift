@@ -20,8 +20,20 @@ struct TrainSample {
     var low: MLXArray   // (1, h, w, 3·in_frames [+ in_frames QP planes]) in [0, 1]
     var high: MLXArray  // (1, 2h, 2w, 3) in [0, 1]
     var condition: MLXArray // (1, condition_size)
-    var unknown: Bool
     var meta: TrainSampleMeta
+}
+
+/// Samples stacked along the batch axis.
+struct TrainBatch {
+    var low: MLXArray
+    var high: MLXArray
+    var condition: MLXArray
+
+    init(_ samples: [TrainSample]) {
+        low = concatenated(samples.map(\.low), axis: 0)
+        high = concatenated(samples.map(\.high), axis: 0)
+        condition = concatenated(samples.map(\.condition), axis: 0)
+    }
 }
 
 /// Reads windows of the originals (`SourceScan`: the video files under the dataset root) and degrades them on the fly
@@ -35,7 +47,6 @@ final class TrainDataset {
     let scanner: SourceScan
     private let pool: SourcePool
     private let seed: UInt64
-    private let unknownChance: Float
     private var syncCursor: TrainCursor?
 
     var count: Int { pool.sources.count }
@@ -59,7 +70,6 @@ final class TrainDataset {
         self.config = config
         let degrade = try DegradeConfig.load(path: config.degrade)
         self.degrade = degrade
-        self.unknownChance = split == "train" ? config.codecUnknown : 0
         self.seed = seed &+ (split == "val" ? 1 : 0)
         let window = degrade.longestWindow(inFrames: config.inFrames)
         let heights = degrade.lowHeightRange
@@ -88,11 +98,11 @@ final class TrainDataset {
     func makeCursor(seed: UInt64? = nil) -> TrainCursor {
         TrainCursor(
             scanner: scanner, pool: pool, degrade: degrade, config: config,
-            unknownChance: unknownChance, seed: seed ?? self.seed
+            seed: seed ?? self.seed
         )
     }
 
-    func batch(_ size: Int) throws -> (low: MLXArray, high: MLXArray, condition: MLXArray) {
+    func batch(_ size: Int) throws -> TrainBatch {
         if syncCursor == nil { syncCursor = makeCursor() }
         return try syncCursor!.batch(size)
     }
@@ -121,10 +131,11 @@ final class TrainDataset {
         TrainPrefetcher(dataset: self, workers: workers, batchSize: batch, capacity: max(5, 2 * workers), seed: seed)
     }
 
-    /// NHWC with the color of all frames first (3 channels each), then, with `qp`, one QP plane per frame.
-    static func packLow(_ planes: [[Float]], qp: [[Float]]? = nil, width: Int, height: Int) -> [Float] {
+    /// NHWC with the color of all frames first (3 channels each), then the `coding` planes as they come (QP planes of every frame,
+    /// then their type planes; see `SimpleSR.planes`).
+    static func packLow(_ planes: [[Float]], coding: [[Float]] = [], width: Int, height: Int) -> [Float] {
         let plane = width * height
-        let channels = 3 * planes.count + (qp?.count ?? 0)
+        let channels = 3 * planes.count + coding.count
         var out = [Float](repeating: 0, count: height * width * channels)
         for y in 0..<height {
             for x in 0..<width {
@@ -136,7 +147,7 @@ final class TrainDataset {
                         channel += 1
                     }
                 }
-                for map in qp ?? [] {
+                for map in coding {
                     out[(pix * channels) + channel] = map[pix]
                     channel += 1
                 }
@@ -184,7 +195,6 @@ final class TrainCursor {
     private let pool: SourcePool
     private let degrade: DegradeConfig
     private let config: TrainConfig
-    private let unknownChance: Float
     private let seed: UInt64
     private var rng: SplitMix64
     /// Each open VideoToolbox decoder keeps its own pool of 4K pictures in VTDecoderXPCService (about 150 MB).
@@ -206,12 +216,11 @@ final class TrainCursor {
     private let context: OpaquePointer
     private let scaler = FrameScaler()
 
-    init(scanner: SourceScan, pool: SourcePool, degrade: DegradeConfig, config: TrainConfig, unknownChance: Float, seed: UInt64) {
+    init(scanner: SourceScan, pool: SourcePool, degrade: DegradeConfig, config: TrainConfig, seed: UInt64) {
         self.scanner = scanner
         self.pool = pool
         self.degrade = degrade
         self.config = config
-        self.unknownChance = unknownChance
         self.seed = seed
         self.rng = SplitMix64(seed: seed)
         self.handles = LRUHandleCache(limit: Self.slotsPerWorker)
@@ -221,25 +230,19 @@ final class TrainCursor {
 
     deinit { degrade_free(context) }
 
-    func batch(_ size: Int) throws -> (low: MLXArray, high: MLXArray, condition: MLXArray) {
-        var lows: [MLXArray] = []
-        var highs: [MLXArray] = []
-        var conds: [MLXArray] = []
-        while lows.count < size {
-            let sample: TrainSample
+    func batch(_ size: Int) throws -> TrainBatch {
+        var samples: [TrainSample] = []
+        while samples.count < size {
             do {
-                sample = try nextSample(rng: &rng)
+                samples.append(try nextSample(rng: &rng))
             } catch let failure as SourceFailure {
                 // The file is blocked until it changes; the next draw takes another one.
                 scanner.block(failure.source, failure.error)
                 drop(failure.source)
                 continue
             }
-            lows.append(sample.low)
-            highs.append(sample.high)
-            conds.append(sample.condition)
         }
-        return (concatenated(lows, axis: 0), concatenated(highs, axis: 0), concatenated(conds, axis: 0))
+        return TrainBatch(samples)
     }
 
     /// Val sample `index`, drawn from its own seed.
@@ -374,10 +377,11 @@ final class TrainCursor {
         let mbW = (w + 15) / 16, mbH = (h + 15) / 16
         var decoded = [Float](repeating: 0, count: count * w * h * 3)
         var qp = [UInt8](repeating: 0, count: count * mbW * mbH)
+        var types = [UInt8](repeating: 0, count: count)
         let status = plan.preset.withCString { preset in
             var encode = plan.encode
             encode.preset = preset
-            return degrade_encode(context, &encode, pixels, Int32(count), Int32(w), Int32(h), &decoded, &qp, Int32(qp.count))
+            return degrade_encode(context, &encode, pixels, Int32(count), Int32(w), Int32(h), &decoded, &qp, Int32(qp.count), &types)
         }
         if status != 0 {
             throw CLIError("\(source.path) ab Bild \(start) (\(plan.label)): \(String(cString: degrade_error(context)))")
@@ -387,27 +391,25 @@ final class TrainCursor {
         let lowPlanes = decoded.withUnsafeBufferPointer { buffer in
             window.map { TrainDataset.cut(buffer, index: $0, fullWidth: w, fullHeight: h, x: lx, y: ly, width: lw, height: lh) }
         }
-        let qpPlanes = config.qpMap
-            ? window.map { k in
-                QPMap(mbWidth: mbW, mbHeight: mbH, values: Array(qp[k * mbW * mbH ..< (k + 1) * mbW * mbH]))
-                    .plane(x: lx, y: ly, width: lw, height: lh)
-            }
-            : nil
+        let maps = window.map { k in
+            QPMap(mbWidth: mbW, mbHeight: mbH, values: Array(qp[k * mbW * mbH ..< (k + 1) * mbW * mbH]), type: Int(types[k]))
+        }
+        let codingPlanes = config.codingMap
+            ? maps.map { $0.plane(x: lx, y: ly, width: lw, height: lh) } + maps.map { $0.typePlane(width: lw, height: lh) }
+            : []
         ValClock.degrade += Date().timeIntervalSince(tDegrade)
 
         let tPrep = Date()
-        let lowNHWC = TrainDataset.packLow(lowPlanes, qp: qpPlanes, width: lw, height: lh)
+        let lowNHWC = TrainDataset.packLow(lowPlanes, coding: codingPlanes, width: lw, height: lh)
         let highNHWC = TrainDataset.planarToNHWC(highPlanar, width: cropW, height: cropH)
-        let unknown = unknownChance > 0 && rng.unit() < unknownChance
-        let codec: SourceCodec = unknown ? .unknown : plan.codec
+        let codec = plan.codec
         let sample = TrainSample(
-            low: MLXArray(lowNHWC, [1, lh, lw, (config.qpMap ? 4 : 3) * config.inFrames]),
+            low: MLXArray(lowNHWC, [1, lh, lw, SimpleSR.planes(codingMap: config.codingMap) * config.inFrames]),
             high: MLXArray(highNHWC, [1, cropH, cropW, 3]),
             condition: MLXArray(
                 Array(codec.vector(controls: plan.controls, lowHeight: lowHeight).prefix(config.netConditionSize)),
                 [1, config.netConditionSize]
             ),
-            unknown: unknown,
             meta: TrainSampleMeta(name: source.name, frame: start + target, lowHeight: lowHeight, degrade: plan.label, codec: plan.codec, controls: plan.controls)
         )
         ValClock.preprocess += Date().timeIntervalSince(tPrep)
@@ -436,8 +438,9 @@ final class TrainCursor {
                 if sequential { slots[turn] = Slot() }
                 throw SourceFailure(source: source, error: error)
             }
-            let plan = DegradePlan(recipe: pickRecipe(&rng), sourceFPS: handle.fps, rng: &rng)
-            let pre = Self.integer(degrade.prerollRange, &rng)
+            var plan = DegradePlan(recipe: pickRecipe(&rng), sourceFPS: handle.fps, rng: &rng)
+            var pre = Self.integer(degrade.prerollRange, &rng)
+            plan.placeKeyframes(pre: &pre, rng: &rng)
             let post = Self.integer(degrade.trailRange, &rng)
             // Low pictures pre + inFrames + post; a stage that changes the rate (`interlace`) makes each of them from
             // `ratio` target pictures, so the window holds that many more.
@@ -508,7 +511,7 @@ struct SourcePool {
 /// A worker starts a batch only while queued plus in-progress batches stay below the capacity, so each
 /// batch taken starts exactly one new one and the background load stays even.
 final class TrainPrefetcher: @unchecked Sendable {
-    typealias Batch = (low: MLXArray, high: MLXArray, condition: MLXArray)
+    typealias Batch = TrainBatch
 
     private let lock = NSCondition()
     private var items: [Result<Batch, Error>] = []

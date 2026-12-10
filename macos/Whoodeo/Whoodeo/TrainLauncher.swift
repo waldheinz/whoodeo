@@ -30,25 +30,28 @@ enum TrainLauncher {
             .appendingPathComponent("train.log")
     }
 
-    /// Command line from `TrainParameterSpec`. Fine-tune and resume leave out the architecture.
-    static func arguments(mode: Mode, config: TrainConfig) -> [String] {
-        var args: [String]
-        let label = config.label.map { ["--label", $0] } ?? []
+    /// Writes the run config file for `whoodeo-train train <config.json>`: the form's parameters, with the degradation
+    /// toolbox `degrade` inline (from a chosen run config or the run folder's config.json). Fine-tune sets
+    /// `parent_checkpoint_id`.
+    /// The file goes to a temporary folder; the trainer copies it unchanged to `Models/<run>/config.json`.
+    static func writeRunConfig(mode: Mode, config base: TrainConfig, degrade: [String: Any]) throws -> URL {
+        var config = base
         switch mode {
-        case .new: args = ["start", "--name", config.name] + label
-        case .fineTune(let id): args = ["start", "--name", config.name, "--from", String(id)] + label
-        case .resume(let name): args = ["resume", name]
+        case .new:
+            config.parentCheckpointID = nil
+        case .fineTune(let id):
+            config.parentCheckpointID = id
+        case .resume(let name):
+            config.name = name
         }
-        for spec in TrainParameterSpec.all {
-            if spec.scope == .newOnly && mode.locksArchitecture { continue }
-            let text = spec.read(config)
-            if case .bool = spec.kind {
-                args.append(text == "true" ? "--\(spec.flag)" : "--no-\(spec.flag)")
-            } else {
-                args += ["--\(spec.flag)", text]
-            }
-        }
-        return args
+        let data = try TrainRunConfig.data(config: config, degrade: degrade)
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("whoodeo-run-configs", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent(TrainRunConfig.fileName)
+        try data.write(to: url, options: .atomic)
+        return url
     }
 
     /// Spawns the trainer with `setsid`, stdin from /dev/null and the log appended.

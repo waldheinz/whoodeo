@@ -6,14 +6,17 @@ nonisolated struct FrameSize: Hashable {
     var height: Int
 }
 
-/// The quantizer of every 16×16 macroblock of one picture (H.264 luma QP, or MPEG qscale converted to that scale, row by row). A net with
-/// `qp_map` gets it as one more plane per input frame: QP / 51, each block spread over its 16×16 pixels.
+/// How one picture was coded: the quantizer of every 16×16 macroblock (H.264 luma QP, or MPEG qscale converted to that scale, row by row)
+/// and its coding type (0 I, 1 P, 2 B). A net with `coding_map` gets both per input frame where the frames are mixed (see `SimpleSR`).
 nonisolated struct QPMap: Sendable {
     static let maxQP: Float = 51
+    static let typeNames = ["I", "P", "B"]
 
     let mbWidth: Int
     let mbHeight: Int
     let values: [UInt8]
+    /// 0 I, 1 P, 2 B.
+    let type: Int
 
     /// The map of the picture `source_frame` decoded last. Throws when it came without one.
     static func read(from reader: OpaquePointer) throws -> QPMap {
@@ -26,7 +29,14 @@ nonisolated struct QPMap: Sendable {
             return source_qp(reader, base, Int32(buffer.count), &mbWidth, &mbHeight)
         }
         guard status == 0 else { throw CLIError(String(cString: source_error(reader))) }
-        return QPMap(mbWidth: Int(mbWidth), mbHeight: Int(mbHeight), values: values)
+        let type = Int(source_frame_type(reader))
+        guard (0...2).contains(type) else { throw CLIError("Bild ohne Frame-Typ (I/P/B)") }
+        return QPMap(mbWidth: Int(mbWidth), mbHeight: Int(mbHeight), values: values, type: type)
+    }
+
+    /// The type plane of a window: I 0, P 0.5, B 1 on every pixel (`SimpleSR` turns it into a one-hot).
+    func typePlane(width: Int, height: Int) -> [Float] {
+        [Float](repeating: Float(type) / 2, count: width * height)
     }
 
     /// QP / 51 of the pixels of a window of the picture, row by row. Blocks are copied, not interpolated.
@@ -53,8 +63,8 @@ nonisolated struct PackageInfo {
     var conditionSize: Int
     /// Pictures per source frame: 2 for a net that splits a blend into both fields (double rate).
     var outFrames: Int = 1
-    /// The net takes the block QPs of every input frame as an extra plane (see `QPMap`).
-    var qpMap: Bool = false
+    /// The net takes the block QPs and the type of every input frame as two extra planes (see `QPMap`, `SimpleSR.planes`).
+    var codingMap: Bool = false
 
     var takesCondition: Bool { conditionSize > 0 }
     /// The controls of the condition vector the net was trained with.
@@ -74,13 +84,34 @@ nonisolated struct PackageInfo {
 }
 
 /// Which film and source frames a window stack holds, so the MLX model can reuse the
-/// per-frame features of frames it saw in the previous window.
+/// per-frame features of frames it saw in the previous window (`FrameKey`).
 nonisolated struct FrameKeys {
     var film: URL
     var slots: [Int]
     /// Per slot: 0 for the source frame as decoded, otherwise which computed frame stands there
     /// (a time plan's reconstruction), so it never shares features with the plain frame.
     var variants: [Int] = []
+
+    /// One key per slot for a picture of this size and this condition vector. Slots that repeat an edge frame get equal keys.
+    func keys(width: Int, height: Int, condition: [Float]) -> [FrameKey] {
+        slots.indices.map { index in
+            FrameKey(
+                film: film, slot: slots[index], variant: variants.indices.contains(index) ? variants[index] : 0,
+                width: width, height: height, condition: condition
+            )
+        }
+    }
+}
+
+/// What the per-frame features of a net depend on besides its weights: the pixels (film and source frame,
+/// or the computed frame of a time plan), the size, and the condition through FiLM.
+nonisolated struct FrameKey: Hashable {
+    var film: URL
+    var slot: Int
+    var variant: Int
+    var width: Int
+    var height: Int
+    var condition: [Float]
 }
 
 nonisolated struct Prediction {
@@ -139,7 +170,7 @@ nonisolated final class Predictor {
             info = PackageInfo(
                 arch: SimpleSR.arch, blocks: c.blocks, channels: c.channels,
                 step: c.step, inFrames: c.in_frames, conditionSize: simple.conditionSize, outFrames: simple.outFrames,
-                qpMap: simple.qpMap, controls: FilmControl.named(c.controls)
+                codingMap: simple.codingMap, controls: FilmControl.named(c.controls)
             )
         case let align as MLXAlignModel:
             let c = align.config
@@ -151,10 +182,10 @@ nonisolated final class Predictor {
         default:
             throw CLIError("unbekannte Modell-Architektur in \(url.lastPathComponent)")
         }
-        if info.takesCondition {
-            setCondition(.unknown, controls: [:])
-        }
     }
+
+    /// Whether a codec was set for a `-cond` model.
+    var hasCondition: Bool { condition != nil }
 
     /// `controls` are the app's slider positions (`FilmControl.grid`). They are turned into the physical
     /// values the net was trained with (`FilmControl.physical(slider:)`).
@@ -172,7 +203,7 @@ nonisolated final class Predictor {
         if let problem = info.shapeError(width: width, height: height) {
             throw CLIError(problem)
         }
-        let count = info.inFrames * (info.qpMap ? 4 : 3) * height * width
+        let count = info.inFrames * SimpleSR.planes(codingMap: info.codingMap) * height * width
         guard stack.count == count else {
             throw CLIError("Stapel hat \(stack.count) Werte, erwartet \(count)")
         }

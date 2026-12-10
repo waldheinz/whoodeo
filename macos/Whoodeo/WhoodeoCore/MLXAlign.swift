@@ -47,16 +47,6 @@ nonisolated final class MLXAlignModel {
     let mean = MLXArray([Float(0.485), 0.456, 0.406])
     let std = MLXArray([Float(0.229), 0.224, 0.225])
 
-    /// What the front features of one frame depend on besides the model: its pixels
-    /// (film and source frame), the size, and the condition through FiLM.
-    private struct FrameKey: Hashable {
-        var film: URL
-        var slot: Int
-        var variant: Int
-        var width: Int
-        var height: Int
-        var condition: [Float]
-    }
     /// Front features (stem and the low-resolution blocks) of the last window's frames.
     /// The next window of a run shares two of them; a seek, another film, size, or
     /// condition just misses. The features of a frame do not depend on its neighbors,
@@ -490,18 +480,7 @@ nonisolated final class MLXAlignModel {
         let channels = 3 * config.in_frames
         let low = MLXArray(stack, [1, channels, height, width]).transposed(0, 2, 3, 1)
         let cond = MLXArray(condition, [1, config.condition_size])
-        let keys = frames.map { frames in
-            frames.slots.indices.map { index in
-                FrameKey(
-                    film: frames.film,
-                    slot: frames.slots[index],
-                    variant: frames.variants.indices.contains(index) ? frames.variants[index] : 0,
-                    width: width,
-                    height: height,
-                    condition: condition
-                )
-            }
-        }
+        let keys = frames?.keys(width: width, height: height, condition: condition)
         var next: [FrameKey: MLXArray] = [:]
         let out = self(low, condition: cond) { index, compute in
             guard let keys, keys.indices.contains(index) else { return compute() }

@@ -78,6 +78,8 @@ struct SourceFile {
     int qpWidth;
     int qpHeight;
     int qpValid;
+    // Its coding type (source_type_from_frame).
+    int pictType;
     char error[512];
 };
 
@@ -1232,6 +1234,15 @@ static int clip_unreadable_tail(SourceFile *file) {
     return -1;
 }
 
+int source_type_from_frame(const AVFrame *frame) {
+    switch (frame->pict_type) {
+    case AV_PICTURE_TYPE_I: case AV_PICTURE_TYPE_SI: return 0;
+    case AV_PICTURE_TYPE_P: case AV_PICTURE_TYPE_SP: case AV_PICTURE_TYPE_S: return 1;
+    case AV_PICTURE_TYPE_B: case AV_PICTURE_TYPE_BI: return 2;
+    default: return -1;
+    }
+}
+
 int source_qp_from_frame(enum AVCodecID id, const AVFrame *frame, uint8_t **qp, int *capacity, int *mbWidth, int *mbHeight) {
     int mpeg = id == AV_CODEC_ID_MPEG4 || id == AV_CODEC_ID_MPEG2VIDEO || id == AV_CODEC_ID_MPEG1VIDEO
         || id == AV_CODEC_ID_MSMPEG4V1 || id == AV_CODEC_ID_MSMPEG4V2 || id == AV_CODEC_ID_MSMPEG4V3;
@@ -1270,6 +1281,7 @@ static int capture_qp(SourceFile *file, const AVFrame *frame) {
     file->qpValid = 0;
     int status = source_qp_from_frame(file->dec->codec_id, frame, &file->qp, &file->qpCapacity, &file->qpWidth, &file->qpHeight);
     file->qpValid = status == 1;
+    file->pictType = source_type_from_frame(frame);
     return status == -1;
 }
 
@@ -1287,7 +1299,10 @@ int source_frame(SourceFile *file, int index, float *rgb, int capacity, int *wid
     if (bare && index > 0 && arrive(file, index - 1) == 0) {
         // The MPEG-4 decoder gives the last picture of a stream with B-frames out of its flush without
         // parameters. Its blocks are not known, so it takes the map of the picture before it.
+        // The type stays the picture's own.
+        int type = file->pictType;
         capture_qp(file, file->frame);
+        file->pictType = type;
         av_frame_unref(file->frame);
         file->positioned = 0;
         file->nextIndex = -1;
@@ -1366,6 +1381,10 @@ CVPixelBufferRef source_frame_pixels(SourceFile *file, int index, SourceColor *c
     file->nextIndex = index + 1;
     file->positioned = 1;
     return pixels;
+}
+
+int source_frame_type(const SourceFile *file) {
+    return file->qpValid ? file->pictType : -1;
 }
 
 int source_qp(SourceFile *file, uint8_t *qp, int capacity, int *mbWidth, int *mbHeight) {

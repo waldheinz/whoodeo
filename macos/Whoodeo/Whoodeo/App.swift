@@ -98,7 +98,7 @@ nonisolated enum CLI {
     Whoodeo --export model.mlxmodel video out.mov [--frames N] [--codec hevc|prores|prores4444]
     Whoodeo --pace model.mlxmodel video [--frames N]
     Whoodeo --vae-roundtrip picture-or-video
-    Whoodeo --upscale model.mlxmodel video index [out.f32] [--source-codec auto|h264|mpeg4|mpeg2|unknown] [--timing on|off]
+    Whoodeo --upscale model.mlxmodel video index [out.f32] [--source-codec auto|h264|mpeg4|mpeg2] [--timing on|off]
     Whoodeo --decimate video
     Whoodeo --move-cache folder|default
 
@@ -200,7 +200,7 @@ nonisolated enum CLI {
         let last = min(count + 2, film.facts.count)
         for index in 0..<last {
             let decodeStart = CFAbsoluteTimeGetCurrent()
-            let window = try wait { try await film.window(at: index, frames: predictor.info.inFrames, qp: predictor.info.qpMap) }
+            let window = try wait { try await film.window(at: index, frames: predictor.info.inFrames, coding: predictor.info.codingMap) }
             let decode = (CFAbsoluteTimeGetCurrent() - decodeStart) * 1000
             let modelStart = CFAbsoluteTimeGetCurrent()
             let predicted = try predictor.predict(
@@ -273,9 +273,11 @@ nonisolated enum CLI {
     }
 
     /// The codec the window would feed: automatic follows the film, or a fixed choice.
-    static func wantedCodec(_ choice: CodecChoice, film: SourceCodec) -> SourceCodec {
+    /// Nil when automatic and the film's codec has no mapping; a `-cond` package then refuses to run.
+    static func wantedCodec(_ choice: CodecChoice, film: SourceCodec?) -> SourceCodec? {
         choice.resolve(film: film)
     }
+
 
     /// Cache suffix of a `-cond` package, nil without FiLM.
     private static func conditionTag(package: URL, codec: SourceCodec?) -> String? {
@@ -307,7 +309,8 @@ nonisolated enum CLI {
         let (package, codec) = resolvePackage(paths[0], choice: choice ?? .auto, film: probe.facts)
         let predictor = try Predictor(url: package)
         if predictor.info.takesCondition {
-            predictor.setCondition(codec ?? .unknown, controls: [:])
+            guard let codec else { throw CLIError("Der Codec des Films ist keinem Trainingscodec (h264, MPEG-4, MPEG-2) zugeordnet. Bitte im Codec-Menü einen wählen.") }
+            predictor.setCondition(codec, controls: [:])
         }
         var preprocess = FilmLibrary.load().films.first { $0.path == video.path }?.preprocess ?? .none
         if let timing { preprocess.timing = timing }
@@ -318,7 +321,7 @@ nonisolated enum CLI {
         let tag = FrameStore.archiveTag(conditionTag(package: package, codec: codec), film.map, fields: film.fields)
         let store = try FrameStore.open(filmID: id, model: package, count: film.facts.count, condition: tag)
         defer { store.flush() }
-        fputs("Film-Codec \(film.facts.codecName) → \(film.facts.codec.rawValue)\n", stdout)
+        fputs("Film-Codec \(film.facts.codecName) → \(film.facts.codec?.rawValue ?? "-")\n", stdout)
         fputs("Paket \(package.lastPathComponent) · Codec \(codec?.rawValue ?? "-")\n", stdout)
         fputs("Cache \(id.prefix(12))…/\(FrameStore.folderName(model: package, condition: tag).prefix(12))…\n", stdout)
         var image: [Float]
@@ -363,7 +366,8 @@ nonisolated enum CLI {
         }
         let predictor = try Predictor(url: modelURL)
         if predictor.info.takesCondition {
-            predictor.setCondition(sourceCodec ?? .unknown, controls: [:])
+            guard let sourceCodec else { throw CLIError("Der Codec des Films ist keinem Trainingscodec (h264, MPEG-4, MPEG-2) zugeordnet. Bitte im Codec-Menü einen wählen.") }
+            predictor.setCondition(sourceCodec, controls: [:])
         }
         let id = try FilmLibrary.mutate { list in
             let id = try FilmLibrary.insert(video, into: &list)

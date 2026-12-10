@@ -219,6 +219,8 @@ nonisolated final class Engine: @unchecked Sendable {
         guard let film, let predictor else { throw CLIError("kein Modell") }
         if let condition {
             predictor.setCondition(condition.codec, controls: condition.controls)
+        } else if predictor.info.takesCondition, !predictor.hasCondition {
+            throw CLIError("Der Codec des Films ist keinem Trainingscodec (h264, MPEG-4, MPEG-2) zugeordnet. Bitte im Codec-Menü einen wählen.")
         }
         // With two fields per frame one run yields both pictures; both are kept.
         let computed = try Self.wait { try await Self.predictPictures(index, film: film, predictor: predictor) }
@@ -246,7 +248,7 @@ nonisolated final class Engine: @unchecked Sendable {
     static func predictPictures(
         _ index: Int, film: Film, predictor: Predictor
     ) async throws -> [(index: Int, rgb: [Float], width: Int, height: Int)] {
-        let window = try await film.window(at: index, frames: predictor.info.inFrames, qp: predictor.info.qpMap)
+        let window = try await film.window(at: index, frames: predictor.info.inFrames, coding: predictor.info.codingMap)
         let predicted = try predictor.predict(
             stack: window.stack,
             width: window.current.width,

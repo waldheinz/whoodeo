@@ -1,0 +1,928 @@
+{
+  "name": "simple-5f-coding-no-vgg",
+  "arch": "simple",
+  "batch": 2,
+  "blocks": 6,
+  "channels": 128,
+  "codec_cond": true,
+  "coding_map": true,
+  "crop_size": 384,
+  "d_lr": 0.0001,
+  "d_warmup": 200,
+  "decay_steps": 9803,
+  "degrade": {
+    "low_height": [
+      240,
+      720
+    ],
+    "margin": [
+      32,
+      64
+    ],
+    "preroll": [
+      0,
+      12
+    ],
+    "trail": [
+      0,
+      2
+    ],
+    "recipes": [
+      {
+        "name": "x264",
+        "weight": 1,
+        "stages": [
+          {
+            "type": "decimate",
+            "factor": 2,
+            "min_fps": 40
+          },
+          {
+            "type": "scale",
+            "filter": [
+              "bicubic"
+            ]
+          },
+          {
+            "type": "blur",
+            "sigma": {
+              "normal": [
+                0.6,
+                0.4
+              ],
+              "clip": [
+                0,
+                1.6
+              ]
+            },
+            "p": {
+              "loguniform": [
+                1.2,
+                12
+              ]
+            },
+            "b": {
+              "uniform": [
+                0,
+                0.2
+              ],
+              "zero": 0.5
+            }
+          },
+          {
+            "type": "x264",
+            "preset": "medium",
+            "gop": {
+              "choice": [
+                12,
+                25,
+                30,
+                50,
+                100,
+                112,
+                150,
+                180,
+                300
+              ],
+              "weights": [
+                2,
+                1,
+                8,
+                1,
+                1,
+                1,
+                3,
+                2,
+                17
+              ]
+            },
+            "bframes": {
+              "choice": [
+                0,
+                1,
+                2,
+                3
+              ],
+              "weights": [
+                23,
+                1,
+                8,
+                4
+              ]
+            },
+            "iratio": {
+              "lognormal": [
+                1.4,
+                0.147
+              ],
+              "clip": [
+                1,
+                2
+              ]
+            },
+            "bratio": {
+              "lognormal": [
+                2.2,
+                0.12
+              ],
+              "clip": [
+                1.5,
+                2.8
+              ]
+            },
+            "aq": {
+              "choice": [
+                0,
+                0.8,
+                1.0,
+                1.2,
+                1.5
+              ],
+              "weights": [
+                23,
+                3,
+                5,
+                4,
+                1
+              ]
+            },
+            "crf": {
+              "choice": [
+                16,
+                19,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                35,
+                38,
+                41
+              ],
+              "weights": [
+                1,
+                2,
+                5,
+                1,
+                2,
+                4,
+                6,
+                4,
+                2,
+                3,
+                2,
+                2,
+                1,
+                1,
+                1,
+                1
+              ],
+              "jitter": 0.5
+            }
+          }
+        ]
+      },
+      {
+        "name": "mpeg4",
+        "weight": 1,
+        "stages": [
+          {
+            "type": "decimate",
+            "factor": 2,
+            "min_fps": 40
+          },
+          {
+            "type": "scale",
+            "filter": [
+              "bicubic"
+            ]
+          },
+          {
+            "type": "blur",
+            "sigma": {
+              "normal": [
+                0.6,
+                0.4
+              ],
+              "clip": [
+                0,
+                1.6
+              ]
+            },
+            "p": {
+              "loguniform": [
+                1.2,
+                12
+              ]
+            },
+            "b": {
+              "uniform": [
+                0,
+                0.2
+              ],
+              "zero": 0.5
+            }
+          },
+          {
+            "type": "mpeg4",
+            "gop": {
+              "choice": [
+                10,
+                12,
+                19,
+                25,
+                30,
+                50,
+                75,
+                100,
+                150,
+                180,
+                225,
+                300
+              ],
+              "weights": [
+                1,
+                2,
+                1,
+                1,
+                2,
+                1,
+                1,
+                4,
+                28,
+                2,
+                1,
+                103
+              ]
+            },
+            "bframes": {
+              "choice": [
+                0,
+                1,
+                2
+              ],
+              "weights": [
+                30,
+                101,
+                16
+              ]
+            },
+            "iratio": {
+              "lognormal": [
+                1.18,
+                0.15
+              ],
+              "clip": [
+                0.8,
+                1.8
+              ]
+            },
+            "bratio": {
+              "lognormal": [
+                1.59,
+                0.105
+              ],
+              "clip": [
+                1.1,
+                2.2
+              ]
+            },
+            "aq": {
+              "choice": [
+                0,
+                1
+              ],
+              "weights": [
+                138,
+                9
+              ]
+            },
+            "qscale": {
+              "choice": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                11,
+                13,
+                18,
+                20,
+                28
+              ],
+              "weights": [
+                1,
+                19,
+                36,
+                35,
+                25,
+                20,
+                3,
+                2,
+                2,
+                2,
+                1,
+                1,
+                4
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "yadif-x264",
+        "weight": 1,
+        "stages": [
+          {
+            "type": "scale",
+            "filter": [
+              "bicubic"
+            ]
+          },
+          {
+            "type": "blur",
+            "sigma": {
+              "normal": [
+                0.6,
+                0.4
+              ],
+              "clip": [
+                0,
+                1.6
+              ]
+            },
+            "p": {
+              "loguniform": [
+                1.2,
+                12
+              ]
+            },
+            "b": {
+              "uniform": [
+                0,
+                0.2
+              ],
+              "zero": 0.5
+            }
+          },
+          {
+            "type": "interlace",
+            "min_fps": 40
+          },
+          {
+            "type": "x264",
+            "preset": "medium",
+            "gop": {
+              "choice": [
+                12,
+                25,
+                30,
+                50,
+                100,
+                112,
+                150,
+                180,
+                300
+              ],
+              "weights": [
+                2,
+                1,
+                8,
+                1,
+                1,
+                1,
+                3,
+                2,
+                17
+              ]
+            },
+            "bframes": {
+              "choice": [
+                0,
+                1,
+                2,
+                3
+              ],
+              "weights": [
+                23,
+                1,
+                8,
+                4
+              ]
+            },
+            "iratio": {
+              "lognormal": [
+                1.4,
+                0.147
+              ],
+              "clip": [
+                1,
+                2
+              ]
+            },
+            "bratio": {
+              "lognormal": [
+                2.2,
+                0.12
+              ],
+              "clip": [
+                1.5,
+                2.8
+              ]
+            },
+            "aq": {
+              "choice": [
+                0,
+                0.8,
+                1.0,
+                1.2,
+                1.5
+              ],
+              "weights": [
+                23,
+                3,
+                5,
+                4,
+                1
+              ]
+            },
+            "crf": {
+              "choice": [
+                16,
+                19,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                35,
+                38,
+                41
+              ],
+              "weights": [
+                1,
+                2,
+                5,
+                1,
+                2,
+                4,
+                6,
+                4,
+                2,
+                3,
+                2,
+                2,
+                1,
+                1,
+                1,
+                1
+              ],
+              "jitter": 0.5
+            }
+          }
+        ]
+      },
+      {
+        "name": "yadif-mpeg4",
+        "weight": 1,
+        "stages": [
+          {
+            "type": "scale",
+            "filter": [
+              "bicubic"
+            ]
+          },
+          {
+            "type": "blur",
+            "sigma": {
+              "normal": [
+                0.6,
+                0.4
+              ],
+              "clip": [
+                0,
+                1.6
+              ]
+            },
+            "p": {
+              "loguniform": [
+                1.2,
+                12
+              ]
+            },
+            "b": {
+              "uniform": [
+                0,
+                0.2
+              ],
+              "zero": 0.5
+            }
+          },
+          {
+            "type": "interlace",
+            "min_fps": 40
+          },
+          {
+            "type": "mpeg4",
+            "gop": {
+              "choice": [
+                10,
+                12,
+                19,
+                25,
+                30,
+                50,
+                75,
+                100,
+                150,
+                180,
+                225,
+                300
+              ],
+              "weights": [
+                1,
+                2,
+                1,
+                1,
+                2,
+                1,
+                1,
+                4,
+                28,
+                2,
+                1,
+                103
+              ]
+            },
+            "bframes": {
+              "choice": [
+                0,
+                1,
+                2
+              ],
+              "weights": [
+                30,
+                101,
+                16
+              ]
+            },
+            "iratio": {
+              "lognormal": [
+                1.18,
+                0.15
+              ],
+              "clip": [
+                0.8,
+                1.8
+              ]
+            },
+            "bratio": {
+              "lognormal": [
+                1.59,
+                0.105
+              ],
+              "clip": [
+                1.1,
+                2.2
+              ]
+            },
+            "aq": {
+              "choice": [
+                0,
+                1
+              ],
+              "weights": [
+                138,
+                9
+              ]
+            },
+            "qscale": {
+              "choice": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                11,
+                13,
+                18,
+                20,
+                28
+              ],
+              "weights": [
+                1,
+                19,
+                36,
+                35,
+                25,
+                20,
+                3,
+                2,
+                2,
+                2,
+                1,
+                1,
+                4
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "mpeg2",
+        "weight": 1,
+        "stages": [
+          {
+            "type": "decimate",
+            "factor": 2,
+            "min_fps": 40
+          },
+          {
+            "type": "scale",
+            "filter": [
+              "bicubic"
+            ]
+          },
+          {
+            "type": "blur",
+            "sigma": {
+              "normal": [
+                0.6,
+                0.4
+              ],
+              "clip": [
+                0,
+                1.6
+              ]
+            },
+            "p": {
+              "loguniform": [
+                1.2,
+                12
+              ]
+            },
+            "b": {
+              "uniform": [
+                0,
+                0.2
+              ],
+              "zero": 0.5
+            }
+          },
+          {
+            "type": "mpeg2",
+            "gop": {
+              "choice": [
+                15,
+                17,
+                18,
+                60,
+                69,
+                75
+              ],
+              "weights": [
+                9,
+                1,
+                5,
+                1,
+                1,
+                4
+              ]
+            },
+            "bframes": {
+              "choice": [
+                2,
+                3
+              ],
+              "weights": [
+                15,
+                6
+              ]
+            },
+            "iratio": {
+              "lognormal": [
+                1.05,
+                0.365
+              ],
+              "clip": [
+                0.6,
+                2
+              ]
+            },
+            "bratio": {
+              "lognormal": [
+                1.39,
+                0.222
+              ],
+              "clip": [
+                1,
+                2.5
+              ]
+            },
+            "aq": {
+              "choice": [
+                0,
+                1
+              ],
+              "weights": [
+                1,
+                20
+              ]
+            },
+            "qscale": {
+              "choice": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                9
+              ],
+              "weights": [
+                2,
+                3,
+                11,
+                1,
+                3,
+                1,
+                1
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "yadif-mpeg2",
+        "weight": 1,
+        "stages": [
+          {
+            "type": "scale",
+            "filter": [
+              "bicubic"
+            ]
+          },
+          {
+            "type": "blur",
+            "sigma": {
+              "normal": [
+                0.6,
+                0.4
+              ],
+              "clip": [
+                0,
+                1.6
+              ]
+            },
+            "p": {
+              "loguniform": [
+                1.2,
+                12
+              ]
+            },
+            "b": {
+              "uniform": [
+                0,
+                0.2
+              ],
+              "zero": 0.5
+            }
+          },
+          {
+            "type": "interlace",
+            "min_fps": 40
+          },
+          {
+            "type": "mpeg2",
+            "gop": {
+              "choice": [
+                15,
+                17,
+                18,
+                60,
+                69,
+                75
+              ],
+              "weights": [
+                9,
+                1,
+                5,
+                1,
+                1,
+                4
+              ]
+            },
+            "bframes": {
+              "choice": [
+                2,
+                3
+              ],
+              "weights": [
+                15,
+                6
+              ]
+            },
+            "iratio": {
+              "lognormal": [
+                1.05,
+                0.365
+              ],
+              "clip": [
+                0.6,
+                2
+              ]
+            },
+            "bratio": {
+              "lognormal": [
+                1.39,
+                0.222
+              ],
+              "clip": [
+                1,
+                2.5
+              ]
+            },
+            "aq": {
+              "choice": [
+                0,
+                1
+              ],
+              "weights": [
+                1,
+                20
+              ]
+            },
+            "qscale": {
+              "choice": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                9
+              ],
+              "weights": [
+                2,
+                3,
+                11,
+                1,
+                3,
+                1,
+                1
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "dtype": "fp32",
+  "encoder_blocks": [
+    2,
+    4
+  ],
+  "frame_blocks": 3,
+  "frame_channels": 64,
+  "grad_accum": 2,
+  "hidden": false,
+  "in_frames": 5,
+  "levels": [
+    "128x8"
+  ],
+  "log_every": 1,
+  "lr": 0.00012,
+  "out_frames": 1,
+  "save_every": 2000,
+  "schedule": "wsd",
+  "seed": 42,
+  "spynet_lr_scale": 0.1,
+  "steps": 0,
+  "train_spynet": false,
+  "val_count": 64,
+  "val_every": 2000,
+  "w_gan": 0,
+  "w_latent": 0,
+  "w_ms_ssim": 10,
+  "w_oklab": 10,
+  "w_vgg": 0,
+  "workers": 8
+}

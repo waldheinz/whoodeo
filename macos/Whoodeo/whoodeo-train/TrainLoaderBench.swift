@@ -16,10 +16,8 @@ enum LoaderBench {
 
         var config = TrainConfig(name: "loader-bench")
         config.arch = SimpleSR.arch
-        config.qpMap = true
-        config.inFrames = 3
+        config.codingMap = true
         config.cropSize = crop == 0 ? nil : crop
-        config.codecUnknown = 0
         try TrainParameterSpec.spec(key: "degrade")!.write(&config, degrade)
         config = try config.validated()
 

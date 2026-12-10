@@ -623,12 +623,14 @@ nonisolated final class WhoodeoDB: Sendable {
         }
         if removeFiles {
             try ValPreview.removeAll(runName: run.name)
-            // train.log from the app and the degrade copy, then the run folder once it is empty.
+            // train.log from the app and the run config copy (and the degrade copy of older runs), then the run folder
+            // once it is empty.
             if !run.name.isEmpty, !run.name.contains("/"), !run.name.hasPrefix(".") {
                 let folder = WhoodeoPaths.modelsDirectory.appendingPathComponent(run.name, isDirectory: true)
                 let fm = FileManager.default
                 try? fm.removeItem(at: folder.appendingPathComponent("train.log"))
                 try? fm.removeItem(at: folder.appendingPathComponent("degrade.json"))
+                try? fm.removeItem(at: folder.appendingPathComponent(TrainRunConfig.fileName))
                 try? fm.removeItem(at: folder.appendingPathComponent(".DS_Store"))
                 if let rest = try? fm.contentsOfDirectory(atPath: folder.path), rest.isEmpty {
                     try? fm.removeItem(at: folder)

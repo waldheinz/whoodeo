@@ -64,7 +64,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
                "latent_up (VAE, SPyNet, FiLM) oder simple (gestapelte Bilder, Residual-Blöcke, PixelShuffle)",
                \.arch, ["latent_up", "simple"]),
         int("in_frames", "in-frames", .architecture, .newOnly, "Eingangsbilder",
-            "Low-Bilder pro Fenster, ungerade, zentriert auf das Ziel", \.inFrames, 1...9, only: "simple"),
+            "Low-Bilder pro Fenster, ungerade, aufeinanderfolgend und zentriert auf das Ziel (5 = −2 bis +2)", \.inFrames, 1...9, only: "simple"),
         int("out_frames", "out-frames", .architecture, .newOnly, "Ausgabebilder",
             "1, oder 2 für beide Halbbilder (25 → 50 Bilder/s; braucht eine Bildraten-Stufe, die der Degradierungs-Baukasten noch nicht hat)",
             \.outFrames, 1...2, only: "simple"),
@@ -76,7 +76,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             "latent_up: Blöcke in der Mitte; simple: Blöcke in voller Größe", \.midBlocks, 1...64),
         TrainParameterSpec(
             key: "levels", flag: "levels", section: .architecture, scope: .newOnly, label: "U-Net-Stufen",
-            help: "Kanäle x Blöcke je halbierter Stufe, z. B. 128x6,128x2; leer = flaches Netz", kind: .list,
+            help: "Kanäle x Blöcke je halbierter Stufe, z. B. 128x8 (Standard) oder 128x6,128x2; leer = flaches Netz", kind: .list,
             read: { $0.levels.map(\.text).joined(separator: ",") },
             write: { config, text in
                 let parts = TrainConfig.intList(text)
@@ -97,11 +97,11 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
             \.frameChannels, 0...256, only: "simple"),
         int("frame_blocks", "frame-blocks", .architecture, .newOnly, "Blöcke je Bild",
             "Residual-Blöcke des Extraktors je Bild, nur mit frame-channels", \.frameBlocks, 0...16, only: "simple"),
-        bool("qp_map", "qp-map", .architecture, .newOnly, "QP-Karte",
-             "Jedes Eingangsbild bekommt seine Block-QPs (16×16, QP/51; MPEG-qscale auf die H.264-Skala umgerechnet) als vierten Kanal in den Extraktor; braucht frame-channels",
-             \.qpMap, only: "simple"),
+        bool("coding_map", "coding-map", .architecture, .newOnly, "QP-Karte und Frame-Typ",
+             "Jedes Eingangsbild bringt seine Block-QPs (16×16, QP/51; MPEG-qscale auf die H.264-Skala umgerechnet) und seinen Frame-Typ (I/P/B, one-hot) mit; beides liegt dort neben seinen Merkmalen, wo die Bilder gemischt werden (vor dem Stem), der Extraktor sieht nur die Farbe",
+             \.codingMap, only: "simple"),
         bool("codec_cond", "codec-cond", .architecture, .newOnly, "Codec-FiLM mit Reglern",
-             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2, unbekannt) und, was die Degradierung mit ihm gemacht hat (Unschärfe-Sigma, Form p und Anhebung b; Regler der App) und die Höhe des Lowbilds, und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
+             "Das Netz kennt den Codec des Lows (h264, mpeg4, mpeg2) und, was die Degradierung mit ihm gemacht hat (Unschärfe-Sigma, Form p und Anhebung b; Regler der App) und die Höhe des Lowbilds, und moduliert jeden Residual-Block per FiLM (Skalierung und Verschiebung je Kanal); --no-codec-cond schaltet es ab",
              \.codecCond, only: "simple"),
         choice("dtype", "dtype", .architecture, .newOnly, "Rechen-Datentyp",
                "fp32 oder bf16 im Training", \.dtype, ["fp32", "bf16"]),
@@ -160,7 +160,7 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
         ),
         TrainParameterSpec(
             key: "degrade", flag: "degrade", section: .data, scope: .always, label: "Degradierung",
-            help: "JSON-Datei mit Lowhöhen und Degradierungs-Rezepten (Beispiel configs/degrade-default.json im Repo); der Lauf trainiert mit seiner Kopie Models/<lauf>/degrade.json",
+            help: "Degradierung als Objekt mit Lowhöhen und allen Rezepten; im Start-Formular der App aus einer gewählten Lauf-Config übernommen",
             kind: .list,
             read: { $0.degrade },
             write: { config, text in
@@ -172,8 +172,6 @@ nonisolated struct TrainParameterSpec: Identifiable, @unchecked Sendable {
                 if let text = any as? String { config.degrade = text }
             }
         ),
-        float("codec_unknown", "codec-unknown", .data, .always, "Codec unbekannt",
-              "Anteil der Trainingsbeispiele mit Codec-Bedingung „unknown“ (alle Slots null)", \.codecUnknown, 0...1),
         int("workers", "workers", .data, .always, "Prefetch-Threads",
             "Threads, die Originale lesen und degradieren; 0 = synchron ohne Hintergrund-Queue", \.workers, 0...32),
         TrainParameterSpec(

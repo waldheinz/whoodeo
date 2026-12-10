@@ -1,9 +1,8 @@
 import Foundation
 
-/// The codec a latent_up with FiLM is told about, in the order of the condition vector's one-hot slots.
-/// Unknown is all slots zero, not a slot of its own.
+/// The codec a latent_up with FiLM is told about, in the order of the condition vector's one-hot slots: always exactly one.
 nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
-    case h264, mpeg4, mpeg2, unknown
+    case h264, mpeg4, mpeg2
 
     var id: String { rawValue }
 
@@ -15,7 +14,6 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
         case .h264: "h264"
         case .mpeg4: "MPEG-4"
         case .mpeg2: "MPEG-2"
-        case .unknown: "unbekannt"
         }
     }
 
@@ -33,25 +31,25 @@ nonisolated enum SourceCodec: String, CaseIterable, Identifiable, Sendable {
         return values
     }
 
-    /// The decoder delivers block QPs (converted to the H.264 scale, see `source_qp`).
-    var givesQP: Bool { self != .unknown }
-
     /// Suffix of a `-cond` package's frame cache for this codec vector.
     var cacheTag: String { rawValue }
 
     /// FFmpeg's codec name of the picture stream. MPEG-4 Part 2 (DivX, XviD) and the
-    /// older Microsoft MPEG-4 (DivX 3) are mpeg4, MPEG-1 and MPEG-2 are mpeg2.
-    static func detect(ffmpegName name: String) -> SourceCodec {
+    /// older Microsoft MPEG-4 (DivX 3, msmpeg4) are mpeg4, MPEG-1 and MPEG-2 are mpeg2 (MPEG-1 is the earlier form of
+    /// MPEG-2 and is not trained on its own). WMV has no codec of its own: WMV 7/8 (wmv1, wmv2) are MPEG-4 based and
+    /// map to mpeg4, WMV 9 and VC-1 (wmv3, vc1) use a deblocking loop like H.264 and map to h264. Nil for a codec
+    /// without a mapping: the user then picks the codec in the menu.
+    static func detect(ffmpegName name: String) -> SourceCodec? {
         switch name.lowercased() {
-        case "h264": .h264
-        case "mpeg4", "msmpeg4v1", "msmpeg4v2", "msmpeg4v3", "msmpeg4": .mpeg4
+        case "h264", "wmv3", "vc1": .h264
+        case "mpeg4", "msmpeg4v1", "msmpeg4v2", "msmpeg4v3", "msmpeg4", "wmv1", "wmv2": .mpeg4
         case "mpeg1video", "mpeg2video": .mpeg2
-        default: .unknown
+        default: nil
         }
     }
 }
 
-/// The FiLM condition vector of a net: 3 codec slots (h264, mpeg4, mpeg2; all zero is unknown), the three blur controls
+/// The FiLM condition vector of a net: 3 codec slots (one-hot h264, mpeg4, mpeg2), the three blur controls
 /// (`FilmControl`: sharpness, shape, boost; each 0 when neutral) and the height of the whole low picture as
 /// log2(height / 416). 416 is the middle of the trained 240...720 on the log scale, so the value stays within about
 /// ±0.8 there. A net with a condition takes exactly this vector.
@@ -79,7 +77,7 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
     /// Slider 0...1 in 0.05 steps, sigma = 1.6 · r².
     case sharpness
     /// Shape p of the MTF: 2 is Gaussian, more is a steeper cut with ringing. Slider −1...1 in 0.1 steps, 0 is the
-    /// neutral p 2.75, the ends are 1.5 and 8 (log scale).
+    /// neutral p 2.75, the ends are the ends of the training range, p 1.2 and 12 (log scale on each side).
     case shape
     /// Boost b: the MTF peak above 1 (max M(f) − 1, edge enhancement); the net takes it out. Slider 0...0.2 in 0.01 steps,
     /// the value is b itself.
@@ -102,7 +100,7 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
     var range: ClosedRange<Float> {
         switch self {
         case .sharpness: 0...1.6
-        case .shape: 1.5...8
+        case .shape: 1.2...12
         case .boost: 0...0.2
         }
     }
@@ -177,7 +175,7 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
         case .sharpness:
             "Wie viel Unschärfe das Modell herausrechnen soll. 0 entfernt nur Kompressionsartefakte, höhere Werte machen das Bild zusätzlich schärfer. Die Skala ist quadratisch: bei 1 ist das Unschärfe-Sigma 1,6 Pixel, bei 0,5 ist es 0,4. Beim Anfassen werden alle 21 Stufen für das aktuelle Bild vorberechnet, danach ist der Regler live."
         case .shape:
-            "Form der Unschärfe. 0 ist die übliche Form (p 2,75), links weicher auslaufend (bis p 1,5), rechts ein steiler Abfall mit leichtem Nachschwingen an Kanten (bis p 8). Wirkt nur zusammen mit Schärfe über 0. Beim Anfassen werden alle Stufen für das aktuelle Bild vorberechnet."
+            "Form der Unschärfe. 0 ist die übliche Form (p 2,75), links weicher auslaufend (bis p 1,2), rechts ein steiler Abfall mit leichtem Nachschwingen an Kanten (bis p 12). Wirkt nur zusammen mit Schärfe über 0. Beim Anfassen werden alle Stufen für das aktuelle Bild vorberechnet."
         case .boost:
             "Wie stark das Modell eine Kantenanhebung (Nachschärfen, helle und dunkle Säume an Kanten) herausnehmen soll. 0 lässt sie, der Wert ist die Spitze der MTF über 1 (bei 0,2 also MTF 1,2). Wirkt nur zusammen mit Schärfe über 0. Beim Anfassen werden alle 21 Stufen für das aktuelle Bild vorberechnet."
         }
@@ -186,7 +184,7 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
 
 /// The codec menu: automatic follows the open film, the rest is fixed.
 nonisolated enum CodecChoice: String, CaseIterable, Identifiable, Sendable {
-    case auto, h264, mpeg4, mpeg2, unknown
+    case auto, h264, mpeg4, mpeg2
 
     var id: String { rawValue }
 
@@ -194,8 +192,9 @@ nonisolated enum CodecChoice: String, CaseIterable, Identifiable, Sendable {
 
     var title: String { fixed?.title ?? "Automatisch" }
 
-    func resolve(film: SourceCodec?) -> SourceCodec {
-        fixed ?? film ?? .unknown
+    /// Nil when automatic and the film's codec has no mapping (`SourceCodec.detect`).
+    func resolve(film: SourceCodec?) -> SourceCodec? {
+        fixed ?? film
     }
 
     static func parse(_ text: String) -> CodecChoice? {
@@ -204,7 +203,6 @@ nonisolated enum CodecChoice: String, CaseIterable, Identifiable, Sendable {
         case "h264", "avc", "x264": .h264
         case "mpeg4", "mpeg-4", "divx", "xvid": .mpeg4
         case "mpeg2", "mpeg-2", "mpeg1": .mpeg2
-        case "unknown", "unbekannt": .unknown
         default: nil
         }
     }

@@ -25,9 +25,9 @@
             <cocoa class="WhoodeoExportCommand"/>
             <direct-parameter type="text" description="Pfad zur Zieldatei. Eine vorhandene Datei wird ersetzt (nur der automatische Export hängt eine Nummer an)."/>
         </command>
-        <command name="start training" code="WhooTrSt" description="Startet whoodeo-train wie der Knopf „Training starten“: eigener Prozess, läuft nach dem Beenden der App weiter, Ausgabe nach Models/&lt;Lauf&gt;/train.log. Der Text sind die Argumente von whoodeo-train, zum Beispiel „start --steps 100 --w-vgg 0“ oder „resume 4 --steps 500“. Ohne --name vergibt die App train-JJJJMMTT-HHMMSS. Das Ergebnis ist der Lauf-Name.">
+        <command name="start training" code="WhooTrSt" description="Startet whoodeo-train wie der Knopf „Training starten“: eigener Prozess, läuft nach dem Beenden der App weiter, Ausgabe nach Models/&lt;Lauf&gt;/train.log. Der Text ist der Pfad einer Lauf-Config, zum Beispiel „configs/simple-5f-coding.json“; der Trainer wird als „whoodeo-train train &lt;config.json&gt;“ gestartet. Ein Lauf mit dem „name“ der Datei, den es schon gibt, wird fortgesetzt. Das Ergebnis ist der Lauf-Name.">
             <cocoa class="WhoodeoStartTrainingCommand"/>
-            <direct-parameter type="text" description="Argumente: start … oder resume &lt;run-id|name&gt; …"/>
+            <direct-parameter type="text" description="Pfad der Lauf-Config"/>
             <result type="text" description="Name des Laufs, also auch der Ordner des train.log."/>
         </command>
         <command name="apply settings" code="WhooAply" description="Wie der Knopf „Anwenden“: Die Einstellungen des gezeigten Films (Modell, Codec, Regler, Zeitstruktur, Bereich) werden festgelegt. Erst dann wird in den Cache gerechnet. Ein Cache mit anderen Einstellungen wird gelöscht.">
@@ -125,10 +125,10 @@
             <property name="codec" code="Wcod" type="text" access="rw" description="hevc, prores oder prores4444. Voreinstellung ist hevc.">
                 <cocoa key="scriptCodec"/>
             </property>
-            <property name="source codec" code="Wscd" type="text" access="rw" description="Codec-Bedingung des Upscalers mit FiLM: auto, h264, mpeg4, mpeg2 oder unknown. auto folgt dem Film.">
+            <property name="source codec" code="Wscd" type="text" access="rw" description="Codec-Bedingung des Upscalers mit FiLM: auto, h264, mpeg4 oder mpeg2. auto folgt dem Film.">
                 <cocoa key="scriptSourceCodec"/>
             </property>
-            <property name="active codec" code="Wacd" type="text" access="r" description="Codec des geladenen Pakets: h264, mpeg4, mpeg2 oder unknown. Leer bei einem Modell ohne Codec-Bedingung.">
+            <property name="active codec" code="Wacd" type="text" access="r" description="Codec des geladenen Pakets: h264, mpeg4 oder mpeg2. Leer bei einem Modell ohne Codec-Bedingung.">
                 <cocoa key="scriptActiveCodec"/>
             </property>
             <property name="timing" code="Wtim" type="text" access="rw" description="Zeitstruktur des offenen Films: off (Originaldatei, Plan bleibt), on (Plan anwenden) oder auto (einmal messen und anwenden). Gilt pro Film.">

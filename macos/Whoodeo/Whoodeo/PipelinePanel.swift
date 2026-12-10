@@ -188,7 +188,7 @@ struct PipelinePanel: View {
     /// "Automatisch (h264)" names what automatic picks for the open film.
     private func codecTitle(_ choice: CodecChoice) -> String {
         guard choice == .auto else { return choice.title }
-        return "Automatisch (\(session.automaticCodec.title))"
+        return "Automatisch (\(session.automaticCodec?.title ?? "Codec wählen"))"
     }
 
     private var codecHelp: String {

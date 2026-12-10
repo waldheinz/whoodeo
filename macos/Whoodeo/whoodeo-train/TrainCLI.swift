@@ -17,8 +17,8 @@ enum TrainCLI {
         whoodeo-train — Training und Modelldatenbank (Swift/MLX, nicht das Python-Kommando)
 
         Befehle:
-          start [--name <name>] [Optionen]  neuer Lauf, from scratch oder Fine-Tune mit --from <ckpt-id>
-          resume <run-id|name> [Optionen]   Lauf ab dem letzten Checkpoint fortsetzen
+          train <config.json>              Training aus einer Lauf-Config: neuer Lauf, Fine-Tune mit
+                                           "parent_checkpoint_id", oder Fortsetzen, wenn es den Lauf "name" schon gibt
           decay [run-id|name] [--decay-steps n]  WSD-Decay im laufenden Training starten
           tree                             Stammbaum der Läufe und Checkpoints
           models                           Modelle, die die App anzeigt
@@ -27,20 +27,28 @@ enum TrainCLI {
           checkpoint now [run-id|name]    Checkpoint im laufenden Training anfordern
           stop [run-id|name]              Lauf nach dem aktuellen Schritt pausieren
           val-preview <ckpt-id> [--val-count <n>]  Val-Bilder für einen Checkpoint schreiben
-          lr-find [Optionen]              Lernraten-Sweep, ohne Lauf und ohne Checkpoints
-          qp-check --degrade <datei> [--count n] [--plans n] [--recipe a,b] [--dump-encode <datei>] [--out <ordner>]  degradierte Trainings-Crops als PNG ansehen; --plans zeichnet nur die Werte, --recipe filtert, --dump-encode schreibt den Elementarstrom
-          loader-bench --degrade <datei> [--workers n] [--seconds n] [--seed n]  Loader-Durchsatz: liest und degradiert wie im Training, ohne zu lernen, und schreibt Samples/s und Latenzen
+          lr-find <config.json> [Optionen] Lernraten-Sweep mit Modell, Daten und Loss der Lauf-Config, ohne Lauf und Checkpoints
+          qp-check --degrade <lauf-config> [--count n] [--plans n] [--recipe a,b] [--dump-encode <datei>] [--out <ordner>]  degradierte Trainings-Crops als PNG ansehen; --plans zeichnet nur die Werte, --recipe filtert, --dump-encode schreibt den Elementarstrom
+          coding-stats --file <video> [--starts a,b] [--count n] [--seek n]  Frame-Typ und Block-QP (Mittel, räumliche Std) je Bild, wie die App liest; --seek prüft Sprünge
+          loader-bench --degrade <lauf-config> [--workers n] [--seconds n] [--seed n]  Loader-Durchsatz: liest und degradiert wie im Training, ohne zu lernen, und schreibt Samples/s und Latenzen
+          net-bench [--width n] [--height n] [--runs n] [--variants] [Netz-Optionen]  Zeit des App-Vorwärtspasses (simple, fp16) pro Bild, ohne Dateien
           run delete <run-id|name> --yes   Lauf, seine Checkpoints und Dateien löschen
           status                           wie tree
           help                             diese Hilfe
 
-        start:
-          --name <name>      Lauf-Name und Ordner unter Models/, leer = train-YYYYMMDD-HHMMSS
-          --label <text>     Anzeigename in der App, leer = vom Eltern-Lauf geerbt bzw. Lauf-Name
-          --from <ckpt-id>   Fine-Tune von diesem Checkpoint (neuer Stammbaum-Ast)
-          --spynet-lr <x>    absolute SPyNet-Lernrate statt --spynet-lr-scale
-          --cache-gb <n>     MLX-Puffercache in GiB [32]; Prozessoption, auch bei resume
-          --no-compile       Trainingsschritt ohne MLX-compile (Debugging); Prozessoption
+        train:
+          Die Lauf-Config ist der einzige Parameter und bestimmt den ganzen Lauf. Sie enthält "name" (Lauf-Name
+          und Ordner unter Models/), optional "label" und "parent_checkpoint_id" (Fine-Tune), die Trainings-
+          parameter mit den Schlüsseln unten und "degrade" als Objekt mit allen Rezepten. Alle Parameter der
+          Architektur sind Pflicht; fehlende und unbekannte Schlüssel sind ein Fehler, ebenso Werte, die der
+          Parameter nicht annimmt. Der Trainer kopiert die Datei unverändert nach Models/<lauf>/config.json;
+          diese Kopie lässt sich wieder starten oder abwandeln. Gibt es den Lauf "name" schon, wird er ab dem
+          letzten Checkpoint mit den Parametern der Datei fortgesetzt (die Architektur muss gleich bleiben).
+          Der Decay-Zustand gehört zum Lauf und steht nicht in der Datei.
+
+        Prozessoptionen (vor oder nach dem Befehl):
+          --cache-gb <n>     MLX-Puffercache in GiB [32]
+          --no-compile       Trainingsschritt ohne MLX-compile (Debugging)
 
         lr-find:
           --lr-min <x>       untere Lernrate, exponentiell bis --lr-max [1e-6]
@@ -49,20 +57,18 @@ enum TrainCLI {
           --from <ckpt-id>   Sweep als Fine-Tune von diesem Checkpoint
           --name <name>      Dateiname unter Application Support/Whoodeo/lr-find/
           --from-csv <pfad>  nur auswerten: CSV eines früheren Sweeps, ohne Training
-          Modell, Daten und Loss wie bei start (ohne GAN, ohne Val, ohne Checkpoints).
+          Modell, Daten und Loss aus der Lauf-Config (ohne GAN, ohne Val, ohne Checkpoints).
           Pro Schritt der trainierte Gesamt-Loss, exponentiell geglättet (beta 0.98,
           Bias-Korrektur); Abbruch bei NaN oder geglättet > 4× Minimum.
           Schreibt CSV und ein PNG. Nennt den Divergenzpunkt (erste LR, ab der der
           geglättete Loss dauerhaft über dem frühen Median liegt) und Vorschlag lr/5.
 
-        Bei --schedule wsd bleibt die Lernrate konstant, bis ein Decay startet (halbe Kosinuswelle
-        auf 0). --steps 0 oder weggelassen heißt ohne Ende; ein gesetztes --steps ist die Obergrenze,
-        an der der Decay so beginnt, dass er genau dort endet. Länge: --decay-steps, sonst 15 % der
-        bisher gelaufenen Schritte. whoodeo-train decay (laufender Trainer) oder resume --decay
-        (pausierter Lauf) löst den Decay aus; danach schreibt der Trainer einen Checkpoint und endet.
-
-        Architektur-Optionen gelten nur für einen neuen Lauf. Bei --from und resume kommen
-        sie aus dem Eltern-Checkpoint bzw. dem Lauf. Alle anderen Optionen gehen auch bei resume.
+        Bei "schedule": "wsd" bleibt die Lernrate konstant, bis ein Decay startet (halbe Kosinuswelle
+        auf 0). "steps": 0 heißt ohne Ende, dann startet der Decay nur durch whoodeo-train decay; ein gesetztes
+        "steps" ist die Obergrenze,
+        an der der Decay so beginnt, dass er genau dort endet. Länge: --decay-steps von whoodeo-train decay, sonst
+        "decay_steps" der Lauf-Config. whoodeo-train decay löst den Decay im laufenden Training aus; danach
+        schreibt der Trainer einen Checkpoint und endet.
         Ein Loss-Gewicht 0 schaltet den Term ganz ab (nicht berechnet); sind oklab, ms-ssim und vgg 0,
         entfällt der VAE-Decode im Trainingsschritt. Mindestens ein Gewicht muss größer als 0 sein.
         """
@@ -72,27 +78,19 @@ enum TrainCLI {
         var text = commands + "\n"
         for section in TrainParameterSection.allCases {
             let specs = TrainParameterSpec.specs(in: section)
-            let suffix = specs.first?.scope == .newOnly ? " (nur neuer Lauf)" : ""
-            text += "\n\(section.title)\(suffix):\n"
+            let suffix = specs.first?.scope == .newOnly ? " (Architektur, beim Fortsetzen fest)" : ""
+            text += "\nLauf-Config, \(section.title)\(suffix):\n"
             for spec in specs {
-                let flag: String
-                switch spec.kind {
-                case .int: flag = "--\(spec.flag) <n>"
-                case .float: flag = "--\(spec.flag) <x>"
-                case .bool: flag = "--\(spec.flag) | --no-\(spec.flag)"
-                case .choice(let options): flag = "--\(spec.flag) \(options.joined(separator: "|"))"
-                case .list: flag = "--\(spec.flag) <a,b>"
-                }
-                let padded = flag.count < 34 ? flag.padding(toLength: 34, withPad: " ", startingAt: 0) : flag + "  "
-                let fallback = spec.defaultText.isEmpty ? "leer" : spec.defaultText
-                text += "  \(padded)\(spec.label): \(spec.help) [\(fallback)]\n"
+                let padded = spec.key.count < 22 ? spec.key.padding(toLength: 22, withPad: " ", startingAt: 0) : spec.key + "  "
+                text += "  \(padded)\(spec.label): \(spec.help)\n"
             }
         }
         return text
     }
 
-    /// Reads every `TrainParameterSpec` flag. With `locked`, architecture flags are an error.
-    static func applyParameters(_ flags: inout FlagParser, to config: inout TrainConfig, locked: String?) throws {
+    /// Reads the net parameters of `net-bench` from its flags (the only command with parameter flags; training reads
+    /// its run config).
+    static func applyParameters(_ flags: inout FlagParser, to config: inout TrainConfig) throws {
         for spec in TrainParameterSpec.all {
             var text: String?
             if case .bool = spec.kind {
@@ -102,9 +100,6 @@ enum TrainCLI {
                 text = flags.string(spec.flag)
             }
             guard let text else { continue }
-            if let locked, spec.scope == .newOnly {
-                throw CLIError("--\(spec.flag) gehört zur Architektur und kommt \(locked); nur bei einem neuen Lauf änderbar")
-            }
             try spec.write(&config, text)
         }
     }
@@ -135,15 +130,13 @@ enum TrainCLI {
     static func run(_ args: [String]) throws {
         let command = args.first ?? "tree"
         let rest = Array(args.dropFirst())
-        if ["start", "resume", "lr-find"].contains(command), rest.contains("--help") || rest.contains("-h") {
+        if ["train", "lr-find"].contains(command), rest.contains("--help") || rest.contains("-h") {
             fputs(usage + "\n", stdout)
             return
         }
         switch command {
-        case "start":
-            try start(rest)
-        case "resume":
-            try resume(rest)
+        case "train":
+            try train(rest)
         case "tree", "status":
             try printTree()
         case "models":
@@ -160,8 +153,12 @@ enum TrainCLI {
             try lrFind(rest)
         case "qp-check":
             try TrainQPCheck.run(rest)
+        case "coding-stats":
+            try CodingStats.run(rest)
         case "loader-bench":
             try LoaderBench.run(rest)
+        case "net-bench":
+            try NetBench.run(rest)
         case "run":
             try runCommand(rest)
         case "-h", "--help", "help":
@@ -172,45 +169,49 @@ enum TrainCLI {
         }
     }
 
-    static func start(_ args: [String]) throws {
-        var flags = FlagParser(args)
-        let name = flags.string("name") ?? TrainConfig.automaticName()
-        let label = flags.string("label")
-        let parent = flags.string("from")
+    /// `whoodeo-train train <config.json>`: the file determines the whole run. A run with the file's `name` that does not
+    /// exist yet starts (from scratch, or as fine-tune with `parent_checkpoint_id`); an existing one resumes from its last
+    /// checkpoint with the file's parameters (the architecture must stay). The file is copied unchanged to
+    /// `Models/<run>/config.json`.
+    static func train(_ args: [String]) throws {
+        let positional = args.filter { !$0.hasPrefix("--") }
+        guard positional.count == 1, args.count == 1 else {
+            throw CLIError("Aufruf: whoodeo-train train <config.json>")
+        }
+        let path = positional[0]
+        var (config, _) = try TrainRunConfig.load(path: path)
+        config.degrade = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path
+        if config.name.contains("/") || config.name.hasPrefix(".") {
+            throw CLIError("ungültiger Lauf-Name: „\(config.name)“")
+        }
         let db = try WhoodeoDB.openDefault()
         try db.reapDeadRuns()
-        var config: TrainConfig
-        if let parent {
-            guard let id = Int(parent) else { throw CLIError("--from braucht eine Checkpoint-ID, nicht „\(parent)“") }
-            guard let checkpoint = try db.checkpoint(id: id) else {
-                throw CLIError("Eltern-Checkpoint \(id) nicht gefunden")
+        var resumeID: Int? = nil
+        if let run = try db.run(idOrName: config.name) {
+            let stored = TrainConfig(run: run)
+            try checkArchitecture(config, matches: stored, what: "Lauf „\(run.name)“ existiert schon: ", parent: "im Lauf")
+            // The decay state belongs to the run, not to the file.
+            config.decayStart = stored.decayStart
+            if config.label == nil { config.label = run.label }
+            resumeID = run.id
+            fputs("Lauf „\(run.name)“ existiert: wird fortgesetzt\n", stderr)
+        } else if let parent = config.parentCheckpointID {
+            guard let checkpoint = try db.checkpoint(id: parent), let run = try db.run(id: checkpoint.runID) else {
+                throw CLIError("Eltern-Checkpoint \(parent) nicht gefunden")
             }
-            guard let run = try db.run(id: checkpoint.runID) else {
-                throw CLIError("Lauf \(checkpoint.runID) von Checkpoint \(id) nicht gefunden")
-            }
-            config = TrainConfig.fineTuneBase(parent: run, checkpointID: id, name: name)
-            try applyParameters(&flags, to: &config, locked: "vom Eltern-Checkpoint \(id)")
-        } else {
-            config = TrainConfig(name: name)
-            try applyParameters(&flags, to: &config, locked: nil)
-            if config.schedule == "wsd", !flags.wasSet("steps") {
-                config.steps = 0
-            }
+            try checkArchitecture(config, matches: TrainConfig(run: run), what: "Fine-Tune: ", parent: "vom Eltern-Checkpoint \(parent)")
         }
-        if let spyLR = flags.float("spynet-lr") {
-            config.spynetLrScale = spyLR / config.learningRate
-        }
-        try flags.finish()
-        config.label = label
-        if name.isEmpty || name.contains("/") || name.hasPrefix(".") {
-            throw CLIError("ungültiger Lauf-Name: „\(name)“")
-        }
-        if try db.run(idOrName: name) != nil {
-            throw CLIError("Lauf „\(name)“ existiert schon; für weitere Schritte: resume \(name)")
-        }
-        config = try config.validated()
-        let result = try TrainLoop.run(db: db, config: config)
+        let result = try TrainLoop.run(db: db, config: config, resumeID: resumeID)
         fputs("fertig  run \(result.runID)  status \(result.status)  Schritt \(result.lastStep)\n", stderr)
+    }
+
+    /// Architecture parameters (scope newOnly, without the degradation) must be the same as in the existing run.
+    static func checkArchitecture(_ config: TrainConfig, matches other: TrainConfig, what: String, parent: String) throws {
+        for spec in TrainParameterSpec.all where spec.scope == .newOnly && spec.key != "degrade" {
+            if spec.read(other) != spec.read(config) {
+                throw CLIError("\(what)\(spec.key) = \(spec.read(other)) \(parent), \(spec.key) = \(spec.read(config)) in der Lauf-Config; die Architektur lässt sich nicht ändern")
+            }
+        }
     }
 
     static func lrFind(_ args: [String]) throws {
@@ -226,62 +227,25 @@ enum TrainCLI {
         let steps = flags.int("steps") ?? 300
         let name = flags.string("name")
         let parent = flags.string("from")
-        _ = flags.string("label")
+        var positional = flags.positional()
+        try flags.finish()
+        guard positional.count == 1 else {
+            throw CLIError("Aufruf: whoodeo-train lr-find <config.json> [--lr-min x] [--lr-max x] [--steps n] [--from ckpt-id] [--name n]  oder  lr-find --from-csv <pfad>")
+        }
+        let path = positional.removeFirst()
+        var config = try TrainRunConfig.load(path: path).config
+        config.degrade = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path
         let db = try WhoodeoDB.openDefault()
-        var config: TrainConfig
         if let parent {
             guard let id = Int(parent) else { throw CLIError("--from braucht eine Checkpoint-ID, nicht „\(parent)“") }
-            guard let checkpoint = try db.checkpoint(id: id) else {
+            guard let checkpoint = try db.checkpoint(id: id), let run = try db.run(id: checkpoint.runID) else {
                 throw CLIError("Eltern-Checkpoint \(id) nicht gefunden")
             }
-            guard let run = try db.run(id: checkpoint.runID) else {
-                throw CLIError("Lauf \(checkpoint.runID) von Checkpoint \(id) nicht gefunden")
-            }
-            config = TrainConfig.fineTuneBase(parent: run, checkpointID: id, name: name ?? "lr-find")
-            try applyParameters(&flags, to: &config, locked: "vom Eltern-Checkpoint \(id)")
-        } else {
-            config = TrainConfig(name: name ?? "lr-find")
-            try applyParameters(&flags, to: &config, locked: nil)
+            try checkArchitecture(config, matches: TrainConfig(run: run), what: "Fine-Tune: ", parent: "vom Eltern-Checkpoint \(id)")
+            config.parentCheckpointID = id
         }
-        if let spyLR = flags.float("spynet-lr") {
-            config.spynetLrScale = spyLR / max(config.learningRate, 1e-12)
-        }
-        try flags.finish()
+        config.name = name ?? "lr-find"
         _ = try TrainLoop.lrFind(db: db, config: config, lrMin: lrMin, lrMax: lrMax, steps: steps)
-    }
-
-    static func resume(_ args: [String]) throws {
-        guard let name = args.first, !name.hasPrefix("--") else {
-            throw CLIError("resume braucht zuerst eine Lauf-ID oder einen Namen")
-        }
-        var flags = FlagParser(Array(args.dropFirst()))
-        let db = try WhoodeoDB.openDefault()
-        try db.reapDeadRuns()
-        guard let run = try db.run(idOrName: name) else {
-            throw CLIError("Lauf nicht gefunden: \(name)")
-        }
-        var config = TrainConfig(run: run)
-        let startDecay = flags.flag("decay")
-        try applyParameters(&flags, to: &config, locked: "aus dem Lauf \(run.name)")
-        if let spyLR = flags.float("spynet-lr") {
-            config.spynetLrScale = spyLR / config.learningRate
-        }
-        try flags.finish()
-        config = try config.validated()
-        if startDecay {
-            if config.schedule != "wsd" {
-                throw CLIError("resume --decay gibt es nur bei --schedule wsd")
-            }
-            if config.decayStart > 0 {
-                throw CLIError("Lauf \(run.name) klingt bereits aus")
-            }
-            guard let last = try db.latestCheckpoint(runID: run.id) else {
-                throw CLIError("Lauf \(run.name) hat keinen Checkpoint zum Fortsetzen")
-            }
-            config.beginDecay(after: last.step, requested: config.decaySteps)
-        }
-        let result = try TrainLoop.run(db: db, config: config, resumeID: run.id)
-        fputs("fertig  run \(result.runID)  status \(result.status)  Schritt \(result.lastStep)\n", stderr)
     }
 
     static func config(from run: RunRecord) throws -> TrainConfig {

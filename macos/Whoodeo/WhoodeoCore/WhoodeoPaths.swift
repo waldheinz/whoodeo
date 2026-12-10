@@ -8,8 +8,15 @@ nonisolated enum WhoodeoPaths {
     static let defaultDatasetRootPath = "/Volumes/Black Element/Whoodeo Train"
 
     private static let supportDirectoryURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let url = base.appendingPathComponent("Whoodeo", isDirectory: true)
+        // `$WHOODEO_SUPPORT` replaces Application Support/Whoodeo (Models, Train, Cache, lr-find, default DB), e.g. for a
+        // test. macOS finds Application Support from the user account, not from `$HOME`.
+        let url: URL
+        if let path = ProcessInfo.processInfo.environment["WHOODEO_SUPPORT"], !path.isEmpty {
+            url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+        } else {
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            url = base.appendingPathComponent("Whoodeo", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }()

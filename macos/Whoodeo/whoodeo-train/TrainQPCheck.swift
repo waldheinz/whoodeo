@@ -10,7 +10,7 @@ import MLX
 /// the elementary stream of the encodes to `file`, so ffprobe can read the codec and colour tags.
 /// `--file <video> --frame N` instead reads one frame of a file whole and a window of it, and checks that the window's
 /// QP plane is the same cut of the full plane; the sum of the full plane (QP/51 · 51) is for comparing with other tools.
-/// With `--model <dir>` (a `.mlxmodel` with qp_map) it also runs the net and prints how much the output changes
+/// With `--model <dir>` (a `.mlxmodel` with coding_map) it also runs the net and prints how much the output changes
 /// when the QP planes are set to a constant, so a net that ignores them shows 0.
 enum TrainQPCheck {
     static func run(_ args: [String]) throws {
@@ -39,10 +39,8 @@ enum TrainQPCheck {
         }
         var config = TrainConfig(name: "qp-check")
         config.arch = SimpleSR.arch
-        config.qpMap = true
-        config.inFrames = 5
+        config.codingMap = true
         config.cropSize = crop == 0 ? nil : crop
-        config.codecUnknown = 0
         if let recipeFlag {
             let wanted = Set(recipeFlag.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
             var toolbox = try DegradeConfig.load(path: degrade)
@@ -51,7 +49,8 @@ enum TrainQPCheck {
                 throw CLIError("--recipe: keines der Rezepte \(wanted.sorted().joined(separator: ", ")) steht in \(degrade)")
             }
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("whoodeo-qp-check-degrade.json")
-            try JSONEncoder().encode(toolbox).write(to: tmp, options: .atomic)
+            let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(toolbox))
+            try JSONSerialization.data(withJSONObject: ["degrade": encoded]).write(to: tmp, options: .atomic)
             degrade = tmp.path
         }
         try TrainParameterSpec.spec(key: "degrade")!.write(&config, degrade)
@@ -79,7 +78,6 @@ enum TrainQPCheck {
             var line = "Low \(sample.meta.lowHeight)p \(sample.meta.degrade) \(width)x\(height)x\(channels)"
             let controls = TrainQPCheck.controlValues(sample)
             line += " | Codec \(sample.meta.codec.title)"
-            if sample.unknown { line += " (FiLM unknown)" }
             line += " | FiLM " + FilmControl.allCases.map { String(format: "%@ %.2f", $0.title, controls[$0] ?? 0) }.joined(separator: ", ")
             let condition = sample.condition.asArray(Float.self)
             line += " | Bedingung " + condition.map { String(format: "%.2f", $0) }.joined(separator: " ") + " (\(condition.count) Werte)"
@@ -95,11 +93,15 @@ enum TrainQPCheck {
                     let v = values[pix * channels + channel]
                     lo = min(lo, v); hi = max(hi, v); sum += v
                 }
-                line += String(format: " | QP%d %.0f..%.0f (mittel %.1f)", frame, lo * 51, hi * 51, sum / Float(width * height) * 51)
+                let type = Int((values[(4 * f + frame)] * 2).rounded())
+                let mean = sum / Float(width * height)
+                var square: Float = 0
+                for pix in 0..<(width * height) { square += (values[pix * channels + channel] - mean) * (values[pix * channels + channel] - mean) }
+                line += String(format: " | %@%d QP %.0f..%.0f (mittel %.2f std %.2f)", QPMap.typeNames[type], frame, lo * 51, hi * 51, mean * 51, (square / Float(width * height)).squareRoot() * 51)
             }
             if let net {
                 let constant = MLX.concatenated(
-                    [low[0..., 0..., 0..., 0 ..< 3 * f], MLXArray.full([1, height, width, f], values: MLXArray(Float(0.5)))], axis: 3
+                    [low[0..., 0..., 0..., 0 ..< 3 * f], MLXArray.full([1, height, width, f], values: MLXArray(Float(0.5))), low[0..., 0..., 0..., (4 * f)...]], axis: 3
                 )
                 let a = net.forward(low, condition: sample.condition, latent: false, pixels: true).rgb!
                 let b = net.forward(constant, condition: sample.condition, latent: false, pixels: true).rgb!
@@ -226,6 +228,8 @@ enum TrainQPCheck {
         var sigmas: [Float] = []
         var shapes: [Float] = []
         var boosts: [Float] = []
+        var codecs: [SourceCodec: Int] = [:]
+        var recipes: [String: Int] = [:]
         let total = config.recipes.reduce(0) { $0 + ($1.weight ?? 1) }
         for _ in 0..<count {
             var rest = Double(rng.unit()) * total
@@ -235,6 +239,8 @@ enum TrainQPCheck {
                 if rest < 0 { recipe = candidate; break }
             }
             let plan = DegradePlan(recipe: recipe, sourceFPS: 24, rng: &rng)
+            codecs[plan.codec, default: 0] += 1
+            recipes[recipe.name, default: 0] += 1
             for step in plan.steps {
                 switch step {
                 case .blur(let sigma, let p, let b):
@@ -270,6 +276,12 @@ enum TrainQPCheck {
         describe("blur.sigma", sigmas, control: .sharpness)
         describe("blur.p", shapes, control: .shape)
         describe("blur.b", boosts, control: .boost)
+        print("Rezepte über \(count) Pläne: " + config.recipes.map {
+            String(format: "%@ %.1f %%", $0.name, 100 * Double(recipes[$0.name] ?? 0) / Double(count))
+        }.joined(separator: ", "))
+        print("Codec der Bedingung über \(count) Pläne: " + SourceCodec.allCases.map {
+            String(format: "%@ %.1f %%", $0.title, 100 * Double(codecs[$0] ?? 0) / Double(count))
+        }.joined(separator: ", "))
         for control in FilmControl.allCases {
             let r = control.grid
             let tags = r.map { value in InferenceSettings.cacheTag(codec: nil, controls: [control: value]) ?? "0" }

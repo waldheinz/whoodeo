@@ -11,30 +11,30 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     var parentCheckpointID: Int? = nil
     /// `latent_up` (VAE latent, SPyNet alignment, FiLM) or `simple` (early-fusion pixel net, see `SimpleSR`).
     var arch: String = SimpleSR.arch
-    /// Low frames per window, centered on the target. latent_up is fixed at 3.
-    var inFrames: Int = 3
+    /// Low frames per window, centered on the target, consecutive (5: −2 … +2). latent_up is fixed at 3.
+    var inFrames: Int = 5
     /// Pictures the net yields per window. 2 would be both master frames behind a low frame of half the frame
     /// rate (both fields of a 50i → 25p blend); the degrade toolbox has no such stage yet, so training takes 1. simple only.
     var outFrames: Int = 1
     var channels: Int = 128
     var encoderBlocks: [Int] = [2, 4]
-    var midBlocks: Int = 9
-    /// U-Net levels of simple, outermost first; empty is the flat net.
-    var levels: [SimpleSR.Level] = [.init(channels: 128, blocks: 6), .init(channels: 128, blocks: 2)]
+    var midBlocks: Int = 6
+    /// U-Net levels of simple, outermost first (one level at half size by default); empty is the flat net.
+    var levels: [SimpleSR.Level] = [.init(channels: 128, blocks: 8)]
     /// Shared per-frame extractor of simple (late fusion); 0 stacks the frames (early fusion).
     var frameChannels: Int = 64
-    var frameBlocks: Int = 2
-    /// The extractor of each input frame also gets that frame's block QPs (QP/51, 16×16 blocks) as a
-    /// fourth plane. Needs frameChannels > 0; every training encoder gives block QPs (MPEG qscale on the H.264 scale). A different model, not a switch at inference.
-    var qpMap: Bool = true
-    /// The net is told the codec of the low (one-hot, all zero for unknown), the controls the degradation drew
+    var frameBlocks: Int = 3
+    /// Every input frame also brings its block QPs (QP/51, 16×16 blocks) and its type (I/P/B), next to its features where the
+    /// frames are mixed (`SimpleSR`); every training encoder gives both (MPEG qscale on the H.264 scale). A different model, not a switch at inference.
+    var codingMap: Bool = true
+    /// The net is told the codec of the low (one-hot, the encoder of the degradation), the controls the degradation drew
     /// (`FilmControl`: blur sigma, shape p and boost b, each normalised in its own slot, neutral without a blur stage)
     /// and the height of the whole low picture (`FilmCondition`), and every residual block gets a FiLM from it.
     /// simple only; stored runs without the key trained without it.
     var codecCond: Bool = true
     /// Master crop side in pixels. `nil` is the full frame. Must be 0 or a multiple of 32.
     var cropSize: Int? = 384
-    /// Degradation toolbox (`DegradeConfig`): path of the JSON file. A run trains from its copy `Models/<run>/degrade.json`.
+    /// Degradation toolbox (`DegradeConfig`): path of the JSON file. For training this is the run config file itself (degradation inline); a run trains from its copy `Models/<run>/config.json`.
     var degrade: String = ""
     var batch: Int = 2
     var gradAccum: Int = 4
@@ -55,7 +55,6 @@ nonisolated struct TrainConfig: Equatable, Sendable {
     /// Prefetch workers, each degrades whole batches. 0 is synchronous (no background queue).
     var workers: Int = 8
     var hidden: Bool = false
-    var codecUnknown: Float = 0.2
     /// Length of the condition vector (`FilmCondition`).
     var conditionSize: Int { FilmCondition.size }
     /// Length of the codec vector the net takes: latent_up always, simple only with `codecCond`.
@@ -119,7 +118,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
         var text = "\(midBlocks)×\(channels)"
         if !levels.isEmpty { text += ", U-Net " + levels.map(\.text).joined(separator: ",") }
         if frameChannels > 0 { text += ", je Bild \(frameChannels)x\(frameBlocks)" }
-        if qpMap { text += ", QP-Karte" }
+        if codingMap { text += ", QP-Karte und Frame-Typ" }
         if codecCond { text += ", Codec-FiLM mit Reglern" }
         return text
     }
@@ -220,9 +219,6 @@ nonisolated struct TrainConfig: Equatable, Sendable {
             if copy.frameChannels < 0 || copy.frameBlocks < 0 {
                 throw CLIError("frame-channels und frame-blocks dürfen nicht negativ sein")
             }
-            if copy.qpMap && copy.frameChannels == 0 {
-                throw CLIError("qp-map braucht den Extraktor je Bild (frame-channels größer als 0)")
-            }
             // No latent: the latent term does not exist for this net.
             copy.latentWeight = 0
         case "latent_up":
@@ -230,7 +226,7 @@ nonisolated struct TrainConfig: Equatable, Sendable {
             copy.outFrames = 1
             copy.levels = []
             copy.frameChannels = 0
-            if copy.qpMap { throw CLIError("qp-map gibt es nur für arch simple") }
+            if copy.codingMap { throw CLIError("coding-map gibt es nur für arch simple") }
         default:
             throw CLIError("arch muss latent_up oder simple sein, nicht \(copy.arch)")
         }

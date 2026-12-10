@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// What the start sheet opens with: new run, fine-tune from a checkpoint, or resume.
 struct TrainStartRequest: Identifiable {
@@ -9,6 +11,8 @@ struct TrainStartRequest: Identifiable {
     var subtitle: String
     /// Display name a new run inherits when its own stays empty (fine-tune: the parent run's).
     var inheritedName: String? = nil
+    /// Run whose `Models/<run>/config.json` gives the degradation at the start (fine-tune: the parent run).
+    var degradeRunName: String? = nil
 }
 
 /// Form built from `TrainParameterSpec`. Architecture is read-only for fine-tune and resume.
@@ -26,6 +30,10 @@ struct TrainStartSheet: View {
     @State private var label = ""
     @State private var placeholder = TrainConfig.automaticName()
     @State private var launchError: String?
+    /// The degradation toolbox, inline under "degrade" of a run config; never a path.
+    @State private var degrade: [String: Any]?
+    /// Where the degradation came from, for the row.
+    @State private var degradeSource = ""
 
     /// Architecture chosen in the form; rows of the other one are hidden.
     private var arch: String { values["arch"] ?? request.base.arch }
@@ -96,6 +104,16 @@ struct TrainStartSheet: View {
         .frame(width: 600, height: 720)
         .onAppear {
             values = request.base.parameterValues
+            values["degrade"] = nil
+            // Fine-tune and resume start with the degradation of the run folder's config.json.
+            let runName = request.degradeRunName ?? request.base.name
+            if request.mode.locksArchitecture, !runName.isEmpty {
+                let url = TrainRunConfig.url(runName: runName)
+                if let toolbox = try? TrainRunConfig.degradeToolbox(path: url.path) {
+                    degrade = toolbox
+                    degradeSource = "\(runName)/\(TrainRunConfig.fileName)"
+                }
+            }
             lastWeights = TrainConfig(name: "").parameterValues
         }
     }
@@ -131,22 +149,75 @@ struct TrainStartSheet: View {
         } else if spec.section == .loss {
             lossRow(spec)
         } else {
-            switch spec.kind {
-            case .bool:
-                Toggle(isOn: boolBinding(spec)) { label(spec) }
-            case .choice(let options):
-                Picker(selection: text(spec)) {
-                    ForEach(options, id: \.self) { Text($0).tag($0) }
-                } label: {
-                    label(spec)
-                }
-            case .int, .float, .list:
-                LabeledContent {
-                    field(spec)
-                } label: {
-                    label(spec)
+            if spec.key == "degrade" {
+                degradeRow(spec)
+            } else {
+                switch spec.kind {
+                case .bool:
+                    Toggle(isOn: boolBinding(spec)) { label(spec) }
+                case .choice(let options):
+                    Picker(selection: text(spec)) {
+                        ForEach(options, id: \.self) { Text($0).tag($0) }
+                    } label: {
+                        label(spec)
+                    }
+                case .int, .float, .list:
+                    LabeledContent {
+                        field(spec)
+                    } label: {
+                        label(spec)
+                    }
                 }
             }
+        }
+    }
+
+    /// The degradation of a run config: shown by its recipes, taken over from a chosen run config.
+    private func degradeRow(_ spec: TrainParameterSpec) -> some View {
+        LabeledContent {
+            HStack(spacing: 10) {
+                Text(degradeSummary)
+                    .foregroundStyle(degrade == nil ? Color.red : Color.primary)
+                    .lineLimit(2)
+                Button("Lauf-Config wählen…") { chooseRunConfig() }
+            }
+        } label: {
+            label(spec)
+        }
+    }
+
+    private var degradeSummary: String {
+        guard let degrade else { return "keine – Lauf-Config wählen" }
+        let names = (degrade["recipes"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+        let prefix = degradeSource.isEmpty ? "" : "\(degradeSource): "
+        return prefix + "\(names.count) Rezepte (" + names.joined(separator: ", ") + ")"
+    }
+
+    /// Loads a run config into the form. For fine-tune and resume the architecture stays as it is.
+    private func chooseRunConfig() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.message = "Lauf-Config wählen"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let loaded = try TrainRunConfig.load(path: url.path)
+            let toolbox = try TrainRunConfig.degradeToolbox(path: url.path)
+            var loadedValues = loaded.config.parameterValues
+            loadedValues["degrade"] = nil
+            if request.mode.locksArchitecture {
+                for spec in TrainParameterSpec.all where spec.scope == .newOnly { loadedValues[spec.key] = nil }
+            }
+            for (key, value) in loadedValues { values[key] = value }
+            if !isResume {
+                name = loaded.config.name
+                if let text = loaded.config.label { label = text }
+            }
+            degrade = toolbox
+            degradeSource = url.lastPathComponent
+            launchError = nil
+        } catch {
+            launchError = error.localizedDescription
         }
     }
 
@@ -157,7 +228,7 @@ struct TrainStartSheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .help("--\(spec.flag)")
+        .help("Lauf-Config: „\(spec.key)“")
     }
 
     private func field(_ spec: TrainParameterSpec, width: CGFloat = 140) -> some View {
@@ -243,6 +314,7 @@ struct TrainStartSheet: View {
     private var built: Result<TrainConfig, Error> {
         Result {
             var config = request.base
+            guard degrade != nil else { throw CLIError("Degradierung fehlt: eine Lauf-Config wählen") }
             config.name = runName
             let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
             config.label = isResume || trimmed.isEmpty ? nil : trimmed
@@ -276,7 +348,8 @@ struct TrainStartSheet: View {
     private func start() {
         guard case .success(let config) = built else { return }
         do {
-            try onLaunch(config.name, TrainLauncher.arguments(mode: request.mode, config: config))
+            let file = try TrainLauncher.writeRunConfig(mode: request.mode, config: config, degrade: degrade ?? [:])
+            try onLaunch(config.name, ["train", file.path])
             dismiss()
         } catch {
             launchError = error.localizedDescription

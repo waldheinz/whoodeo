@@ -12,14 +12,22 @@ import Foundation
 ///           {"type": "scale", "filter": ["bicubic"]},
 ///           {"type": "blur", "sigma": {"normal": [0.6, 0.4], "clip": [0, 1.6]},
 ///            "p": {"lognormal": [2.75, 0.45], "clip": [1.5, 8]}, "b": {"halfnormal": 0.08, "clip": [0, 0.2]}},
-///           {"type": "x264", "crf": [18, 26], "preset": "medium", "gop": [12, 250], "bframes": [0, 3]}
+///           {"type": "x264", "crf": [18, 26], "preset": "medium", "gop": {"choice": [12, 30, 300], "weights": [1, 4, 2]},
+///            "bframes": {"choice": [0, 2, 3]}, "iratio": {"lognormal": [1.4, 0.15], "clip": [1, 2]}, "bratio": …, "aq": …}
 ///         ]}
 ///       ]
 ///     }
 ///
 /// Ranges are `[low, high]` or `[value]`, drawn uniform. A drawn value (`Draw`) may also be a distribution:
 /// `{"normal": [mean, sd]}`, `{"lognormal": [median, sd of the log]}` or `{"halfnormal": sd}` (the size of a normal
-/// around 0), each with `"clip": [low, high]`.
+/// around 0), each with `"clip": [low, high]`, or `{"choice": [values], "weights": [...]}` (weights optional, equal by default), the measured values of the films as the core
+/// and values beyond them as the edges with small weights. `"jitter": j` adds a uniform offset in [-j, j] to the drawn value.
+/// `crf`, `bpp` and `qscale` are Draws too.
+/// The encoder stages copy the coding structure of real films (configs/README: measured per codec): `gop` is the distance of
+/// I-pictures (the window lands at a uniform phase of it, `DegradePlan.placeKeyframes`), `bframes` the most B-pictures in a row,
+/// `iratio` the quantiser of P over I and `bratio` of B over P (x264 ipratio/pbratio, MPEG i_quant_factor = 1/iratio and
+/// b_quant_factor), `aq` the adaptive quantisation (x264 aq-strength, 0 also turns mb-tree off: one QP per picture; MPEG naq
+/// with masks scaled by it, 0 one quantiser per picture). Integers (`gop`, `bframes`) are rounded draws.
 /// Stages run in the given order on the target window (with its margin); `scale` halves it (the net upscales 2×)
 /// and comes exactly once, the encoder (`x264`, `mpeg4` or `mpeg2`) is last. `blur` (at most once) always runs: its
 /// MTF is exp(−(f/fc)^p) · (1 + a·(1 − exp(−(f/fb)²))) (`degrade_blur`), `sigma` the Gaussian sigma with the same
@@ -70,12 +78,15 @@ struct DegradeConfig: Codable, Equatable, Sendable {
         /// (a 30 fps original is not halved again).
         var min_fps: Double?
         var filter: [String]?
-        var crf: [Double]?
+        var crf: Draw?
         var preset: String?
-        var bpp: [Double]?
-        var qscale: [Double]?
-        var gop: [Int]?
-        var bframes: [Int]?
+        var bpp: Draw?
+        var qscale: Draw?
+        var gop: Draw?
+        var bframes: Draw?
+        var iratio: Draw?
+        var bratio: Draw?
+        var aq: Draw?
     }
 
     static let encoders = ["x264", "mpeg4", "mpeg2"]
@@ -89,9 +100,9 @@ struct DegradeConfig: Codable, Equatable, Sendable {
         "noise": ["chance", "sigma"],
         "interlace": ["min_fps"],
         "decimate": ["factor", "min_fps"],
-        "x264": ["crf", "preset", "gop", "bframes"],
-        "mpeg4": ["bpp", "qscale", "gop", "bframes"],
-        "mpeg2": ["bpp", "qscale", "gop", "bframes"],
+        "x264": ["crf", "preset", "gop", "bframes", "iratio", "bratio", "aq"],
+        "mpeg4": ["bpp", "qscale", "gop", "bframes", "iratio", "bratio", "aq"],
+        "mpeg2": ["bpp", "qscale", "gop", "bframes", "iratio", "bratio", "aq"],
     ]
 
     var lowHeightRange: [Int] { low_height }
@@ -105,16 +116,26 @@ struct DegradeConfig: Codable, Equatable, Sendable {
 
     static func load(path: String) throws -> DegradeConfig {
         if path.isEmpty {
-            throw CLIError("--degrade <datei> fehlt (Beispiel im Repo: configs/degrade-default.json)")
+            throw CLIError("Degradierung fehlt (Lauf-Config mit einem Objekt „degrade“)")
         }
         let url = URL(fileURLWithPath: path)
         let data: Data
         do { data = try Data(contentsOf: url) } catch {
             throw CLIError("Degradierungs-Konfig \(path) lässt sich nicht lesen: \(error.localizedDescription)")
         }
-        try checkKeys(data, path: path)
+        return try load(data: data, path: path)
+    }
+
+    static func load(data: Data, path: String) throws -> DegradeConfig {
+        // The degradation toolbox is the object "degrade" of a run config (`whoodeo-train train <config.json>`).
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let inline = root["degrade"] as? [String: Any] else {
+            throw CLIError("\(path) ist keine Lauf-Config mit einem Objekt „degrade“")
+        }
+        let degradeData = try JSONSerialization.data(withJSONObject: inline)
+        try checkKeys(degradeData, path: path)
         let config: DegradeConfig
-        do { config = try JSONDecoder().decode(DegradeConfig.self, from: data) } catch {
+        do { config = try JSONDecoder().decode(DegradeConfig.self, from: degradeData) } catch {
             throw CLIError("Degradierungs-Konfig \(path): \(error)")
         }
         try config.validate()
@@ -144,7 +165,7 @@ struct DegradeConfig: Codable, Equatable, Sendable {
                 try check(stage, keys.union(["type"]), "Stufe \(type) von Rezept \(name)")
                 for key in keys {
                     if let draw = stage[key] as? [String: Any] {
-                        try check(draw, ["normal", "lognormal", "halfnormal", "clip"], "\(type).\(key) von Rezept \(name)")
+                        try check(draw, ["uniform", "normal", "lognormal", "halfnormal", "clip", "choice", "weights", "jitter", "loguniform", "zero"], "\(type).\(key) von Rezept \(name)")
                     }
                 }
             }
@@ -209,28 +230,42 @@ struct DegradeConfig: Codable, Equatable, Sendable {
                         throw CLIError("Rezept \(name): interlace läuft nach scale")
                     }
                 case "x264":
-                    try range(stage.crf, "x264.crf", name, low: 0)
-                    try range(stage.gop, "x264.gop", name, low: 1)
-                    try range(stage.bframes, "x264.bframes", name, low: 0)
+                    guard let crf = stage.crf else { throw CLIError("Rezept \(name): x264.crf fehlt") }
+                    if try crf.bounds("x264.crf", name).lowerBound < 0 { throw CLIError("Rezept \(name): x264.crf ist negativ") }
+                    try Self.validateCoding(stage, name)
                 default:
                     if (stage.bpp == nil) == (stage.qscale == nil) {
                         throw CLIError("Rezept \(name): \(stage.type) braucht entweder bpp (Ratecontrol) oder qscale (fest)")
                     }
-                    if stage.bpp != nil { try range(stage.bpp, "\(stage.type).bpp", name, low: 0.001) }
-                    if stage.qscale != nil { try range(stage.qscale, "\(stage.type).qscale", name, low: 1) }
-                    try range(stage.gop, "\(stage.type).gop", name, low: 1)
-                    try range(stage.bframes, "\(stage.type).bframes", name, low: 0)
+                    if let bpp = stage.bpp, try bpp.bounds("\(stage.type).bpp", name).lowerBound < 0.001 {
+                        throw CLIError("Rezept \(name): \(stage.type).bpp ab 0.001")
+                    }
+                    if let qscale = stage.qscale, try qscale.bounds("\(stage.type).qscale", name).lowerBound < 1 {
+                        throw CLIError("Rezept \(name): \(stage.type).qscale ab 1")
+                    }
+                    try Self.validateCoding(stage, name)
                 }
             }
         }
     }
 
-    /// Copies the file to `Models/<run>/degrade.json` so the run keeps what it trained with; returns that path.
-    /// The run's own copy (resume without `--degrade`) stays as it is.
+    /// The coding structure of an encoder stage: `gop` and `bframes` are needed, the quantiser ratios and `aq` are optional
+    /// (missing: the encoder's own default).
+    private static func validateCoding(_ stage: Stage, _ name: String) throws {
+        guard let gop = stage.gop, let bframes = stage.bframes else { throw CLIError("Rezept \(name): \(stage.type) braucht gop und bframes") }
+        if try gop.bounds("\(stage.type).gop", name).lowerBound < 1 { throw CLIError("Rezept \(name): \(stage.type).gop ab 1") }
+        if try bframes.bounds("\(stage.type).bframes", name).lowerBound < 0 { throw CLIError("Rezept \(name): \(stage.type).bframes ab 0") }
+        for (key, draw, low) in [("iratio", stage.iratio, 0.1), ("bratio", stage.bratio, 0.1), ("aq", stage.aq, 0.0)] {
+            guard let draw else { continue }
+            if try draw.bounds("\(stage.type).\(key)", name).lowerBound < low { throw CLIError("Rezept \(name): \(stage.type).\(key) ab \(low)") }
+        }
+    }
+
+    /// Copies the run config file unchanged to `Models/<run>/config.json` so the run keeps what it trains with; returns that path.
     static func install(path: String, runName: String) throws -> String {
         _ = try load(path: path)
         let folder = WhoodeoPaths.modelsDirectory.appendingPathComponent(runName, isDirectory: true)
-        let target = folder.appendingPathComponent("degrade.json")
+        let target = TrainRunConfig.url(runName: runName)
         let source = URL(fileURLWithPath: path).standardizedFileURL
         if source.path == target.standardizedFileURL.path { return target.path }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -273,6 +308,8 @@ struct DegradePlan {
     var encode: DegradeEncode
     var preset: String
     var label: String
+    /// Distance of I-pictures this sample copies (`placeKeyframes`).
+    var gop: Int
 
     /// `sourceFPS` is the frame rate of the original: a stage with `min_fps` above it does not run.
     init(recipe: DegradeConfig.Recipe, sourceFPS: Double, rng: inout SplitMix64) {
@@ -286,8 +323,9 @@ struct DegradePlan {
         var steps: [Step] = []
         var parts: [String] = [recipe.name]
         var encode = DegradeEncode()
-        var codec = SourceCodec.unknown
+        var codec: SourceCodec?
         var preset = "medium"
+        var gop = 1
         var controls: [FilmControl: Float] = [:]
         for stage in recipe.stages {
             if let minFps = stage.min_fps, sourceFPS < minFps { continue }
@@ -314,40 +352,60 @@ struct DegradePlan {
                 steps.append(.noise(sigma: Float(sigma)))
                 parts.append(String(format: "noise %.2f", sigma))
             default:
-                encode.gop = Int32(integer(stage.gop!))
-                encode.bframes = Int32(integer(stage.bframes!))
+                gop = max(1, Int(stage.gop!.draw(&rng).rounded()))
+                encode.gop = Int32(gop)
+                encode.keyframe = -1
+                encode.bframes = Int32(max(0, Int(stage.bframes!.draw(&rng).rounded())))
+                encode.iratio = stage.iratio?.draw(&rng) ?? 0
+                encode.bratio = stage.bratio?.draw(&rng) ?? 0
+                encode.aq = stage.aq?.draw(&rng) ?? (stage.type == "x264" ? 1 : 0)
                 if stage.type == "x264" {
                     codec = .h264
                     encode.codec = Int32(DEGRADE_X264)
-                    encode.crf = uniform(stage.crf!)
+                    encode.crf = stage.crf!.draw(&rng)
                     preset = stage.preset ?? "medium"
                     parts.append(String(format: "crf %.1f", encode.crf))
                 } else {
                     codec = stage.type == "mpeg4" ? .mpeg4 : .mpeg2
                     encode.codec = Int32(stage.type == "mpeg4" ? DEGRADE_MPEG4 : DEGRADE_MPEG2)
                     if let bpp = stage.bpp {
-                        encode.bpp = uniform(bpp)
+                        encode.bpp = bpp.draw(&rng)
                         parts.append(String(format: "bpp %.3f", encode.bpp))
                     } else {
-                        encode.qscale = uniform(stage.qscale!)
+                        encode.qscale = stage.qscale!.draw(&rng)
                         parts.append(String(format: "q %.1f", encode.qscale))
                     }
                 }
-                parts.append("gop \(encode.gop) bf \(encode.bframes)")
+                parts.append(String(format: "gop %d bf %d i %.2f b %.2f aq %.2f", gop, encode.bframes, encode.iratio, encode.bratio, encode.aq))
             }
         }
         self.steps = steps
         self.frameRatio = steps.reduce(1) { $0 * $1.frameRatio }
         self.controls = controls
+        // Every validated recipe ends in its only encoder, so the plan always has a codec.
+        guard let codec else { preconditionFailure("Rezept ohne Encoder") }
         self.codec = codec
         self.encode = encode
         self.preset = preset
         self.label = parts.joined(separator: " · ")
+        self.gop = gop
+    }
+
+    /// Puts the window at a uniform phase of the I-picture distance: the encode starts with an I-picture (picture 0), so the
+    /// next one is forced where the phase puts it, `k` pictures into the window (`k` from 0 to gop − 1), and every `gop` after it.
+    /// A window that must not start with an I-picture gets at least one picture of preroll. `pre` counts low pictures.
+    mutating func placeKeyframes(pre: inout Int, rng: inout SplitMix64) {
+        let phase = Int(rng.next() % UInt64(gop))
+        let k = (gop - phase) % gop
+        if pre == 0 && k != 0 { pre = 1 }
+        encode.keyframe = pre + k == 0 ? -1 : Int32(pre + k)
+        encode.gop = Int32(gop)
     }
 }
 
-/// A value a stage draws per sample: uniform in `[low, high]` (or fixed `[value]`), or a normal, log-normal or half-normal
-/// distribution clipped to `clip`. In JSON an array is the uniform range, an object the distribution.
+/// A value a stage draws per sample: uniform in `[low, high]` (or fixed `[value]`), log-uniform in `[low, high]`
+/// (`{"loguniform": [low, high]}`), or a normal, log-normal or half-normal
+/// distribution clipped to `clip`. `{"uniform": [low, high], "zero": 0.5}` is 0 in half of the draws, else uniform. In JSON an array is the uniform range, an object the distribution.
 struct Draw: Codable, Equatable, Sendable {
     var uniform: [Double]?
     /// Mean and standard deviation.
@@ -357,8 +415,17 @@ struct Draw: Codable, Equatable, Sendable {
     /// Standard deviation of the normal whose size is drawn.
     var halfnormal: Double?
     var clip: [Double]?
+    /// Values drawn with `weights` (equal when missing).
+    var choice: [Double]?
+    var weights: [Double]?
+    /// Uniform offset in `[-jitter, jitter]` added to every drawn value (the measured values are the core, the jitter fills between them).
+    var jitter: Double?
+    /// Log-uniform in `[low, high]`.
+    var loguniform: [Double]?
+    /// Share of draws that are 0 before the distribution above is drawn.
+    var zero: Double?
 
-    private enum CodingKeys: String, CodingKey { case normal, lognormal, halfnormal, clip }
+    private enum CodingKeys: String, CodingKey { case uniform, normal, lognormal, halfnormal, clip, choice, weights, jitter, loguniform, zero }
 
     init(from decoder: Decoder) throws {
         if let values = try? decoder.singleValueContainer().decode([Double].self) {
@@ -370,10 +437,16 @@ struct Draw: Codable, Equatable, Sendable {
         lognormal = try c.decodeIfPresent([Double].self, forKey: .lognormal)
         halfnormal = try c.decodeIfPresent(Double.self, forKey: .halfnormal)
         clip = try c.decodeIfPresent([Double].self, forKey: .clip)
+        choice = try c.decodeIfPresent([Double].self, forKey: .choice)
+        weights = try c.decodeIfPresent([Double].self, forKey: .weights)
+        jitter = try c.decodeIfPresent(Double.self, forKey: .jitter)
+        loguniform = try c.decodeIfPresent([Double].self, forKey: .loguniform)
+        zero = try c.decodeIfPresent(Double.self, forKey: .zero)
+        if let object = try c.decodeIfPresent([Double].self, forKey: .uniform) { uniform = object }
     }
 
     func encode(to encoder: Encoder) throws {
-        if let uniform {
+        if let uniform, zero == nil {
             var c = encoder.singleValueContainer()
             try c.encode(uniform)
             return
@@ -383,18 +456,40 @@ struct Draw: Codable, Equatable, Sendable {
         try c.encodeIfPresent(lognormal, forKey: .lognormal)
         try c.encodeIfPresent(halfnormal, forKey: .halfnormal)
         try c.encodeIfPresent(clip, forKey: .clip)
+        try c.encodeIfPresent(choice, forKey: .choice)
+        try c.encodeIfPresent(weights, forKey: .weights)
+        try c.encodeIfPresent(jitter, forKey: .jitter)
+        try c.encodeIfPresent(loguniform, forKey: .loguniform)
+        try c.encodeIfPresent(zero, forKey: .zero)
+        try c.encodeIfPresent(uniform, forKey: .uniform)
     }
 
     /// The smallest and largest value it can draw; checks the shape of the description.
     func bounds(_ what: String, _ recipe: String) throws -> ClosedRange<Double> {
+        if let loguniform {
+            guard loguniform.count == 2, loguniform[0] > 0, loguniform[0] <= loguniform[1],
+                  normal == nil, lognormal == nil, halfnormal == nil, clip == nil, choice == nil, uniform == nil else {
+                throw CLIError("Rezept \(recipe): \(what).loguniform ist [von > 0, bis] und steht allein")
+            }
+            return loguniform[0]...loguniform[1]
+        }
         if let uniform {
             guard (1...2).contains(uniform.count), uniform.first! <= uniform.last! else {
                 throw CLIError("Rezept \(recipe): \(what) muss [von, bis] oder [wert] sein")
             }
             return uniform.first!...uniform.last!
         }
+        if let choice {
+            guard !choice.isEmpty, normal == nil, lognormal == nil, halfnormal == nil, clip == nil else {
+                throw CLIError("Rezept \(recipe): \(what).choice braucht Werte und steht allein (nur mit weights)")
+            }
+            if let weights, weights.count != choice.count || weights.contains(where: { !($0 >= 0) }) || !(weights.reduce(0, +) > 0) {
+                throw CLIError("Rezept \(recipe): \(what).weights braucht so viele Gewichte ≥ 0 wie Werte")
+            }
+            return choice.min()!...choice.max()!
+        }
         let kinds = [normal != nil, lognormal != nil, halfnormal != nil].filter { $0 }.count
-        guard kinds == 1 else { throw CLIError("Rezept \(recipe): \(what) braucht genau eins von normal, lognormal, halfnormal") }
+        guard kinds == 1 else { throw CLIError("Rezept \(recipe): \(what) braucht genau eins von normal, lognormal, halfnormal, choice") }
         if let normal, normal.count != 2 || !(normal[1] >= 0) { throw CLIError("Rezept \(recipe): \(what).normal ist [mittel, streuung]") }
         if let lognormal, lognormal.count != 2 || !(lognormal[0] > 0) || !(lognormal[1] >= 0) {
             throw CLIError("Rezept \(recipe): \(what).lognormal ist [median > 0, streuung]")
@@ -405,8 +500,26 @@ struct Draw: Codable, Equatable, Sendable {
     }
 
     func draw(_ rng: inout SplitMix64) -> Double {
+        if let zero, zero > 0, Double(rng.unit()) < zero { return 0 }
+        guard let jitter, jitter > 0 else { return drawn(&rng) }
+        return drawn(&rng) + (2 * Double(rng.unit()) - 1) * jitter
+    }
+
+    private func drawn(_ rng: inout SplitMix64) -> Double {
+        if let loguniform {
+            return exp(log(loguniform[0]) + Double(rng.unit()) * log(loguniform[1] / loguniform[0]))
+        }
         if let uniform {
             return uniform.count == 1 ? uniform[0] : uniform[0] + Double(rng.unit()) * (uniform[1] - uniform[0])
+        }
+        if let choice {
+            let weights = weights ?? choice.map { _ in 1 }
+            var left = Double(rng.unit()) * weights.reduce(0, +)
+            for (value, weight) in zip(choice, weights) {
+                left -= weight
+                if left < 0 { return value }
+            }
+            return choice.last!
         }
         // Box-Muller from two uniform draws.
         let u1 = 1 - Double(rng.unit()), u2 = Double(rng.unit())

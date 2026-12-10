@@ -143,7 +143,10 @@ final class FilmQueue {
                                     var tag: String?
                                     var condition: RequestCondition?
                                     if info.takesCondition {
-                                        let codec = CLI.wantedCodec(choice, film: facts.codec)
+                                        guard let codec = CLI.wantedCodec(choice, film: facts.codec) else {
+                                            self.fail(film.id, "Der Codec des Films ist keinem Trainingscodec (h264, MPEG-4, MPEG-2) zugeordnet. Bitte im Codec-Menü einen wählen.")
+                                            return
+                                        }
                                         let stored = InferenceSettings.controls(from: settings.controls)
                                         let controls = Dictionary(uniqueKeysWithValues: info.controls.map { ($0, stored[$0] ?? 0) })
                                         condition = RequestCondition(codec: codec, controls: controls)

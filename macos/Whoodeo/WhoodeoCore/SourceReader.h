@@ -81,6 +81,8 @@ void scale_across(const float *in, int inW, int rows, float *out, int outW, int 
 // to the H.264 scale, 0..51. -1 with source_error when that picture has none (another codec, or a frame
 // the decoder gave no parameters for).
 int source_qp(SourceFile *file, uint8_t *qp, int capacity, int *mbWidth, int *mbHeight);
+// Coding type of that picture: 0 I, 1 P, 2 B (see source_type_from_frame); -1 when it has no block QPs either.
+int source_frame_type(const SourceFile *file);
 
 // Writes 8-bit luma of every `step`-th sample in both directions, row by row, for cheap frame
 // comparisons. width and height are those of the written grid. Reading in order does not seek.
@@ -107,8 +109,13 @@ enum { DEGRADE_BICUBIC = 0, DEGRADE_BILINEAR = 1, DEGRADE_LANCZOS = 2, DEGRADE_A
 
 typedef struct {
     int codec;          // DEGRADE_X264, DEGRADE_MPEG4 or DEGRADE_MPEG2
-    int gop;            // keyframe distance
+    int keyframe;       // first picture forced to I besides picture 0, -1 none; then every `gop` pictures. The encoders
+    int gop;            // place no keyframes and cut no scenes themselves.
     int bframes;        // B-frames in a row at most
+    double iratio;      // qscale of P over I (x264 ipratio; MPEG i_quant_factor = 1 / iratio), 0 = encoder default
+    double bratio;      // qscale of B over P (x264 pbratio; MPEG b_quant_factor, offset 0), 0 = encoder default
+    double aq;          // adaptive quantisation: x264 aq-strength (0 = aq-mode 0 and no mb-tree); MPEG 0 = one quantiser per picture,
+                        // above it naq and per-block RD quantiser with lumi_mask 0.08·aq and dark_mask 0.05·aq
     double crf;         // x264
     const char *preset; // x264 preset, "medium" when NULL
     double bpp;         // MPEG: bits per pixel per frame, used when qscale is 0
@@ -135,6 +142,6 @@ void degrade_noise(float *rgb, int width, int height, float sigma, uint64_t seed
 // decoded pictures to `out` (count * width * height * 3 floats) and their block QPs to `qp` (H.264 scale,
 // count * mbWidth * mbHeight bytes, mbWidth = (width + 15) / 16).
 int degrade_encode(DegradeContext *context, const DegradeEncode *encode, const float *frames, int count, int width, int height,
-                   float *out, uint8_t *qp, int qpCapacity);
+                   float *out, uint8_t *qp, int qpCapacity, uint8_t *types);
 // Writes the elementary stream of later `degrade_encode` calls to `path`. NULL or empty closes the file.
 void degrade_set_dump(const char *path);

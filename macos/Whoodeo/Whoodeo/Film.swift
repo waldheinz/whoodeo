@@ -30,7 +30,8 @@ nonisolated struct FilmFacts: Sendable {
     var origin: Double = 0
 
     /// What the codec condition of a latent_up with FiLM calls this film.
-    var codec: SourceCodec { SourceCodec.detect(ffmpegName: codecName) }
+    /// Nil when the film's codec has no mapping to a training codec (`SourceCodec.detect`).
+    var codec: SourceCodec? { SourceCodec.detect(ffmpegName: codecName) }
 }
 
 nonisolated struct AudioFacts: Sendable {
@@ -242,12 +243,12 @@ nonisolated final class Film {
 
     /// Previous, current, next frame around the frame behind index `i`; with fields both
     /// pictures of a frame share one window. `frames` names the source frame of each plane.
-    /// With `qp` the stack carries one more plane per frame after the color planes: its block QPs (QP/51),
-    /// for a net with `qp_map`. Every picture is a source frame (the time plan only drops frames) and takes
-    /// the QPs of that source frame. A picture without them is an error, not a blank plane.
-    func window(at index: Int, frames: Int, qp: Bool = false) async throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
-        guard fields > 1 else { return try plainWindow(at: index, frames: frames, qp: qp) }
-        var window = try plainWindow(at: frameIndex(index), frames: frames, qp: qp)
+    /// With `coding` the stack carries two more planes per frame after the color planes, for a net with `coding_map`: first the
+    /// block QPs (QP/51) of every frame, then the type planes (`QPMap.typePlane`). Every picture is a source frame (the time plan
+    /// only drops frames) and takes the coding of that source frame. A picture without it is an error, not a blank plane.
+    func window(at index: Int, frames: Int, coding: Bool = false) async throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
+        guard fields > 1 else { return try plainWindow(at: index, frames: frames, coding: coding) }
+        var window = try plainWindow(at: frameIndex(index), frames: frames, coding: coding)
         let clamped = min(max(index, 0), max(facts.count - 1, 0))
         window.current.index = clamped
         window.current.time = time(for: clamped)
@@ -389,27 +390,29 @@ nonisolated final class Film {
     /// Previous, current, next. The same edge repeat as `iter_reconstructions`.
     /// `frames` names the source frame of each plane (the edge repeats the first or last one).
     /// With a frame map the neighbors are the kept frames, so a repeat never stands in for one.
-    private func plainWindow(at index: Int, frames: Int, qp: Bool) throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
+    private func plainWindow(at index: Int, frames: Int, coding: Bool) throws -> (stack: [Float], current: Decoded, frames: FrameKeys) {
         let radius = frames / 2
         var planes: [[Float]] = []
         var qpPlanes: [[Float]] = []
+        var typePlanes: [[Float]] = []
         var slots: [Int] = []
         var current: Decoded?
         for dt in -radius...radius {
             let slot = min(max(index + dt, 0), max(plain.count - 1, 0))
             let decoded = try plainDecode(at: slot)
             planes.append(decoded.rgb)
-            if qp {
+            if coding {
                 guard let map = decoded.qp else {
-                    throw CLIError("Bild \(slot + 1): keine Block-QPs. Ein Modell mit QP-Karte braucht H.264-, MPEG-4- oder MPEG-2-Material.")
+                    throw CLIError("Bild \(slot + 1): keine Block-QPs und kein Frame-Typ. Ein Modell mit QP-Karte braucht H.264-, MPEG-4- oder MPEG-2-Material.")
                 }
                 qpPlanes.append(map.plane(x: 0, y: 0, width: decoded.width, height: decoded.height))
+                typePlanes.append(map.typePlane(width: decoded.width, height: decoded.height))
             }
             slots.append(plainSourceIndex(slot))
             if dt == 0 { current = decoded }
         }
         guard let current else { throw CLIError("Bild \(index) fehlt") }
-        return (Pixels.stack(planes + qpPlanes), current, FrameKeys(film: plain.url, slots: slots))
+        return (Pixels.stack(planes + qpPlanes + typePlanes), current, FrameKeys(film: plain.url, slots: slots))
     }
 
     private func remember(_ decoded: Decoded) {

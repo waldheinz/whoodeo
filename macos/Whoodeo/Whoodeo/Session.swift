@@ -1102,13 +1102,13 @@ final class Session: ObservableObject {
     }
 
     /// Apply the film's stored reference. Missing or unknown packages stay stored; nothing is written.
-    /// A reference stored before the codec was kept (FiLM package without one) gets `unknown`.
+    /// A reference without a stored codec follows the film.
     private func adoptFilmReference(from entry: OpenFilm?) {
         guard let stored = entry?.reference, !stored.isEmpty, let model = model(matching: stored) else {
             applyReference(nil)
             return
         }
-        let codec = entry?.referenceCodec.flatMap(SourceCodec.init(rawValue:)) ?? .unknown
+        let codec = entry?.referenceCodec.flatMap(SourceCodec.init(rawValue:)) ?? filmCodec
         applyReference(InferenceSettings(
             model: model.url, codec: model.conditionInput ? codec : nil,
             controls: Dictionary(uniqueKeysWithValues: model.controls.map { ($0, entry?.referenceControls?[$0.rawValue] ?? 0) })
@@ -1159,8 +1159,8 @@ final class Session: ObservableObject {
     /// The codec menu works for a latent_up with FiLM.
     var codecSelectable: Bool { selectedModel?.hasCodecs == true }
 
-    /// The codec automatic would pick now: that of the open film, unknown without one.
-    var automaticCodec: SourceCodec { filmCodec ?? .unknown }
+    /// The codec automatic would pick now: that of the open film, nil without one or without a mapping.
+    var automaticCodec: SourceCodec? { filmCodec }
 
     /// The slider of `control` is for a package trained with it.
     func controlSelectable(_ control: FilmControl) -> Bool { selectedModel?.controls.contains(control) == true }
@@ -1207,8 +1207,13 @@ final class Session: ObservableObject {
     /// The FiLM inputs of a request, captured with it so a later slider change cannot put this frame under another key.
     private func requestCondition(_ controls: [FilmControl: Float]? = nil) -> RequestCondition? {
         guard conditionSize > 0 else { return nil }
-        return RequestCondition(codec: activeCodec ?? wantedCodec(), controls: controls ?? wantedControls())
+        guard let codec = activeCodec ?? wantedCodec() else { return nil }
+        return RequestCondition(codec: codec, controls: controls ?? wantedControls())
     }
+
+    /// The condition size of the model on screen when a `-cond` model has no codec to be fed: it does not compute
+    /// until the user picks one in the codec menu.
+    var codecMissing: Bool { conditionSize > 0 && activeCodec == nil && wantedCodec() == nil }
 
     /// The pictures of a frame under the settings now, or under `controls` for another slider value: the open archive
     /// when it is the one for these settings, the memory always. Nothing here opens or creates an archive.
@@ -1358,7 +1363,8 @@ final class Session: ObservableObject {
     }
 
     /// The codec actually fed: automatic follows the film, or a fixed choice.
-    private func wantedCodec() -> SourceCodec {
+    /// Nil when automatic and the film's codec has no mapping.
+    private func wantedCodec() -> SourceCodec? {
         codecChoice.resolve(film: filmCodec)
     }
 
@@ -1398,10 +1404,10 @@ final class Session: ObservableObject {
         reloadFilms()
     }
 
-    /// `auto`, `h264`, `mpeg4`, `mpeg2`, or `unknown`. Returns a message when the name is unknown.
+    /// `auto`, `h264`, `mpeg4` or `mpeg2`. Returns a message when the name is none of them.
     func setCodecChoice(named name: String) -> String? {
         guard let parsed = CodecChoice.parse(name) else {
-            return "Codec ist auto, h264, mpeg4, mpeg2 oder unknown."
+            return "Codec ist auto, h264, mpeg4 oder mpeg2."
         }
         changeCodec(parsed)
         return nil
@@ -1413,10 +1419,10 @@ final class Session: ObservableObject {
     private func syncCodecPackage() -> Bool {
         guard let (url, codec) = resolvedPackage() else { return false }
         if url == modelURL {
-            if conditionSize > 0, let codec, codec != activeCodec {
-                Log.model.info("Codec \(codec.rawValue, privacy: .public) am selben Paket")
+            if conditionSize > 0, codec != activeCodec {
+                Log.model.info("Codec \(codec?.rawValue ?? "-", privacy: .public) am selben Paket")
                 activeCodec = codec
-                engine.setCondition(codec, controls: wantedControls())
+                if let codec { engine.setCondition(codec, controls: wantedControls()) }
                 keyChanged()
             }
             return false
@@ -1792,8 +1798,8 @@ final class Session: ObservableObject {
             if info.takesCondition {
                 let codec = activeCodec ?? wantedCodec()
                 activeCodec = codec
-                engine.setCondition(codec, controls: wantedControls())
-                Log.model.info("Modell \(self.modelURL?.lastPathComponent ?? "", privacy: .public) · Codec \(codec.rawValue, privacy: .public) · Wahl \(self.codecChoice.rawValue, privacy: .public) · Film \(self.filmCodec?.rawValue ?? "-", privacy: .public)")
+                if let codec { engine.setCondition(codec, controls: wantedControls()) }
+                Log.model.info("Modell \(self.modelURL?.lastPathComponent ?? "", privacy: .public) · Codec \(codec?.rawValue ?? "-", privacy: .public) · Wahl \(self.codecChoice.rawValue, privacy: .public) · Film \(self.filmCodec?.rawValue ?? "-", privacy: .public)")
             } else {
                 activeCodec = nil
             }
@@ -1874,7 +1880,7 @@ final class Session: ObservableObject {
                     self.failure = nil
                     self.status = "\(facts.width)×\(facts.height) · \(facts.count) Bilder"
                     self.filmCodec = facts.codec
-                    Log.model.info("Film-Codec \(facts.codecName, privacy: .public) → \(facts.codec.rawValue, privacy: .public)")
+                    Log.model.info("Film-Codec \(facts.codecName, privacy: .public) → \(facts.codec?.rawValue ?? "-", privacy: .public)")
                     self.rememberShownFacts(facts, id: id)
                     // A model that loaded meanwhile wants other pictures per frame.
                     if self.fields != openedFields {
@@ -2136,6 +2142,12 @@ final class Session: ObservableObject {
             queue.pump()
             return
         }
+        if codecMissing {
+            busy = false
+            status = "Der Codec des Films ist keinem Trainingscodec (h264, MPEG-4, MPEG-2) zugeordnet. Bitte im Codec-Menü einen wählen."
+            display()
+            return
+        }
         resetFillHolds()
         adoptStore()
         guard let pictures = pictures() else { return }
@@ -2242,7 +2254,7 @@ final class Session: ObservableObject {
 
     /// The frame under or just ahead of the playhead is missing. Store it, and let the video layer show the ProRes sample.
     private func ensureFrame(_ frame: Int) {
-        guard playing, modelURL != nil, frame >= 0, frame < frameCount else { return }
+        guard playing, modelURL != nil, !codecMissing, frame >= 0, frame < frameCount else { return }
         if known.contains(frame) || playFetching || fillInFlight.contains(frame) { return }
         playFetching = true
         let generation = playGeneration
@@ -2468,7 +2480,7 @@ final class Session: ObservableObject {
     }
 
     private func scheduleFill(allowWhilePlaying: Bool = false) {
-        guard !quitting, !cacheSuspended else { return }
+        guard !quitting, !cacheSuspended, !codecMissing else { return }
         if pumpPreload(allowWhilePlaying: allowWhilePlaying) { return }
         // Nothing to fill on screen (a draft, or nothing may be written now): the queue may have the GPU.
         guard archiveWrites, store != nil else {
