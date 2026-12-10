@@ -25,6 +25,9 @@
 
 struct SourceFile {
     AVFormatContext *fmt;
+    // Loader trace (source_stats): pictures out of the decoder and seeks since open.
+    int64_t statDecoded;
+    int64_t statSeeks;
     AVCodecContext *dec;
     AVPacket *packet;
     AVFrame *frame;
@@ -802,7 +805,10 @@ static int decode_coded(SourceFile *file, AVFrame *frame) {
     }
     for (;;) {
         int got = avcodec_receive_frame(file->dec, frame);
-        if (got == 0) return 0;
+        if (got == 0) {
+            file->statDecoded++;
+            return 0;
+        }
         if (got != AVERROR(EAGAIN)) return got;
         int sent = feed_decoder(file);
         if (sent < 0 && sent != AVERROR(EAGAIN) && sent != AVERROR_EOF) return sent;
@@ -1118,6 +1124,7 @@ static int64_t frame_pts(const AVFrame *frame) {
 // so the first PTS at or past the target can be the neighbour.
 static int position_fast(SourceFile *file, int index) {
     int64_t target = fast_pts(file, index);
+    file->statSeeks++;
     int status = av_seek_frame(file->fmt, file->video, target, AVSEEK_FLAG_BACKWARD);
     if (status < 0) return status;
     avcodec_flush_buffers(file->dec);
@@ -1381,6 +1388,12 @@ CVPixelBufferRef source_frame_pixels(SourceFile *file, int index, SourceColor *c
     file->nextIndex = index + 1;
     file->positioned = 1;
     return pixels;
+}
+
+void source_stats(const SourceFile *file, int64_t *decoded, int64_t *seeks, int64_t *bytes) {
+    *decoded = file->statDecoded;
+    *seeks = file->statSeeks;
+    *bytes = file->fmt != NULL && file->fmt->pb != NULL ? file->fmt->pb->bytes_read : 0;
 }
 
 int source_frame_type(const SourceFile *file) {

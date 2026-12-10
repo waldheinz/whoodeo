@@ -213,6 +213,8 @@ final class TrainCursor {
         var next = -1
     }
     private var region = Region()
+    /// Stage times of the sample being made (`LoaderTrace`).
+    private var trace = LoaderTrace.Sample()
     private let context: OpaquePointer
     private let scaler = FrameScaler()
 
@@ -255,7 +257,11 @@ final class TrainCursor {
     }
 
     private func nextSample(rng: inout SplitMix64, sequential: Bool = true) throws -> TrainSample {
+        let t0 = LoaderTrace.now()
+        trace = LoaderTrace.Sample()
         let (source, handle, plan, start, pre, length) = try openWindow(rng: &rng, sequential: sequential)
+        trace.window = LoaderTrace.now() - t0
+        let stats = handle.stats()
         let radius = config.inFrames / 2
         let ratio = plan.frameRatio
 
@@ -299,14 +305,18 @@ final class TrainCursor {
         var pixels = [Float](repeating: 0, count: length * fullW * fullH * 3)
         for i in 0..<length {
             let picture: (pixels: CVPixelBuffer, color: SourceColor)
+            let tDecode = LoaderTrace.now()
             do {
                 picture = try handle.pixels(frame: start + i)
             } catch {
                 throw SourceFailure(source: source, error: error)
             }
+            let tScale = LoaderTrace.now()
+            if i == 0 { trace.decodeFirst += tScale - tDecode } else { trace.decodeRest += tScale - tDecode }
             try pixels.withUnsafeMutableBufferPointer {
                 try scaler.scale(picture.pixels, color: picture.color, window: targetWindow, into: $0.baseAddress! + i * fullW * fullH * 3)
             }
+            trace.scale += LoaderTrace.now() - tScale
         }
         // Low picture k is made from target pictures k · ratio ..< (k + 1) · ratio, its target is the first of them.
         let target = (pre + radius) * ratio
@@ -314,11 +324,18 @@ final class TrainCursor {
             TrainDataset.cut($0, index: target, fullWidth: fullW, fullHeight: fullH, x: left, y: top, width: cropW, height: cropH)
         }
         ValClock.decodeSource += Date().timeIntervalSince(tSource)
+        let after = handle.stats()
+        trace.decoded = after.decoded - stats.decoded
+        trace.seeks = after.seeks - stats.seeks
+        trace.bytes = after.bytes - stats.bytes
+        trace.frames = length
 
         let tDegrade = Date()
         var w = fullW, h = fullH
         var count = length
         for step in plan.steps {
+            let tStep = LoaderTrace.now()
+            defer { trace.add(step, LoaderTrace.now() - tStep) }
             switch step {
             case .blur(let sigma, let p, let b):
                 pixels.withUnsafeMutableBufferPointer { buffer in
@@ -373,11 +390,13 @@ final class TrainCursor {
         var decoded = [Float](repeating: 0, count: count * w * h * 3)
         var qp = [UInt8](repeating: 0, count: count * mbW * mbH)
         var types = [UInt8](repeating: 0, count: count)
+        let tEncode = LoaderTrace.now()
         let status = plan.preset.withCString { preset in
             var encode = plan.encode
             encode.preset = preset
             return degrade_encode(context, &encode, pixels, Int32(count), Int32(w), Int32(h), &decoded, &qp, Int32(qp.count), &types)
         }
+        trace.encode = LoaderTrace.now() - tEncode
         if status != 0 {
             throw CLIError("\(source.path) ab Bild \(start) (\(plan.label)): \(String(cString: degrade_error(context)))")
         }
@@ -408,6 +427,8 @@ final class TrainCursor {
             meta: TrainSampleMeta(name: source.name, frame: start + target, lowHeight: lowHeight, degrade: plan.label, codec: plan.codec, controls: plan.controls)
         )
         ValClock.preprocess += Date().timeIntervalSince(tPrep)
+        trace.total = LoaderTrace.now() - t0
+        LoaderTrace.write(trace, val: !sequential, recipe: plan.label.split(separator: " ").first.map(String.init) ?? "", width: w, height: h)
         return sample
     }
 
@@ -425,8 +446,11 @@ final class TrainCursor {
             } else {
                 source = try pool.pick(rng.next(), skipping: scanner)
                 if sequential { region = Region(source: source, left: Self.samplesPerRegion, next: -1) }
+                trace.newRegion = true
             }
             let handle: SourceHandle
+            let tOpen = LoaderTrace.now()
+            defer { trace.open += LoaderTrace.now() - tOpen }
             do {
                 handle = try handles.open(scanner.root.appendingPathComponent(source.path), label: source.path)
             } catch {
@@ -680,6 +704,14 @@ final class SourceHandle {
         self.count = count
     }
 
+    /// Pictures decoded, seeks and bytes read since open (`LoaderTrace`).
+    func stats() -> (decoded: Int64, seeks: Int64, bytes: Int64) {
+        guard let reader else { return (0, 0, 0) }
+        var decoded: Int64 = 0, seeks: Int64 = 0, bytes: Int64 = 0
+        source_stats(reader, &decoded, &seeks, &bytes)
+        return (decoded, seeks, bytes)
+    }
+
     /// Picture `frame` as VideoToolbox gave it, with the stream's colour description.
     func pixels(frame: Int) throws -> (pixels: CVPixelBuffer, color: SourceColor) {
         guard let reader else { throw CLIError("Quelle schon geschlossen: \(label)") }
@@ -777,5 +809,52 @@ struct SplitMix64: RandomNumberGenerator {
 
     mutating func unit() -> Float {
         Float(next() >> 40) / Float(1 << 24)
+    }
+}
+
+
+/// Per-sample stage times of the training loader. With `$WHOODEO_LOADER_TRACE` set to a file, every sample appends one
+/// CSV line (thread, stage seconds, decoded pictures, seeks, bytes read); without it nothing is written.
+enum LoaderTrace {
+    struct Sample {
+        var newRegion = false
+        var window = 0.0, open = 0.0
+        var decodeFirst = 0.0, decodeRest = 0.0, scale = 0.0
+        var blur = 0.0, lowScale = 0.0, interlace = 0.0, otherDegrade = 0.0, encode = 0.0
+        var total = 0.0
+        var frames = 0
+        var decoded: Int64 = 0, seeks: Int64 = 0, bytes: Int64 = 0
+
+        mutating func add(_ step: DegradePlan.Step, _ seconds: Double) {
+            switch step {
+            case .blur: blur += seconds
+            case .scale: lowScale += seconds
+            case .interlace: interlace += seconds
+            default: otherDegrade += seconds
+            }
+        }
+    }
+
+    static func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+
+    private static let lock = NSLock()
+    private static let file: FileHandle? = {
+        guard let path = ProcessInfo.processInfo.environment["WHOODEO_LOADER_TRACE"], !path.isEmpty else { return nil }
+        FileManager.default.createFile(atPath: path, contents: Data(
+            "end,thread,val,new_region,recipe,w,h,frames,decoded,seeks,bytes,window,open,decode_first,decode_rest,scale,blur,low_scale,interlace,other,encode,total\n".utf8
+        ))
+        return FileHandle(forWritingAtPath: path)
+    }()
+
+    static func write(_ s: Sample, val: Bool, recipe: String, width: Int, height: Int) {
+        guard let file else { return }
+        let thread = Thread.current.name ?? "?"
+        let times = [s.window, s.open, s.decodeFirst, s.decodeRest, s.scale, s.blur, s.lowScale, s.interlace, s.otherDegrade, s.encode, s.total]
+            .map { String(format: "%.4f", $0) }.joined(separator: ",")
+        let line = String(format: "%.4f", now()) + ",\(thread),\(val ? 1 : 0),\(s.newRegion ? 1 : 0),\(recipe),\(width),\(height),\(s.frames),\(s.decoded),\(s.seeks),\(s.bytes),\(times)\n"
+        lock.lock()
+        file.seekToEndOfFile()
+        file.write(Data(line.utf8))
+        lock.unlock()
     }
 }

@@ -27,6 +27,8 @@ const char *source_error(const SourceFile *file);
 int source_width(const SourceFile *file);
 int source_height(const SourceFile *file);
 int source_count(const SourceFile *file);
+// Loader trace: pictures out of the decoder, seeks, and bytes read from the file since it was opened.
+void source_stats(const SourceFile *file, int64_t *decoded, int64_t *seeks, int64_t *bytes);
 int source_bits(const SourceFile *file);
 // Mean rate for display: intervals over the time from first to last stamp. Frame times come from source_time.
 double source_fps(const SourceFile *file);

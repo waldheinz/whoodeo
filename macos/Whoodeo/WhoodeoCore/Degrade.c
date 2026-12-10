@@ -9,7 +9,9 @@
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
+#include <arm_neon.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,46 +200,73 @@ static float *mtf_kernel(float sigma, float p, float b, int *radius) {
     return kernel;
 }
 
-// Separable blur of one plane in place, edges clamped. `line` holds max(width, height) floats.
-static void blur_plane(float *p, int width, int height, const float *kernel, int radius, float *line) {
+// Symmetric FIR over `n` outputs: out[x] = kernel[r] * c[x] + sum_k kernel[r + k] * (c[x + k * s] + c[x - k * s]).
+// `s` is the distance between taps (1 along a row, the row length down a column), `c` points at the first output's
+// center and has `r` taps of padding on both sides. Sixteen outputs share their taps in four vector registers.
+static void fir(const float *c, ptrdiff_t s, float *out, int n, const float *kernel, int r) {
+    int x = 0;
+    for (; x + 16 <= n; x += 16) {
+        const float *at = c + x;
+        float32x4_t a0 = vmulq_n_f32(vld1q_f32(at), kernel[r]);
+        float32x4_t a1 = vmulq_n_f32(vld1q_f32(at + 4), kernel[r]);
+        float32x4_t a2 = vmulq_n_f32(vld1q_f32(at + 8), kernel[r]);
+        float32x4_t a3 = vmulq_n_f32(vld1q_f32(at + 12), kernel[r]);
+        for (int k = 1; k <= r; k++) {
+            const float *hi = at + k * s, *lo = at - k * s;
+            float w = kernel[r + k];
+            a0 = vfmaq_n_f32(a0, vaddq_f32(vld1q_f32(hi), vld1q_f32(lo)), w);
+            a1 = vfmaq_n_f32(a1, vaddq_f32(vld1q_f32(hi + 4), vld1q_f32(lo + 4)), w);
+            a2 = vfmaq_n_f32(a2, vaddq_f32(vld1q_f32(hi + 8), vld1q_f32(lo + 8)), w);
+            a3 = vfmaq_n_f32(a3, vaddq_f32(vld1q_f32(hi + 12), vld1q_f32(lo + 12)), w);
+        }
+        vst1q_f32(out + x, a0);
+        vst1q_f32(out + x + 4, a1);
+        vst1q_f32(out + x + 8, a2);
+        vst1q_f32(out + x + 12, a3);
+    }
+    for (; x < n; x++) {
+        const float *at = c + x;
+        float acc = kernel[r] * at[0];
+        for (int k = 1; k <= r; k++) acc += kernel[r + k] * (at[k * s] + at[-k * s]);
+        out[x] = acc;
+    }
+}
+
+// Separable blur of one plane in place, edges replicated. The kernel is symmetric. `row` holds width + 2 * radius
+// floats, `pad` (height + 2 * radius) * width: the plane after the horizontal pass between `radius` copies of its
+// first and last row, so neither pass has to clamp.
+static void blur_plane(float *p, int width, int height, const float *kernel, int radius, float *row, float *pad) {
     for (int y = 0; y < height; y++) {
-        float *row = p + (size_t)y * width;
-        memcpy(line, row, sizeof(float) * (size_t)width);
-        for (int x = 0; x < width; x++) {
-            float acc = 0;
-            for (int k = -radius; k <= radius; k++) {
-                int xx = x + k < 0 ? 0 : x + k >= width ? width - 1 : x + k;
-                acc += kernel[k + radius] * line[xx];
-            }
-            row[x] = acc;
+        const float *src = p + (size_t)y * width;
+        for (int i = 0; i < radius; i++) {
+            row[i] = src[0];
+            row[radius + width + i] = src[width - 1];
         }
+        memcpy(row + radius, src, sizeof(float) * (size_t)width);
+        fir(row + radius, 1, pad + (size_t)(radius + y) * width, width, kernel, radius);
     }
-    for (int x = 0; x < width; x++) {
-        for (int y = 0; y < height; y++) line[y] = p[(size_t)y * width + x];
-        for (int y = 0; y < height; y++) {
-            float acc = 0;
-            for (int k = -radius; k <= radius; k++) {
-                int yy = y + k < 0 ? 0 : y + k >= height ? height - 1 : y + k;
-                acc += kernel[k + radius] * line[yy];
-            }
-            p[(size_t)y * width + x] = acc;
-        }
+    for (int i = 0; i < radius; i++) {
+        memcpy(pad + (size_t)i * width, pad + (size_t)radius * width, sizeof(float) * (size_t)width);
+        memcpy(pad + (size_t)(radius + height + i) * width, pad + (size_t)(radius + height - 1) * width, sizeof(float) * (size_t)width);
     }
+    for (int y = 0; y < height; y++) fir(pad + (size_t)(radius + y) * width, width, p + (size_t)y * width, width, kernel, radius);
 }
 
 void degrade_blur(float *rgb, int count, int width, int height, float sigma, float p, float b) {
     if (sigma <= 0 || count < 1 || width < 1 || height < 1) return;
     int radius;
     float *kernel = mtf_kernel(sigma, p, b, &radius);
-    float *line = malloc(sizeof(float) * (size_t)(width > height ? width : height));
-    if (kernel != NULL && line != NULL) {
+    float *row = malloc(sizeof(float) * ((size_t)width + 2 * (size_t)radius));
+    float *pad = malloc(sizeof(float) * ((size_t)height + 2 * (size_t)radius) * (size_t)width);
+    if (kernel != NULL && row != NULL && pad != NULL) {
         size_t plane = (size_t)width * height;
-        for (int c = 0; c < 3 * count; c++) blur_plane(rgb + c * plane, width, height, kernel, radius, line);
+        for (int c = 0; c < 3 * count; c++) blur_plane(rgb + c * plane, width, height, kernel, radius, row, pad);
         // Ringing and boost overshoot; clipped to 0..1 like a real picture.
         for (size_t i = 0; i < 3 * plane * (size_t)count; i++) rgb[i] = rgb[i] < 0 ? 0 : rgb[i] > 1 ? 1 : rgb[i];
     }
     free(kernel);
-    free(line);
+    free(row);
+    free(pad);
 }
 
 static uint64_t next_random(uint64_t *state) {
