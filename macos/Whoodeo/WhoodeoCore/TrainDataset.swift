@@ -102,9 +102,10 @@ final class TrainDataset {
         )
     }
 
+    /// A batch from the one cursor of the synchronous path (`workers` 0): its samples come from the same region.
     func batch(_ size: Int) throws -> TrainBatch {
         if syncCursor == nil { syncCursor = makeCursor() }
-        return try syncCursor!.batch(size)
+        return try TrainBatch((0..<size).map { _ in try syncCursor!.sample() })
     }
 
     /// `count` samples, sample i always from its own seed, so the set is the same in every validation of a run.
@@ -126,7 +127,8 @@ final class TrainDataset {
         return try results.map { try $0!.get() }
     }
 
-    /// The queue holds two batches per worker, so a few slow samples (a cold seek into an original) do not drain it at once.
+    /// The queues hold in all `max(5, 2 * workers)` batches of samples, so a few slow samples (a cold seek into an
+    /// original) do not drain them at once.
     func prefetcher(workers: Int, batch: Int) -> TrainPrefetcher {
         TrainPrefetcher(dataset: self, workers: workers, batchSize: batch, capacity: max(5, 2 * workers), seed: seed)
     }
@@ -190,6 +192,7 @@ final class TrainDataset {
 }
 
 /// One independent reader: own FFmpeg handles, scaler and degrade context (contexts are not thread-safe).
+/// It holds one region of one file open and reads on from there; `sample()` is the next sample of that stretch.
 final class TrainCursor {
     private let scanner: SourceScan
     private let pool: SourcePool
@@ -197,22 +200,19 @@ final class TrainCursor {
     private let config: TrainConfig
     private let seed: UInt64
     private var rng: SplitMix64
-    /// Each open VideoToolbox decoder keeps its own pool of 4K pictures in VTDecoderXPCService (about 150 MB).
-    /// Four open files match the four regions a worker draws from in turn.
-    private var handles: LRUHandleCache
-    /// A worker holds this many regions and takes one sample from each in turn, so a batch is not four cuts of the same shot.
-    private static let slotsPerWorker = 4
-    /// Samples from one region before the slot picks a new source (weighted by frame count, as before).
+    /// Each open VideoToolbox decoder keeps its own pool of 4K pictures in VTDecoderXPCService (about 150 MB),
+    /// so a reader keeps one file open: the one of its region.
+    private var handles = LRUHandleCache(limit: 1)
+    /// Samples from one region before the reader picks a new source (weighted by frame count).
     private static let samplesPerRegion = 8
     /// After a window, the next start is at most this many frames later, so the reader stays sequential.
     private static let regionGap = 60
-    private struct Slot {
+    private struct Region {
         var source: TrainingSource?
         var left = 0
         var next = -1
     }
-    private var slots: [Slot]
-    private var turn = 0
+    private var region = Region()
     private let context: OpaquePointer
     private let scaler = FrameScaler()
 
@@ -223,26 +223,22 @@ final class TrainCursor {
         self.config = config
         self.seed = seed
         self.rng = SplitMix64(seed: seed)
-        self.handles = LRUHandleCache(limit: Self.slotsPerWorker)
-        self.slots = [Slot](repeating: Slot(), count: Self.slotsPerWorker)
         self.context = degrade_new()
     }
 
     deinit { degrade_free(context) }
 
-    func batch(_ size: Int) throws -> TrainBatch {
-        var samples: [TrainSample] = []
-        while samples.count < size {
+    /// The next sample of the region; when it is used up, at its end or its file is blocked, from a new source.
+    func sample() throws -> TrainSample {
+        while true {
             do {
-                samples.append(try nextSample(rng: &rng))
+                return try nextSample(rng: &rng)
             } catch let failure as SourceFailure {
                 // The file is blocked until it changes; the next draw takes another one.
                 scanner.block(failure.source, failure.error)
                 drop(failure.source)
-                continue
             }
         }
-        return TrainBatch(samples)
     }
 
     /// Val sample `index`, drawn from its own seed.
@@ -259,7 +255,6 @@ final class TrainCursor {
     }
 
     private func nextSample(rng: inout SplitMix64, sequential: Bool = true) throws -> TrainSample {
-        if sequential { turn = (turn + 1) % Self.slotsPerWorker }
         let (source, handle, plan, start, pre, length) = try openWindow(rng: &rng, sequential: sequential)
         let radius = config.inFrames / 2
         let ratio = plan.frameRatio
@@ -420,22 +415,22 @@ final class TrainCursor {
         values.count == 1 ? values[0] : values[0] + Int(rng.next() % UInt64(values[1] - values[0] + 1))
     }
 
-    /// Opens a source and places the window. Training walks a short stretch of one file per slot; validation
+    /// Opens a source and places the window. Training walks a short stretch of one file; validation
     /// (`sequential` false) draws each sample independently, so preview i stays bound to its own seed.
     private func openWindow(rng: inout SplitMix64, sequential: Bool) throws -> (TrainingSource, SourceHandle, DegradePlan, Int, Int, Int) {
         while true {
             let source: TrainingSource
-            if sequential, slots[turn].left > 0, let kept = slots[turn].source, !scanner.isBlocked(kept) {
+            if sequential, region.left > 0, let kept = region.source, !scanner.isBlocked(kept) {
                 source = kept
             } else {
                 source = try pool.pick(rng.next(), skipping: scanner)
-                if sequential { slots[turn] = Slot(source: source, left: Self.samplesPerRegion, next: -1) }
+                if sequential { region = Region(source: source, left: Self.samplesPerRegion, next: -1) }
             }
             let handle: SourceHandle
             do {
                 handle = try handles.open(scanner.root.appendingPathComponent(source.path), label: source.path)
             } catch {
-                if sequential { slots[turn] = Slot() }
+                if sequential { region = Region() }
                 throw SourceFailure(source: source, error: error)
             }
             var plan = DegradePlan(recipe: pickRecipe(&rng), sourceFPS: handle.fps, rng: &rng)
@@ -446,24 +441,24 @@ final class TrainCursor {
             // `ratio` target pictures, so the window holds that many more.
             let length = (pre + config.inFrames + post) * plan.frameRatio
             if source.frames < length {
-                if sequential { slots[turn] = Slot() }
+                if sequential { region = Region() }
                 throw SourceFailure(source: source, error: CLIError("\(source.path): zu kurz für \(length) Bilder"))
             }
             let start: Int
-            if !sequential || slots[turn].next < 0 {
+            if !sequential || region.next < 0 {
                 start = Int(rng.next() % UInt64(source.frames - length + 1))
             } else {
                 let gap = Int(rng.next() % UInt64(Self.regionGap + 1))
-                let candidate = slots[turn].next + gap
+                let candidate = region.next + gap
                 if candidate + length > source.frames {
-                    slots[turn] = Slot()
+                    region = Region()
                     continue
                 }
                 start = candidate
             }
             if sequential {
-                slots[turn].left -= 1
-                slots[turn].next = start + length
+                region.left -= 1
+                region.next = start + length
             }
             return (source, handle, plan, start, pre, length)
         }
@@ -471,7 +466,7 @@ final class TrainCursor {
 
     private func drop(_ source: TrainingSource) {
         handles.drop(scanner.root.appendingPathComponent(source.path))
-        for i in slots.indices where slots[i].source?.path == source.path { slots[i] = Slot() }
+        if region.source?.path == source.path { region = Region() }
     }
 
     private func pickRecipe(_ rng: inout SplitMix64) -> DegradeConfig.Recipe {
@@ -507,51 +502,58 @@ struct SourcePool {
     }
 }
 
-/// Bounded background batch queue. Each worker has its own FFmpeg cache and derived seed.
-/// A worker starts a batch only while queued plus in-progress batches stay below the capacity, so each
-/// batch taken starts exactly one new one and the background load stays even.
+/// Bounded background sample queues, one per worker. Each worker has its own FFmpeg handles and derived seed and
+/// makes single samples. `next()` builds a batch from samples of different workers, taken in turn, so one batch
+/// is never several cuts from the same region. A worker only makes a sample while its queue has room, so each
+/// sample taken starts one new one and the background load stays even.
 final class TrainPrefetcher: @unchecked Sendable {
-    typealias Batch = TrainBatch
-
     private let lock = NSCondition()
-    private var items: [Result<Batch, Error>] = []
-    private let capacity: Int
+    private var queues: [[TrainSample]]
+    private let perWorker: Int
+    private let batchSize: Int
+    /// The worker the next batch starts looking at.
+    private var turn = 0
     private var cancelled = false
-    private var active = 0
-    private var threads: [Thread] = []
-    private var building = 0
+    private var failure: Error?
 
+    /// `capacity` is the number of batches the queues hold in all. There are at least `batchSize` workers, so a
+    /// batch can always take its samples from different ones.
     init(dataset: TrainDataset, workers: Int, batchSize: Int, capacity: Int, seed: UInt64) {
-        self.capacity = max(capacity, 1)
-        let count = max(workers, 1)
-        active = count
+        let count = max(workers, batchSize, 1)
+        self.batchSize = batchSize
+        queues = [[TrainSample]](repeating: [], count: count)
+        perWorker = max((max(capacity, 1) * batchSize + count - 1) / count, 1)
         for index in 0..<count {
-            let cursor = dataset.makeCursor(seed: seed &+ UInt64(index) &* 0x9E3779B97F4A7C15)
+            let cursor = dataset.makeCursor(seed: SplitMix64.streamSeed(seed: seed, index: index))
             let thread = Thread { [weak self] in
-                self?.run(cursor: cursor, batchSize: batchSize)
+                self?.run(index: index, cursor: cursor)
             }
             thread.name = "whoodeo.prefetch.\(index)"
             thread.qualityOfService = .userInitiated
-            threads.append(thread)
             thread.start()
         }
     }
 
-    func next() throws -> Batch {
+    func next() throws -> TrainBatch {
+        let samples = try take()
+        return TrainBatch(samples)
+    }
+
+    private func take() throws -> [TrainSample] {
         lock.lock()
         defer { lock.unlock() }
-        while items.isEmpty && !cancelled && active > 0 {
+        while failure == nil, !cancelled, queues.reduce(0, { $0 + ($1.isEmpty ? 0 : 1) }) < batchSize {
             lock.wait()
         }
-        if let first = items.first {
-            items.removeFirst()
-            lock.broadcast()
-            return try first.get()
+        if let failure { throw failure }
+        if cancelled { throw CLIError("prefetch abgebrochen") }
+        var samples: [TrainSample] = []
+        while samples.count < batchSize {
+            if !queues[turn].isEmpty { samples.append(queues[turn].removeFirst()) }
+            turn = (turn + 1) % queues.count
         }
-        if cancelled {
-            throw CLIError("prefetch abgebrochen")
-        }
-        throw CLIError("prefetch leer")
+        lock.broadcast()
+        return samples
     }
 
     func cancel() {
@@ -561,55 +563,37 @@ final class TrainPrefetcher: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func run(cursor: TrainCursor, batchSize: Int) {
+    private func run(index: Int, cursor: TrainCursor) {
         while true {
             lock.lock()
-            if cancelled {
-                active -= 1
-                lock.broadcast()
-                lock.unlock()
-                return
-            }
-            while items.count + building >= capacity && !cancelled {
+            while queues[index].count >= perWorker && !cancelled {
                 lock.wait()
             }
             if cancelled {
-                active -= 1
-                lock.broadcast()
                 lock.unlock()
                 return
             }
-            building += 1
             lock.unlock()
-            let result: Result<Batch, Error>
-            do {
-                result = .success(try cursor.batch(batchSize))
-            } catch {
-                result = .failure(error)
-            }
+            let result = Result { try cursor.sample() }
             lock.lock()
-            building -= 1
-            if cancelled {
-                active -= 1
+            defer { lock.unlock() }
+            switch result {
+            case .success(let sample):
+                if cancelled { return }
+                queues[index].append(sample)
                 lock.broadcast()
-                lock.unlock()
-                return
-            }
-            items.append(result)
-            if case .failure = result {
+            case .failure(let error):
+                // A failed worker ends the run, as the next batch throws its error.
+                if failure == nil { failure = error }
                 cancelled = true
-                active -= 1
                 lock.broadcast()
-                lock.unlock()
                 return
             }
-            lock.broadcast()
-            lock.unlock()
         }
     }
 }
 
-/// Small LRU of open FFmpeg readers, so a batch does not reopen the same files.
+/// Small LRU of open FFmpeg readers, so a run of samples does not reopen the same file.
 final class LRUHandleCache {
     private let limit: Int
     private var order: [String] = []
@@ -782,8 +766,16 @@ struct SplitMix64: RandomNumberGenerator {
         return z ^ (z >> 31)
     }
 
+    /// Seed of stream `index` (one prefetch worker). Derived by hashing, not by adding `index` multiples of
+    /// 0x9E3779B97F4A7C15: `next()` advances the state by exactly that constant, so such a seed would make stream i
+    /// stream 0 shifted by i draws. Samples consume a varying number of draws, so shifted streams catch up with each
+    /// other, and once two streams meet they stay identical (the same sources, frames and degradations).
+    static func streamSeed(seed: UInt64, index: Int) -> UInt64 {
+        var mix = SplitMix64(seed: seed ^ (UInt64(index + 1) &* 0xD1B54A32D192ED03))
+        return mix.next()
+    }
+
     mutating func unit() -> Float {
         Float(next() >> 40) / Float(1 << 24)
     }
 }
-

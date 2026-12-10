@@ -282,6 +282,15 @@ nonisolated final class WhoodeoDB: Sendable {
         return try run(named: text)
     }
 
+    /// The run trained last: the one with the newest metrics entry (`whoodeo-train resume` without a name).
+    func latestTrainedRun() throws -> RunRecord? {
+        try pool.read {
+            try Self.runs($0, """
+                WHERE r.id = (SELECT run_id FROM metrics ORDER BY recorded_at DESC, step DESC LIMIT 1)
+                """).first
+        }
+    }
+
     func runningRuns() throws -> [RunRecord] {
         try pool.read { try Self.runs($0, "WHERE r.status = 'running'") }
     }

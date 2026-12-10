@@ -33,12 +33,12 @@ enum LoaderBench {
         let group = DispatchGroup()
         for index in 0..<max(workers, 1) {
             group.enter()
-            let cursor = data.makeCursor(seed: seed &+ UInt64(index) &* 0x9E3779B97F4A7C15)
+            let cursor = data.makeCursor(seed: SplitMix64.streamSeed(seed: seed, index: index))
             let thread = Thread {
                 while Date() < deadline {
                     let t = Date()
                     do {
-                        _ = try cursor.batch(1)
+                        _ = try cursor.sample()
                     } catch {
                         fputs("fehler: \(error)\n", stderr)
                         break

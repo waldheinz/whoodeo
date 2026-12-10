@@ -19,6 +19,8 @@ enum TrainCLI {
         Befehle:
           train <config.json>              Training aus einer Lauf-Config: neuer Lauf, Fine-Tune mit
                                            "parent_checkpoint_id", oder Fortsetzen, wenn es den Lauf "name" schon gibt
+          resume [lauf]                    Lauf mit seiner gespeicherten Config Models/<lauf>/config.json fortsetzen
+                                           (ab dem letzten Checkpoint); ohne Namen der zuletzt trainierte Lauf
           decay [run-id|name] [--decay-steps n]  WSD-Decay im laufenden Training starten
           tree                             Stammbaum der Läufe und Checkpoints
           models                           Modelle, die die App anzeigt
@@ -130,13 +132,15 @@ enum TrainCLI {
     static func run(_ args: [String]) throws {
         let command = args.first ?? "tree"
         let rest = Array(args.dropFirst())
-        if ["train", "lr-find"].contains(command), rest.contains("--help") || rest.contains("-h") {
+        if ["train", "resume", "lr-find"].contains(command), rest.contains("--help") || rest.contains("-h") {
             fputs(usage + "\n", stdout)
             return
         }
         switch command {
         case "train":
             try train(rest)
+        case "resume":
+            try resume(rest)
         case "tree", "status":
             try printTree()
         case "models":
@@ -203,6 +207,34 @@ enum TrainCLI {
         }
         let result = try TrainLoop.run(db: db, config: config, resumeID: resumeID)
         fputs("fertig  run \(result.runID)  status \(result.status)  Schritt \(result.lastStep)\n", stderr)
+    }
+
+    /// `whoodeo-train resume [lauf]`: continues a run with the config the trainer stored in `Models/<lauf>/config.json`.
+    /// Without a name it takes the run trained last (newest metrics entry). From there it is the `train` path for an
+    /// existing run: resume from the last checkpoint.
+    static func resume(_ args: [String]) throws {
+        guard args.count <= 1, !args.contains(where: { $0.hasPrefix("--") }) else {
+            throw CLIError("Aufruf: whoodeo-train resume [lauf]")
+        }
+        let db = try WhoodeoDB.openDefault()
+        let run: RunRecord
+        if let text = args.first {
+            guard let found = try db.run(idOrName: text) else {
+                throw CLIError("Lauf „\(text)“ gibt es nicht")
+            }
+            run = found
+        } else {
+            guard let found = try db.latestTrainedRun() else {
+                throw CLIError("kein trainierter Lauf in der Datenbank")
+            }
+            fputs("zuletzt trainiert: Lauf „\(found.name)“\n", stderr)
+            run = found
+        }
+        let config = TrainRunConfig.url(runName: run.name)
+        guard FileManager.default.fileExists(atPath: config.path) else {
+            throw CLIError("Lauf „\(run.name)“: die gespeicherte Lauf-Config fehlt (Models/\(run.name)/config.json)")
+        }
+        try train([config.path])
     }
 
     /// Architecture parameters (scope newOnly, without the degradation) must be the same as in the existing run.
