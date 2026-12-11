@@ -596,15 +596,9 @@ final class PictureStage: NSView {
     }
 
     private func delta(of event: NSEvent) -> CGPoint {
-        let start = convert(event.locationInWindow, from: nil)
-        let shifted = convert(
-            NSPoint(
-                x: event.locationInWindow.x + event.scrollingDeltaX,
-                y: event.locationInWindow.y + event.scrollingDeltaY
-            ),
-            from: nil
-        )
-        return CGPoint(x: shifted.x - start.x, y: shifted.y - start.y)
+        // Scroll deltas already follow the system scroll direction; the stage is flipped (y down),
+        // so the picture moves by the deltas directly, the way NSScrollView moves its content.
+        return CGPoint(x: event.scrollingDeltaX, y: event.scrollingDeltaY)
     }
 
     private var screenScale: CGFloat {

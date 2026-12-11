@@ -377,7 +377,7 @@ private struct ValViewer: View {
                             return true
                         }
                         // Only pans when the zoomed image has room in that direction; otherwise the page scrolls.
-                        return pan(by: CGSize(width: delta.width, height: -delta.height), in: geo.size)
+                        return pan(by: CGSize(width: delta.width, height: delta.height), in: geo.size)
                     },
                     onDrag: { delta in
                         pan(by: delta, in: geo.size)
