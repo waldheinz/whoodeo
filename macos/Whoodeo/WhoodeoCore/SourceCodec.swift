@@ -74,7 +74,7 @@ nonisolated enum FilmCondition {
 /// `setCondition` turns that into the physical value the net was trained with.
 nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
     /// Sigma of the blur (the Gaussian sigma with the same MTF50, in half-size pixels): the net sharpens that much.
-    /// Slider 0...1 in 0.05 steps, sigma = 1.6 · r².
+    /// Slider 0...1 in 0.025 steps, sigma = 1.6 · r (linear). Default 0.375 (sigma 0.6).
     case sharpness
     /// Shape p of the MTF: 2 is Gaussian, more is a steeper cut with ringing. Slider −1...1 in 0.1 steps, 0 is the
     /// neutral p 2.75, the ends are the ends of the training range, p 1.2 and 12 (log scale on each side).
@@ -125,8 +125,8 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
 
     var sliderStart: Float { self == .shape ? -1 : 0 }
     var sliderEnd: Float { self == .boost ? range.upperBound : 1 }
-    /// The slider moves in these steps, so a control has few values (21) and all of them can be computed ahead.
-    var step: Float { self == .shape ? 0.1 : self == .boost ? 0.01 : 0.05 }
+    /// The slider moves in these steps, so a control has few values and all of them can be computed ahead.
+    var step: Float { self == .shape ? 0.1 : self == .boost ? 0.01 : 0.025 }
     var title: String {
         switch self {
         case .sharpness: "Schärfe"
@@ -143,6 +143,9 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
         case .boost: "a"
         }
     }
+
+    /// Slider position of a film without a stored value. Sharpness: the peak of the training distribution, sigma 0.6 = 1.6 · 0.375.
+    var sliderDefault: Float { self == .sharpness ? 0.375 : 0 }
 
     /// Every position of the slider, from `sliderStart` to `sliderEnd`.
     var grid: [Float] {
@@ -162,7 +165,7 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
     func physical(slider t: Float) -> Float {
         let s = min(max(t, sliderStart), sliderEnd)
         switch self {
-        case .sharpness: return range.upperBound * s * s
+        case .sharpness: return range.upperBound * s
         case .shape:
             let end = s < 0 ? range.lowerBound : range.upperBound
             return Self.neutralShape * pow(end / Self.neutralShape, abs(s))
@@ -173,7 +176,7 @@ nonisolated enum FilmControl: String, CaseIterable, Identifiable, Sendable {
     var help: String {
         switch self {
         case .sharpness:
-            "Wie viel Unschärfe das Modell herausrechnen soll. 0 entfernt nur Kompressionsartefakte, höhere Werte machen das Bild zusätzlich schärfer. Die Skala ist quadratisch: bei 1 ist das Unschärfe-Sigma 1,6 Pixel, bei 0,5 ist es 0,4. Beim Anfassen werden alle 21 Stufen für das aktuelle Bild vorberechnet, danach ist der Regler live."
+            "Wie viel Unschärfe das Modell herausrechnen soll. 0 entfernt nur Kompressionsartefakte, höhere Werte machen das Bild zusätzlich schärfer. Die Skala ist linear: bei 1 ist das Unschärfe-Sigma 1,6 Pixel, bei 0,5 ist es 0,8. Beim Anfassen werden alle 41 Stufen für das aktuelle Bild vorberechnet, danach ist der Regler live."
         case .shape:
             "Form der Unschärfe. 0 ist die übliche Form (p 2,75), links weicher auslaufend (bis p 1,2), rechts ein steiler Abfall mit leichtem Nachschwingen an Kanten (bis p 12). Wirkt nur zusammen mit Schärfe über 0. Beim Anfassen werden alle Stufen für das aktuelle Bild vorberechnet."
         case .boost:

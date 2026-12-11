@@ -13,12 +13,12 @@ nonisolated struct InferenceSettings: Equatable, Sendable {
     /// Cache name suffix of this setting's archive, before the preprocessing: the inputs that change the pictures.
     var cacheTag: String? { Self.cacheTag(codec: codec, controls: controls) }
 
-    /// `h264`, `h264-s7` for sharpness slider 0.7 (sigma 0.78), `h264-s7-fm3-ac15` with shape slider −0.3 and boost
+    /// `h264`, `h264-s7` for sharpness slider 0.7 (sigma 1.12), `h264-s7-fm3-ac15` with shape slider −0.3 and boost
     /// 0.15 too. A control at 0 adds nothing. The tag encodes the slider position, not the physical value. A value
     /// that is not a multiple of 0.1 is written in hundredths behind a `c` (`sc15` is 0.15, `ac15` is boost 0.15), a negative one gets an `m`.
     static func cacheTag(codec: SourceCodec?, controls: [FilmControl: Float]) -> String? {
         let levels = FilmControl.allCases.compactMap { control -> String? in
-            let hundredths = Int(((controls[control] ?? 0) * 100).rounded())
+            let hundredths = Int(((controls[control] ?? control.sliderDefault) * 100).rounded())
             guard hundredths != 0 else { return nil }
             let sign = hundredths < 0 ? "m" : ""
             let size = abs(hundredths)
@@ -41,15 +41,15 @@ nonisolated struct InferenceSettings: Equatable, Sendable {
     /// Stored form in the film list: control name to value. Nil or a missing name is 0.
     static func stored(_ controls: [FilmControl: Float]) -> [String: Float]? {
         let kept = Dictionary(uniqueKeysWithValues: controls.compactMap { key, value in
-            value == 0 ? nil : (key.rawValue, value)
+            value == key.sliderDefault ? nil : (key.rawValue, value)
         })
         return kept.isEmpty ? nil : kept
     }
 
     /// Reads a stored dictionary; unknown names are dropped, the values go to the slider grid.
     static func controls(from stored: [String: Float]?) -> [FilmControl: Float] {
-        guard let stored else { return [:] }
-        var values: [FilmControl: Float] = [:]
+        let stored = stored ?? [:]
+        var values = Dictionary(uniqueKeysWithValues: FilmControl.allCases.map { ($0, $0.sliderDefault) })
         for (name, value) in stored {
             guard let control = FilmControl(rawValue: name) else { continue }
             values[control] = control.snap(value)

@@ -131,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc var scriptSharpness: Double {
-        get { MainActor.assumeIsolated { Double(Session.current?.controls[.sharpness] ?? 0) } }
+        get { MainActor.assumeIsolated { Double(Session.current?.controls[.sharpness] ?? FilmControl.sharpness.sliderDefault) } }
         set { MainActor.assumeIsolated { Session.current?.changeControl(.sharpness, Float(newValue)) } }
     }
 

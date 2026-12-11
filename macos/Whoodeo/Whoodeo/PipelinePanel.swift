@@ -266,10 +266,10 @@ private struct ControlSlider: View {
             }
         }
         .disabled(!session.controlSelectable(control))
-        .onAppear { draft = Double(session.controls[control] ?? 0) }
+        .onAppear { draft = Double(session.controls[control] ?? control.sliderDefault) }
         .onChange(of: draft) { _, value in session.changeControl(control, Float(value)) }
         .onChange(of: session.controls[control]) { _, value in
-            if !dragging { draft = Double(value ?? 0) }
+            if !dragging { draft = Double(value ?? control.sliderDefault) }
         }
         .help(session.controlSelectable(control)
               ? control.help

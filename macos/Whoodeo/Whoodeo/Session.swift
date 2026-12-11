@@ -1167,7 +1167,7 @@ final class Session: ObservableObject {
 
     /// The slider values `model` is fed: those of the controls it was trained with.
     private func controls(of model: LibraryModel) -> [FilmControl: Float] {
-        Dictionary(uniqueKeysWithValues: model.controls.map { ($0, controls[$0] ?? 0) })
+        Dictionary(uniqueKeysWithValues: model.controls.map { ($0, controls[$0] ?? $0.sliderDefault) })
     }
 
     /// The control values fed to the selected package.
@@ -1179,7 +1179,7 @@ final class Session: ObservableObject {
     /// for the new value comes from memory when it was precomputed, else it is computed now, first in line.
     func changeControl(_ control: FilmControl, _ value: Float) {
         let next = control.snap(value)
-        guard next != controls[control] ?? 0 else { return }
+        guard next != controls[control] ?? control.sliderDefault else { return }
         controls[control] = next
         Log.model.info("\(control.rawValue, privacy: .public) \(next, privacy: .public)")
         if let id = shownFilmID { persistControls(id: id) }
@@ -2446,7 +2446,7 @@ final class Session: ObservableObject {
             work.inFlight = []
             work.total = work.remaining.count
         }
-        let current = controls[work.control] ?? 0
+        let current = controls[work.control] ?? work.control.sliderDefault
         while work.inFlight.count < Self.fillDepth, let value = work.remaining.min(by: { abs($0 - current) < abs($1 - current) }) {
             work.remaining.removeAll { $0 == value }
             var values = work.others

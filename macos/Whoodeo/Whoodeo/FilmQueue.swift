@@ -148,7 +148,7 @@ final class FilmQueue {
                                             return
                                         }
                                         let stored = InferenceSettings.controls(from: settings.controls)
-                                        let controls = Dictionary(uniqueKeysWithValues: info.controls.map { ($0, stored[$0] ?? 0) })
+                                        let controls = Dictionary(uniqueKeysWithValues: info.controls.map { ($0, stored[$0] ?? $0.sliderDefault) })
                                         condition = RequestCondition(codec: codec, controls: controls)
                                         self.engine.setCondition(codec, controls: controls)
                                         tag = InferenceSettings.cacheTag(codec: codec, controls: controls)
