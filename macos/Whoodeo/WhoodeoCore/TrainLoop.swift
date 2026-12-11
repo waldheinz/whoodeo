@@ -11,7 +11,10 @@ enum TrainLoop {
         // Freed buffers held for reuse, not the training working set.
         // Default 32 GB; the CLI may already have changed `trainLimit` via --cache-gb.
         MLXCache.useTrainLimit()
-        seed(config.seed)
+        // Resume draws from `seed + step` like the periodic data refresh, so it does not replay the run's first samples.
+        let resumeStep = try resumeID.flatMap { try db.latestCheckpoint(runID: $0)?.step } ?? 0
+        let stepSeed = config.seed &+ UInt64(resumeStep)
+        seed(stepSeed)
 
         // A fine-tune keeps its parent's val list, so val stays comparable along the tree
         // and the parent's val files never land in training.
@@ -32,7 +35,7 @@ enum TrainLoop {
 
         let scanner = try db.sourceScan()
         var trainData = try TrainDataset(
-            scanner: scanner, split: "train", config: config, seed: config.seed,
+            scanner: scanner, split: "train", config: config, seed: stepSeed,
             runName: config.name, writeVal: resumeID == nil
         )
         var storedJSON = config.configJSON
@@ -496,8 +499,7 @@ enum TrainLoop {
 
     /// Scans the dataset root again before a validation or checkpoint (same filters as at the start, including the
     /// window length). A failure keeps the previous data and does not stop the run. The val set is not rebuilt.
-    /// The new sampler starts from `seed + step` so the first clips are not immediately repeated; resume still
-    /// opens with the original seed, as before.
+    /// The new sampler starts from `seed + step` so the first clips are not immediately repeated (resume does the same).
     private static func refreshTrainingData(
         db: WhoodeoDB, runID: Int, config: TrainConfig, step: Int,
         trainData: inout TrainDataset, prefetch: inout TrainPrefetcher?, valCount: Int
